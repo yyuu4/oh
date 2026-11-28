@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.13
+# 版本: 1.0.15
 # 更新简介:
+#   v1.0.15
+#     - 隐私规则: 代理正片/代理备用仅走代理, 代理或反代不可用返回空地址;
+#       正片专线/备用线路仅由用户手动选择后直连
+#     - OK影视封面恢复反代且失败留空; 播放列表/分片/localProxy 禁止自动直连重试
+#     - 已配置/探测到代理后, 站点抓取标死代理也不再切换直连 opener
+#   v1.0.14
+#     - 修复 OK影视首页分类封面不显示: 列表/文件夹/详情封面直接返回原始地址,
+#       不再改写为设备无法访问的 127.0.0.1 /seg, 反代失败也不再产生空 vod_pic
+#     - 修正 dummyimage 占位图查询参数 (&text= → ?text=); 播放代理逻辑保持不变
 #   v1.0.13
 #     - pyflakes 静态扫描清理: 删除未使用的 os / base64 导入 (全文件零引用,
 #       无行为变化)
@@ -141,7 +150,7 @@ def _revproxy_host_ok(url, proxy_alive=False):
 
 
 def _conn_layer_fail(reason):
-    """连接层失败: 拒绝/重置/超时 → 代理慢节点或不可达, 应标死并改直连。
+    """连接层失败: 拒绝/重置/超时 → 代理慢节点或不可达, 应标死并终止代理请求。
     HTTPError 等在调用方已单独处理, 不会走到这里。"""
     if isinstance(reason, (ConnectionRefusedError, ConnectionResetError, TimeoutError)):
         return True
@@ -171,7 +180,7 @@ class Spider(SpiderBase):
         self.fallbackHost = self.DIRECT_HOSTS[0]
         self.baseHost = self.primaryHost
         self._proxy_ok = False
-        self._proxy_dead = False   # 代理曾可用但连接层失败 → 改直连
+        self._proxy_dead = False   # 代理曾可用但连接层失败 → 代理请求失败关闭
         self._proxy_fail = 0       # 代理出口连续 HTTP 错误计数 (400/403/407/502/504)
         self._prefer_direct = False
 
@@ -334,22 +343,20 @@ class Spider(SpiderBase):
         return bool(self._proxy_ok and not self._proxy_dead and getattr(self, "_opener_proxy", None))
 
     def _mark_proxy_dead(self):
-        """代理连接层/出口异常 → 本进程后续全部改直连 (隐藏 IP 优先, 连不上才降级)。"""
+        """记录代理异常; 已配置代理时不切换直连 opener, 防止静默泄露 IP。"""
         if self._proxy_ok and not self._proxy_dead:
             self._proxy_dead = True
-            self._prefer_direct = True
             self._proxy_fail = 0
-            self.opener = getattr(self, "_opener_direct", None) or self.opener
 
     def _opener_for(self, host):
-        # 代理存活: 一切主机 (含 CDN 反代) 都经代理, 隐藏真实 IP
-        if self._proxy_alive():
+        # 已配置/探测到代理后即使标死也只保留代理通道; 直连由用户显式选择线路
+        if self._proxy_ok and getattr(self, "_opener_proxy", None):
             return self._opener_proxy
         return getattr(self, "_opener_direct", None) or self.opener
 
     def _host_candidates(self):
-        """候选主机: 代理存活 → ws 优先且直连域名也走代理; 代理死亡/未配 → 仅直连域名。"""
-        if self._proxy_alive():
+        """已配置代理时所有候选站点均走代理; 只有从未配置/探测到代理才直连。"""
+        if self._proxy_ok and getattr(self, "_opener_proxy", None):
             hosts = [self.PROXY_HOST] + [h for h in self.DIRECT_HOSTS if h != self.PROXY_HOST]
             return hosts
         hosts = list(self.DIRECT_HOSTS)
@@ -379,8 +386,8 @@ class Spider(SpiderBase):
         """记录当前可用站点 (供 Referer); 代理存活时绝不因此放弃代理。"""
         self.primaryHost = host
         self.baseHost = host
-        # 仅当代理已死才允许「直连优先」固化
-        if host in self.DIRECT_HOSTS and not self._proxy_alive():
+        # 只有从未配置/探测到代理才允许「直连优先」固化
+        if host in self.DIRECT_HOSTS and not self._proxy_ok:
             self._prefer_direct = True
 
     @staticmethod
@@ -434,28 +441,24 @@ class Spider(SpiderBase):
             p = "https://fourhoi.com/%s/cover-t.jpg" % fallback_id
 
         if not p:
-            p = "https://dummyimage.com/640x360/1e293b/ffffff.png&text=NO_COVER"
+            p = "https://dummyimage.com/640x360/1e293b/ffffff.png?text=NO_COVER"
 
         # 彻底移除 @Referer= 与 @User-Agent= 等 iOS 无法识别的语法糖后缀
         if "@Referer=" in p:
             p = p.split("@Referer=")[0]
-        # 代理存活: 封面也走本机反代, 列表图片不暴露真实 IP
+        # OK影视封面只允许经代理获取; 代理/反代不可用时留空, 不静默直连
         return self._maybe_seg(p)
 
     def _maybe_seg(self, url):
-        """代理存活 → 封面改写为本机 /seg; 否则原样返回。
-        - 静态导出: 一律原样 (进程退出后回环端口失效)
-        - 服务模式: 一律原样, 由 M3U Handler 按订阅端可见 Host 改写
-        - 回环反代放行任意 http(s), 不查服务端白名单"""
-        if not url or not self._proxy_alive():
-            return url
+        """插件模式封面走本机反代; 代理不可用或反代失败时关闭图片请求。"""
+        if not url:
+            return ""
         if _static_mode or _srv_mode:
             return url
-        if not url.startswith(("http://", "https://")):
-            return url
+        if not self._proxy_alive() or not url.startswith(("http://", "https://")):
+            return ""
         port = _ensure_revproxy(self)
         if not port:
-            # 代理存活但反代起不来: 不回退直连 (会漏 IP), 用空地址让 UI 显示占位
             _log("反代启动失败, 放弃封面直连以隐藏真实 IP: %s" % url)
             return ""
         return _seg_proxy_url(url, "127.0.0.1:%d" % port)
@@ -489,7 +492,7 @@ class Spider(SpiderBase):
                 return {"code": resp.getcode(), "text": text, "final_url": resp.geturl()}
         except urllib.error.HTTPError as e:
             # HTTP 错误 = 代理已连通对端, 但 400/403/407/502/504 连续出现
-            # 说明代理自身/出口异常: 累计 2 次标死, 让 _fetch 用直连重试。
+            # 说明代理自身/出口异常: 累计 2 次标死, 后续代理请求失败关闭。
             if self._proxy_alive() and e.code in (400, 403, 407, 502, 504):
                 self._proxy_fail += 1
                 if self._proxy_fail >= 2:
@@ -498,7 +501,7 @@ class Spider(SpiderBase):
                 self._proxy_fail = 0
             return {"code": e.code, "text": ""}
         except Exception as e:
-            # 连接层失败 (拒绝/重置/超时) 才判代理死亡; HTTP 错误不算
+            # 连接层失败 (拒绝/重置/超时) 才判代理死亡; 不切换直连 opener
             reason = getattr(e, "reason", e)
             if self._proxy_alive() and _conn_layer_fail(reason):
                 self._mark_proxy_dead()
@@ -775,7 +778,7 @@ class Spider(SpiderBase):
                 first_char = title[0].strip().upper()
                 bg_color, fg_color = self.color_palette[idx % len(self.color_palette)]
                 card_pic = self._maybe_seg(
-                    "https://dummyimage.com/640x360/%s/%s.png&text=%s" % (
+                    "https://dummyimage.com/640x360/%s/%s.png?text=%s" % (
                         bg_color, fg_color, quote(first_char)))
 
                 vod_list.append({
@@ -1141,18 +1144,23 @@ class Spider(SpiderBase):
             return _seg_proxy_url(u, local)
 
         if flag_s in ("代理正片", "代理备用"):
-            # 显式代理线: 清 dead 给代理第二次机会; 仍不可用则回退直连 (不黑屏)
+            # 显式代理线: 清 dead 允许重试; 代理仍不可用则失败, 绝不自动直连
             if getattr(self, "_proxy_ok", False):
                 self._proxy_dead = False
                 self._prefer_direct = False
-            if self._proxy_alive() and url.startswith(("http://", "https://")):
+            if not self._proxy_alive():
+                url = ""
+            elif url.startswith(("http://", "https://")):
                 url = _via_revproxy(url)
+            else:
+                url = ""
         elif flag_s in ("正片专线", "备用线路"):
-            # 直连线: 始终直连, 绝不改写反代 (用户主动选择暴露直连出口)
+            # 仅用户主动选择直连线路时返回原始 CDN 地址
             pass
         elif self._proxy_alive() and url.startswith(("http://", "https://")):
-            # 未知/空 flag: 维持原行为
             url = _via_revproxy(url)
+        else:
+            url = ""
         return {
             "parse": 0,
             "jx": 0,
@@ -1191,7 +1199,9 @@ class Spider(SpiderBase):
         target = str(params.get("url") or params.get("u") or "").strip()
         if not target or not target.startswith(("http://", "https://")):
             return [400, "text/plain; charset=utf-8", "bad url"]
-        if not _revproxy_host_ok(target, self._proxy_alive()):
+        if not self._proxy_alive():
+            return [502, "text/plain; charset=utf-8", "proxy unavailable"]
+        if not _revproxy_host_ok(target, True):
             return [403, "text/plain; charset=utf-8", "host not allowed"]
         sp = self
         # 把线程本地指到当前实例, 让 fetch_abs_playlist/_site_ref_origin 用同一 opener/代理状态
@@ -1232,16 +1242,7 @@ class Spider(SpiderBase):
             reason = getattr(e, "reason", e)
             if sp._proxy_alive() and _conn_layer_fail(reason):
                 sp._mark_proxy_dead()
-                try:
-                    opener = sp._opener_for(target)
-                    req = urllib.request.Request(target, headers=headers)
-                    with opener.open(req, timeout=SRV_TIMEOUT) as r:
-                        data = r.read()
-                        ctype = r.headers.get("Content-Type", "application/octet-stream")
-                    return [200, ctype, data]
-                except Exception:
-                    pass
-            return [502, "text/plain; charset=utf-8", "media fetch failed"]
+            return [502, "text/plain; charset=utf-8", "media fetch failed via proxy"]
 
     def destroy(self):
         self.options = {}
@@ -1590,7 +1591,7 @@ def fetch_abs_playlist(url, depth=0):
 
     def _open_once():
         opener = sp._opener_for(url)
-        # 代理存活首跳用短超时, 失败标死后直连用完整 SRV_TIMEOUT
+        # 代理存活首跳用短超时; 代理请求失败后由调用方报错, 不自动直连
         to = PROXY_HOP_TIMEOUT if sp._proxy_alive() else SRV_TIMEOUT
         with opener.open(req, timeout=to) as r:
             raw = r.read()
@@ -1613,13 +1614,11 @@ def fetch_abs_playlist(url, depth=0):
     try:
         text, final = _open_once()
     except Exception as e:
-        # 代理连接层失败 (含超时) → 标死并直连重试一次 (与 _raw_fetch 语义一致)
+        # 代理连接层失败 (含超时) → 标死并终止, 不直连重试
         reason = getattr(e, "reason", e)
         if sp._proxy_alive() and _conn_layer_fail(reason):
             sp._mark_proxy_dead()
-            text, final = _open_once()
-        else:
-            raise
+        raise
 
     # Master Playlist：主动选择最佳清晰度。
     if depth < 3 and '#EXT-X-STREAM-INF' in text.upper():
@@ -1708,7 +1707,7 @@ def _revproxy_spider():
 
 
 def _seg_fetch_bytes(target, headers, timeout=SRV_TIMEOUT, range_header=None):
-    """经当前 opener 拉字节; 代理连接层失败标死并直连重试一次。
+    """经当前 opener 拉字节; 代理连接层失败标死并终止, 不直连重试。
     返回 (data, ctype, status, content_range, accept_ranges)。"""
     sp = get_spider()
     hdrs = dict(headers)
@@ -1738,7 +1737,6 @@ def _seg_fetch_bytes(target, headers, timeout=SRV_TIMEOUT, range_header=None):
         reason = getattr(e, "reason", e)
         if sp._proxy_alive() and _conn_layer_fail(reason):
             sp._mark_proxy_dead()
-            return _once(sp._opener_for(target), timeout)
         raise
 
 
@@ -1843,11 +1841,14 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
         if not target.startswith(("http://", "https://")):
             self._send(400, "bad url\n")
             return
-        # 回环反代: 代理存活放行任意 http(s); 代理死亡仅白名单 (防内网 SSRF)
-        if not _revproxy_host_ok(target, _revproxy_spider()._proxy_alive()):
+        sp = _revproxy_spider()
+        if not sp._proxy_alive():
+            self._send(502, "proxy unavailable\n")
+            return
+        # 插件反代只处理代理请求, 代理失效后不得直连目标
+        if not _revproxy_host_ok(target, True):
             self._send(403, "host not allowed\n")
             return
-        sp = _revproxy_spider()
         ref, origin = _site_ref_origin()
         headers = {
             "User-Agent": sp._ua,
@@ -1882,11 +1883,14 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
         if not target.startswith(("http://", "https://")):
             self._send(400, "bad url\n")
             return
-        # 回环反代: 代理存活放行任意 http(s); 代理死亡仅白名单 (防内网 SSRF)
-        if not _revproxy_host_ok(target, _revproxy_spider()._proxy_alive()):
+        sp = _revproxy_spider()
+        if not sp._proxy_alive():
+            self._send(502, "proxy unavailable\n")
+            return
+        # 插件反代只处理代理请求, 代理失效后不得直连目标
+        if not _revproxy_host_ok(target, True):
             self._send(403, "host not allowed\n")
             return
-        sp = _revproxy_spider()
         try:
             body = fetch_abs_playlist(target)
             if sp._proxy_alive():
