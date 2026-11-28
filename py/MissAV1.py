@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.17
+# 版本: 1.0.18
 # 更新简介:
+#   v1.0.18
+#     - 修复 OK影视无法访问 127.0.0.1 /seg 时封面仍空白: 故障图床/占位图改为内嵌 PNG,
+#       无代理或反代失败也返回本地图片, 不产生封面外网请求且不泄露真实 IP
 #   v1.0.17
 #     - 修复 d.surrit.mrstcdn.store TLS 握手失败导致封面 /seg 返回 502:
 #       原图失败时经同一代理回退到带影片编号的 dummyimage 占位图, 禁止直连
@@ -96,6 +99,7 @@
 import sys
 import re
 import json
+import base64
 import html as html_lib
 import urllib.request
 import urllib.parse
@@ -118,6 +122,10 @@ _SEG_ALLOWED_HOSTS = frozenset((
     "missav.ws",
     "dummyimage.com",
 ))
+
+# 无网络本地占位图: 避免 OK影视无法访问回环反代或代理失效时出现空白
+_LOCAL_NO_COVER_B64 = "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"
+_LOCAL_NO_COVER_URI = "data:image/png;base64," + _LOCAL_NO_COVER_B64
 
 # 服务模式置 True: 封面由 Handler 按请求 Host 改写 /seg, 不用 127.0.0.1 反代
 # (否则局域网订阅端拿不到服务器回环地址)
@@ -457,17 +465,20 @@ class Spider(SpiderBase):
         return self._maybe_seg(p)
 
     def _maybe_seg(self, url):
-        """插件模式封面走本机反代; 代理不可用或反代失败时关闭图片请求。"""
+        """可用封面走代理; 已知故障图床及占位图使用无网络的本地 PNG。"""
         if not url:
-            return ""
+            return _LOCAL_NO_COVER_URI
         if _static_mode or _srv_mode:
             return url
+        host = (urlparse(url).hostname or "").lower()
+        if host in ("d.surrit.mrstcdn.store", "dummyimage.com"):
+            return _LOCAL_NO_COVER_URI
         if not self._proxy_alive() or not url.startswith(("http://", "https://")):
-            return ""
+            return _LOCAL_NO_COVER_URI
         port = _ensure_revproxy(self)
         if not port:
-            _log("反代启动失败, 放弃封面直连以隐藏真实 IP: %s" % url)
-            return ""
+            _log("反代启动失败, 使用本地封面以隐藏真实 IP: %s" % url)
+            return _LOCAL_NO_COVER_URI
         return _seg_proxy_url(url, "127.0.0.1:%d" % port)
 
     def _raw_fetch(self, target_url, host_ctx=""):
@@ -1858,7 +1869,10 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             return
         sp = _revproxy_spider()
         if not sp._proxy_alive():
-            self._send(502, "proxy unavailable\n")
+            if re.search(r"\.(?:jpe?g|png|webp)$", urlparse(target).path, re.I):
+                self._send(200, base64.b64decode(_LOCAL_NO_COVER_B64), "image/png")
+            else:
+                self._send(502, "proxy unavailable\n")
             return
         # 插件反代只处理代理请求, 代理失效后不得直连目标
         if not _revproxy_host_ok(target, True):
@@ -1902,6 +1916,8 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
                     return
                 except Exception:
                     pass
+                self._send(200, base64.b64decode(_LOCAL_NO_COVER_B64), "image/png")
+                return
             self._send(502, "seg fetch failed\n")
 
     def _handle_pl(self, qs):
