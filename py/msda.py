@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
-# 列表页签：全部新作(lists/new) / 有磁链(lists/links) / 可播(lists/playable)
+# 列表页签：全部新作(lists/new) / 有磁链(lists/links) / 可播(lists/playable) / 播放排行(lists/play-rank)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.1.2 网页查验同步：补播放排行页签 tab=play_rank + 周期筛选 period=all/7d/30d → /v1/lists/play-rank（网页新入口，实测 200）。
 # v1.1.1 分类出图修复：正常图床直连；连接失败仅跳过该 host 的直连并自动回退显式/图片专用/本机代理（常见端口实测探测），成功线路缓存复用；单图 403/404/解码失败不再整 host 拉黑，冷却期也不再返回空 vod_pic；连接/读取超时拆为 4s/12s。
 # v1.1.0 出图根因修复：自建 127.0.0.1/pic/ 封面服务（vod_pic 短链，盒子只拉本机）+ _shrink_pic Pillow 兜底降采样 ≤720px + 图片 8s 短超时 + 连接层失败整 host 冷却 600s（heydouga/tokyo-hot 等不拖页）；磁盘缓存键 v3。
 # v1.0.9 验收修正：TLS verify 默认 True（ext.verify=false 显式关闭）；页签文案改回 filter-chip 的 有磁链/可播（v1.0.8 误用列表标题）；LTX 组名改回 LTX（同前误用标题）。115 cookie 默认保留（用户要求）。
@@ -1459,13 +1460,14 @@ class Spider:
 
     @staticmethod
     def _tab_group(init="new"):
-        """列表页签：全部新作 / 有磁链 / 可播（对齐网页 filter-chip 按钮文案；
-        最新有磁链/现在可播 是列表标题，不作页签名）"""
+        """列表页签：全部新作 / 有磁链 / 可播 / 播放排行（对齐网页 filter-chip
+        及 tab=play_rank；最新有磁链/现在可播 是列表标题，不作页签名）"""
         return {"key": "tab", "name": "页签", "init": init,
                 "value": [
                     {"n": "全部新作", "v": "new"},
                     {"n": "有磁链", "v": "links"},
                     {"n": "可播", "v": "playable"},
+                    {"n": "播放排行", "v": "play_rank"},
                 ]}
 
     @staticmethod
@@ -1476,6 +1478,17 @@ class Spider:
                     {"n": "7天", "v": "7"},
                     {"n": "14天", "v": "14"},
                     {"n": "30天", "v": "30"},
+                ]}
+
+    @staticmethod
+    def _period_group():
+        """排行周期（对齐网页 play_rank entity-pill：all/7d/30d，默认 all；
+        仅 tab=play_rank 生效 → /v1/lists/play-rank?period=）"""
+        return {"key": "period", "name": "周期（仅播放排行）", "init": "all",
+                "value": [
+                    {"n": "全部", "v": "all"},
+                    {"n": "最近7天", "v": "7d"},
+                    {"n": "最近30天", "v": "30d"},
                 ]}
 
     @staticmethod
@@ -1534,7 +1547,8 @@ class Spider:
                 continue
             classes.append(dict(c))
         tab_days = [self._tab_group("new"), self._days_group(),
-                    self._tags_group(), self._ltx_group()]
+                    self._tags_group(), self._ltx_group(),
+                    self._period_group()]
         filters = {}
         for tid in ("av", "fc2", "uncensored"):
             if tid == "uncensored" and not self.enable_uncensored:
@@ -1575,7 +1589,7 @@ class Spider:
         return {"list": lst[:50]}
 
     def _list_params(self, fs, page, limit=None):
-        """筛选 → lists/new|links|playable 查询参数"""
+        """筛选 → lists/new|links|playable|play-rank 查询参数"""
         limit = limit or self.page_size
         params = {"limit": limit, "page": page}
         tab = _to_text(fs.get("tab") or "new")
@@ -1593,6 +1607,13 @@ class Spider:
             # 网页 playable 分区 ltx=1 仅 LTX 破解
             if _to_text(fs.get("ltx") or "") == "1":
                 params["ltx"] = 1
+        elif tab == "play_rank":
+            # 网页 play_rank：/v1/lists/play-rank?period=all|7d|30d
+            path = "/v1/lists/play-rank"
+            period = _to_text(fs.get("period") or "all").strip().lower()
+            if period not in ("all", "7d", "30d"):
+                period = "all"
+            params["period"] = period
         else:
             path = "/v1/lists/new"
             # av 板块网页对「今日」用 since/until；其余用 days
