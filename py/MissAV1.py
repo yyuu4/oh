@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.15
+# 版本: 1.0.16
 # 更新简介:
+#   v1.0.16
+#     - 修复代理备用站点抓取成功后未清除 _proxy_dead, 导致首页各分类封面被统一留空;
+#       代理请求成功即恢复存活状态, 手动直连与失败关闭规则不变
 #   v1.0.15
 #     - 隐私规则: 代理正片/代理备用仅走代理, 代理或反代不可用返回空地址;
 #       正片专线/备用线路仅由用户手动选择后直连
@@ -489,6 +492,10 @@ class Spider(SpiderBase):
                         raw = zlib.decompress(raw, -zlib.MAX_WBITS)
                 text = raw.decode("utf-8", errors="ignore")
                 self._proxy_fail = 0
+                if self._proxy_ok and getattr(self, "_opener_proxy", None):
+                    # 备用站点经同一代理成功也证明代理已恢复, 清除旧的失效标记
+                    self._proxy_dead = False
+                    self._prefer_direct = False
                 return {"code": resp.getcode(), "text": text, "final_url": resp.geturl()}
         except urllib.error.HTTPError as e:
             # HTTP 错误 = 代理已连通对端, 但 400/403/407/502/504 连续出现
