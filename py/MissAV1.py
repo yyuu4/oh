@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.16
+# 版本: 1.0.17
 # 更新简介:
+#   v1.0.17
+#     - 修复 d.surrit.mrstcdn.store TLS 握手失败导致封面 /seg 返回 502:
+#       原图失败时经同一代理回退到带影片编号的 dummyimage 占位图, 禁止直连
+#     - 反代内代理请求成功后同步恢复存活状态; 原图 CDN 恢复后自动使用真实封面
 #   v1.0.16
 #     - 修复代理备用站点抓取成功后未清除 _proxy_dead, 导致首页各分类封面被统一留空;
 #       代理请求成功即恢复存活状态, 手动直连与失败关闭规则不变
@@ -1733,7 +1737,11 @@ def _seg_fetch_bytes(target, headers, timeout=SRV_TIMEOUT, range_header=None):
     try:
         opener = sp._opener_for(target)
         to = PROXY_HOP_TIMEOUT if sp._proxy_alive() else timeout
-        return _once(opener, to)
+        result = _once(opener, to)
+        if sp._proxy_ok and getattr(sp, "_opener_proxy", None):
+            sp._proxy_dead = False
+            sp._proxy_fail = 0
+        return result
     except urllib.error.HTTPError as e:
         if sp._proxy_alive() and e.code in (400, 403, 407, 502, 504):
             sp._proxy_fail += 1
@@ -1883,6 +1891,17 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
                 extra["Content-Range"] = crange
             self._send(code, data, ctype, extra)
         except Exception:
+            # 原图 CDN 故障时仍经同一代理取占位图, 不直连、不泄露真实 IP
+            if re.search(r"\.(?:jpe?g|png|webp)$", urlparse(target).path, re.I):
+                parts = urlparse(target).path.strip("/").split("/")
+                label = unquote(parts[-2]).upper() if len(parts) >= 2 else "NO_COVER"
+                fallback = "https://dummyimage.com/640x360/1e293b/ffffff.png?text=%s" % quote(label or "NO_COVER")
+                try:
+                    data, ctype, code, crange, arange = _seg_fetch_bytes(fallback, headers)
+                    self._send(200, data, ctype)
+                    return
+                except Exception:
+                    pass
             self._send(502, "seg fetch failed\n")
 
     def _handle_pl(self, qs):
