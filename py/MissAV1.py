@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.25
+# 版本: 1.0.27
 # 更新简介:
+#   v1.0.27
+#     - 封面缺失或图床短路故障时统一显示彩色首字母卡片, 不再出现 NO_COVER
+#   v1.0.26
+#     - 详情页大封面改走 d-surrit 同源图 (fourhoi 对部分影片 403, 曾导致整页 NO_COVER)
+#     - 女优一览/排行缺人像时改显示彩色首字母卡片, 不再出现 NO_COVER
 #   v1.0.25
 #     - 恢复「全部类型」和「全部发行商」的彩色首字母封面: 不再把 dummyimage 强制
 #       换成 NO_COVER 本地占位, 改为经 7144 正常加载 (实测 200 image/png)
@@ -156,6 +161,30 @@ _SEG_ALLOWED_HOSTS = frozenset((
 # 无网络本地占位图: 避免 OK影视无法访问回环反代或代理失效时出现空白
 _LOCAL_NO_COVER_B64 = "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"
 _LOCAL_NO_COVER_URI = "data:image/png;base64," + _LOCAL_NO_COVER_B64
+
+# 封面缺失/图床故障时的统一外观: 彩色首字母卡片
+_COVER_CARD_COLORS = (
+    ("1e3a8a", "60a5fa"), ("14532d", "4ade80"), ("701a75", "f472b6"),
+    ("7c2d12", "fb923c"), ("312e81", "818cf8"), ("831843", "fb7185"),
+)
+
+
+def _cover_letter_card(ref):
+    """按影片编号/名称生成彩色首字母卡片, 避免出现 NO_COVER。"""
+    badge = "?"
+    try:
+        parsed = urllib.parse.urlparse(ref or "")
+        label = (urllib.parse.parse_qs(parsed.query).get("text") or [""])[0].strip()
+        if not label or label.upper() == "NO_COVER":
+            parts = [x for x in unquote(parsed.path).strip("/").split("/")
+                     if x and not x.lower().startswith("cover")]
+            label = parts[-1] if parts else ""
+        label = re.sub(r"^\d{2,4}x\d{2,4}$", "", label).replace("-", " ").strip()
+        badge = label.upper()[:1] or "?"
+    except Exception:
+        pass
+    bg, fg = _COVER_CARD_COLORS[sum(ord(c) for c in badge) % len(_COVER_CARD_COLORS)]
+    return "https://dummyimage.com/640x360/%s/%s.png?text=%s" % (bg, fg, quote(badge))
 
 # 服务模式置 True: 封面由 Handler 按请求 Host 改写 /seg, 不用 127.0.0.1 反代
 # (否则局域网订阅端拿不到服务器回环地址)
@@ -391,7 +420,8 @@ class Spider(SpiderBase):
             p = urllib.parse.urljoin(self.baseHost, p)
 
         if not p and fallback_id:
-            p = "https://fourhoi.com/%s/cover-t.jpg" % fallback_id
+            # 与列表同源的封面更稳定; fourhoi 对部分影片返回 403
+            p = "https://d-surrit.mrstcdn.store/%s/cover-t.jpg" % fallback_id
 
         if not p:
             p = "https://dummyimage.com/640x360/1e293b/ffffff.png?text=NO_COVER"
@@ -413,7 +443,10 @@ class Spider(SpiderBase):
             with _COVER_HOST_LOCK:
                 failed_at = _COVER_HOST_FAIL.get(host, 0)
             if failed_at and _time.time() - failed_at < _COVER_HOST_RETRY_SECS:
-                return _LOCAL_NO_COVER_URI
+                # 图床短期故障: 用彩色首字母卡片顶替, 不再出现 NO_COVER
+                if host == "dummyimage.com":
+                    return _LOCAL_NO_COVER_URI
+                url = _cover_letter_card(url)
         if not self._proxy_alive() or not url.startswith(("http://", "https://")):
             return _LOCAL_NO_COVER_URI
         port = _ensure_revproxy(self)
@@ -699,7 +732,6 @@ class Spider(SpiderBase):
 
                 pic_m = re.search(r'(?:data-src|data-original|src)=["\']([^"\']+\.(?:jpg|jpeg|png|webp)[^"\']*)["\']', block, re.I)
                 raw_pic = pic_m.group(1).strip() if pic_m else ""
-                clean_pic = self._clean_pic_url(raw_pic)
 
                 alt_m = re.search(r'alt=["\']([^"\']+)["\']', block)
                 title = alt_m.group(1).strip() if alt_m else ""
@@ -716,6 +748,16 @@ class Spider(SpiderBase):
                     title = "女优"
 
                 title = html_lib.unescape(title)
+
+                if raw_pic:
+                    clean_pic = self._clean_pic_url(raw_pic)
+                else:
+                    # 缺人像时改用彩色首字母卡片, 不再显示 NO_COVER
+                    label = title if title != "女优" else urllib.parse.unquote(href.rstrip("/").rsplit("/", 1)[-1]).replace("-", " ")
+                    bg_color, fg_color = self.color_palette[len(seen_ids) % len(self.color_palette)]
+                    clean_pic = self._maybe_seg(
+                        "https://dummyimage.com/640x360/%s/%s.png?text=%s" % (
+                            bg_color, fg_color, quote((label or "?").strip().upper()[:1] or "?")))
 
                 if is_ranking:
                     rank_m = re.search(r'(第\s*\d+\s*名)', block)
@@ -1106,7 +1148,7 @@ class Spider(SpiderBase):
             play_froms.append("备用线路")
             play_urls.append("原画备线$%s" % backup_m3u8)
 
-        pic = "https://fourhoi.com/%s/cover-n.jpg" % vid
+        pic = "https://d-surrit.mrstcdn.store/%s/cover-n.jpg" % vid
 
         result = {
             "list": [{
@@ -1944,16 +1986,17 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             if code == 206 and crange:
                 extra["Content-Range"] = crange
             self._send(code, data, ctype, extra)
-        except Exception:
+        except Exception as seg_err:
             # 原图 CDN 故障时仍经 7144 取占位图, 不直连、不泄露真实 IP
             if is_image:
                 host = (urlparse(target).hostname or "").lower()
-                if host:
+                # 404 只代表该图不存在, 不应连带拉黑整个图床
+                if host and getattr(seg_err, "code", None) != 404:
                     with _COVER_HOST_LOCK:
                         _COVER_HOST_FAIL[host] = _time.time()
                 parts = urlparse(target).path.strip("/").split("/")
                 label = unquote(parts[-2]).upper() if len(parts) >= 2 else "NO_COVER"
-                fallback = "https://dummyimage.com/640x360/1e293b/ffffff.png?text=%s" % quote(label or "NO_COVER")
+                fallback = _cover_letter_card(target if label.upper() != "NO_COVER" else "")
                 try:
                     data, ctype, code, crange, arange = _seg_fetch_bytes(fallback, headers)
                     self._send(200, data, ctype)
