@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.24
+# 版本: 1.0.25
 # 更新简介:
+#   v1.0.25
+#     - 恢复「全部类型」和「全部发行商」的彩色首字母封面: 不再把 dummyimage 强制
+#       换成 NO_COVER 本地占位, 改为经 7144 正常加载 (实测 200 image/png)
 #   v1.0.24
 #     - 修复冷启动进入详情页慢: 主站候选改为 fans/media 优先、missav.ws 置最后,
 #       直连超时的域名 10 分钟内不再尝试; 实测 18.57 秒降至 2.54 秒
@@ -406,8 +409,6 @@ class Spider(SpiderBase):
         if _static_mode or _srv_mode:
             return url
         host = (urlparse(url).hostname or "").lower()
-        if host == "dummyimage.com":
-            return _LOCAL_NO_COVER_URI
         if host:
             with _COVER_HOST_LOCK:
                 failed_at = _COVER_HOST_FAIL.get(host, 0)
