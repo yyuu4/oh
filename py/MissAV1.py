@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.31
+# 版本: 1.0.32
 # 更新简介:
+#   v1.0.32
+#     - 修复简介不显示: vod_content 恢复为纯简介正文 (回到以往位置, 详情信息最后);
+#       番号/发行商/系列/标签改到 vod_remarks, 发行日期/类型仍走 vod_year/vod_class
+#     - 修复看过的影片再次打开历史记录不显示图片: vod_pic 不再返回 data:image URI
+#       (Glide 不支持), 代理死亡/图床故障时也统一返回本机反代 /seg 的 http URL,
+#       由 /seg 输出本地彩色首字母卡片字节兜底, 不直连、不漏 IP
+#   v1.0.31
 #   v1.0.31
 #     - 详情页与网页端对齐: 补齐发行日期、番号、类型、发行商、系列、标签;
 #       按真实页面 info 区 <span>字段:</span> 行解析 (标签兼容繁体「标籤」),
@@ -577,26 +584,29 @@ class Spider(SpiderBase):
         return self._maybe_seg(p)
 
     def _maybe_seg(self, url):
-        """可用封面走 7144; 图床短期故障时使用本地 PNG, 之后自动重试。"""
-        if not url:
-            return _local_letter_card_datauri("")
+        """封面统一返回本机反代 /seg 的 http URL: 代理存活时经 7144 拉图;
+        代理死亡/图床故障时由 /seg 输出本地彩色首字母卡片字节兜底。
+        vod_pic 绝不返回 data URI —— OK 影视历史记录等场景的 Glide 加载器
+        不支持 data:image, 会导致「看过的影片再次打开不显示图片」。"""
         if _static_mode or _srv_mode:
             return url
+        if not url:
+            url = _cover_letter_card("")
+        if not url.startswith(("http://", "https://")):
+            return _local_letter_card_datauri(url)
         host = (urlparse(url).hostname or "").lower()
         if host:
             with _COVER_HOST_LOCK:
                 failed_at = _COVER_HOST_FAIL.get(host, 0)
             if failed_at and _time.time() - failed_at < _COVER_HOST_RETRY_SECS:
-                # 图床短期故障: 用彩色首字母卡片顶替, 不再出现 NO_COVER
-                if host == "dummyimage.com":
-                    return _local_letter_card_datauri(url)
-                url = _cover_letter_card(url)
-        if not self._proxy_alive() or not url.startswith(("http://", "https://")):
-            return _local_letter_card_datauri(url)
+                # 图床短期故障: 目标换成彩色首字母卡片, /seg 拉不到再回退本地卡片
+                if host != "dummyimage.com":
+                    url = _cover_letter_card(url)
         port = _ensure_revproxy(self)
         if not port:
             _log("反代启动失败, 使用本地封面以隐藏真实 IP: %s" % url)
             return _local_letter_card_datauri(url)
+        # 代理死亡同样返回 /seg URL: handler 判代理死亡后回退本地卡片, 不直连、不漏 IP
         return _seg_proxy_url(url, "127.0.0.1:%d" % port)
 
     def _raw_fetch(self, target_url, host_ctx="", main_direct=False):
@@ -1299,24 +1309,14 @@ class Spider(SpiderBase):
         series = _info_values("系列")
         labels = _info_values("标[签籤]")  # 页面标签行为繁体「标籤」, 兼容简体
 
-        # 元信息拼到简介前部, 保证任何客户端都能看到完整字段
-        meta_lines = []
-        if code_text:
-            meta_lines.append("番号: " + code_text)
-        if release_date:
-            meta_lines.append("发行日期: " + release_date)
-        if genres:
-            meta_lines.append("类型: " + ", ".join(genres))
-        if makers:
-            meta_lines.append("发行商: " + ", ".join(makers))
-        if series:
-            meta_lines.append("系列: " + ", ".join(series))
-        if labels:
-            meta_lines.append("标签: " + ", ".join(labels))
-        full_content = escaped_desc
-        if meta_lines:
-            head = "\n".join(meta_lines).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            full_content = head + ("\n\n" + escaped_desc if escaped_desc else "")
+        # 元信息走标准字段展示: 发行日期→vod_year/vod_pubdate, 类型→vod_class,
+        # 番号/发行商/系列/标签→vod_remarks; vod_content 只保留简介正文,
+        # 多行元信息塞进简介会把客户端简介区顶成只显示首行「番号:xxx」
+        remarks_parts = []
+        for t in [code_text] + makers + series + labels:
+            if t and t not in remarks_parts:
+                remarks_parts.append(t)
+        vod_remarks = " · ".join(remarks_parts)
 
         surrit_uuid = self._extract_surrit_uuid(html)
 
@@ -1359,8 +1359,8 @@ class Spider(SpiderBase):
                 "vod_pubdate": release_date,
                 "vod_class": ", ".join(genres),
                 "type_name": genres[0] if genres else "",
-                "vod_remarks": "",
-                "vod_content": full_content,
+                "vod_remarks": vod_remarks,
+                "vod_content": escaped_desc,
                 "vod_play_from": "$$$".join(play_froms) if play_froms else "正片专线",
                 "vod_play_url": "$$$".join(play_urls) if play_urls else ("超清原画正片$" + cand_urls[0])
             }]
