@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.33
+# 版本: 1.0.34
 # 更新简介:
+#   v1.0.34
+#     - 修复代理正片首击播不出的真正根因: surrit 把 HLS 视频分片伪装成图片扩展名
+#       (/<uuid>/720p/video0.jpeg, 内容实为 MP2T), /seg 按扩展名当图片处理,
+#       文件头校验把 MP2T 误判为「非图片响应」并回退彩色首字母卡片 —— 播放器
+#       首击 (无 Range) 收到 PNG 无法解码; 带 Range 的重试绕过校验故能播。
+#       修复: /seg 按清晰度目录识别视频分片, 不做图片缓存/文件头校验/卡片兜底,
+#       直接透传 video/MP2T, 失败回 502 供播放器重试; 分片失败不杀代理的保护不变。
+#       实测: 修复前 /seg 分片返回 1559 字节 PNG 卡片, 修复后返回 601600 字节 MP2T
+#     - 清单缓存 TTL 回退 90s (v1.0.33 的 300s 撤回); 详情缓存命中预热与
+#       playerContent /pl 前预热保留, 覆盖历史记录直接播放的冷启动
+#   v1.0.33
 #   v1.0.33
 #     - 修复代理正片首击再次播不出: 根因是命中详情缓存 (300s) 时直接返回、
 #       跳过播放清单预热, 而清单缓存 90s 更短 —— 再次进入详情/历史记录播放时
@@ -1546,7 +1557,7 @@ PROXY_HOP_TIMEOUT = 8  # 固定代理首跳短超时: 失败不自动直连, 避
                        # 8s: 适配 ExoPlayer/OK影视 ~8s 的 /pl 读超时, 冷链路也尽量一次成功
 SRV_VID_CACHE_SECS = 120  # 解析出的播放地址缓存秒数
 SRV_CACHE_MAX = 512  # _cat_cache/_vid_cache 最大条数, 超出按最旧淘汰
-_PL_CACHE_TTL = 300  # 播放清单 (解析+改写后) 缓存秒数, 与详情缓存一致; 预热后首次播放秒开
+_PL_CACHE_TTL = 90  # 播放清单 (解析+改写后) 缓存秒数; 详情页预热后首次播放秒开
 
 # 纯文件夹导航分类: /all.m3u 与预热跳过 (无直接可播放条目, 抓了也是 0 条)
 M3U_SKIP = frozenset(("actresses", "actresses_ranking", "genres", "makers"))
@@ -2257,6 +2268,13 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             self._send(400, "bad url\n")
             return
         is_image = bool(re.search(r"\.(?:jpe?g|png|webp)$", urlparse(target).path, re.I))
+        # surrit 把 HLS 视频分片伪装成图片扩展名 (/<uuid>/720p/video0.jpeg, 内容实为 MP2T):
+        # 绝不能按图片处理 —— 否则文件头校验把 MP2T 误判为「非图片响应」并回退彩色卡片,
+        # 播放器首击收到 PNG 无法解码 (带 Range 的重试绕过校验, 故表现为首次播不出)。
+        # 分片判定用清晰度目录, 封面 (cover-n.jpg) 与 dummyimage 卡片均不受影响;
+        # _seg_fetch_bytes 中分片仍按图片类对待, 分片失败不杀全局代理, 该保护不变。
+        if is_image and re.search(r'/(?:\d{3,4}p|4k)/[^/]+\.(?:jpe?g|png|webp)$', urlparse(target).path, re.I):
+            is_image = False
         rng = self.headers.get("Range")
         # 图片且非 Range 请求: 命中内存缓存直接返回, 不再重复握手下载
         if is_image and not rng:
