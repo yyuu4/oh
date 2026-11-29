@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.34
+# 版本: 1.0.35
 # 更新简介:
+#   v1.0.35
+#     - 根治代理正片「首击播不出、备用能播、备用播后正片也能播」: 正片 playlist.m3u8
+#       是 master, 原来 /pl 把 master 解析+variant 子清单两跳合并进一次播放器请求,
+#       慢网络首击必超 8s 读超时; 备用仅单跳故能播, 备用播后连接/缓存热了正片也能播。
+#       修复: 新增 _resolve_media_playlist, master→variant 解析前置到 playerContent
+#       与预热 (小文件+映射缓存 1800s), /pl 从此只承担「媒体清单」单跳, 与备用同量级;
+#       清晰度仍按 master 自动优选 (1080p 影片正片不受影响);
+#       /pl 对 master 保留两跳展开作兼容兜底; localProxy 未改, 走同一 /pl 兼容路径
+#   v1.0.34
 #   v1.0.34
 #     - 修复代理正片首击播不出的真正根因: surrit 把 HLS 视频分片伪装成图片扩展名
 #       (/<uuid>/720p/video0.jpeg, 内容实为 MP2T), /seg 按扩展名当图片处理,
@@ -1415,8 +1424,9 @@ class Spider(SpiderBase):
                 return ""
             local = "127.0.0.1:%d" % port
             if ".m3u8" in u.lower():
-                # 与 /pl 在途单飞共享: 未经详情页 (如历史记录直接播放) 也提前开抓,
-                # 避免播放器请求到来时才冷启动 master→子清单两跳
+                # 代理正片 master 先解析成 variant 媒体清单 (小文件+映射缓存):
+                # /pl 只承担「媒体清单」单跳, 与代理备用同量级, 首击不再两跳超时
+                u = _resolve_media_playlist(u)
                 _pl_prewarm_async(u)
                 return "http://%s/pl?u=%s" % (local, quote(u, safe=""))
             return _seg_proxy_url(u, local)
@@ -2064,6 +2074,57 @@ def _pl_fetch_cached(target, rewrite_host):
             ev.set()
 
 
+# master→variant 映射缓存: 代理正片 playlist.m3u8 是 master, 若在 /pl 内把
+# master 解析+variant 子清单两跳合并进一次播放器请求, 慢网络首击必超 8s 读超时
+# (备用仅单跳故能播, 备用播后连接/缓存热了正片也能播)。提前解析成媒体清单地址,
+# /pl 就只剩「媒体清单」单跳, 与备用同量级。映射不含 token, 可长缓存。
+_MASTER_VARIANT = {}
+_MASTER_VARIANT_TTL = 1800
+
+
+def _fetch_m3u8_layer(url):
+    """经 7144 拉一层 m3u8 文本 (不展开 variant), 返回 (text, final_url)。绝不直连。"""
+    sp = get_spider()
+    ref, origin = _site_ref_origin()
+    req = urllib.request.Request(url, headers={
+        "User-Agent": sp._ua, "Referer": ref, "Origin": origin,
+        "Accept": "application/vnd.apple.mpegurl,application/x-mpegURL,*/*",
+        "Connection": "keep-alive",
+    })
+    opener = sp._opener_for(url)
+    to = PROXY_HOP_TIMEOUT if sp._proxy_alive() else SRV_TIMEOUT
+    with opener.open(req, timeout=to) as r:
+        raw = r.read()
+        enc = getattr(r, "headers", {}).get("Content-Encoding", "")
+        if raw.startswith(b"\x1f\x8b") or enc == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                pass
+        return raw.decode("utf-8", "replace"), r.geturl()
+
+
+def _resolve_media_playlist(url):
+    """master m3u8 → 选中的 variant 媒体清单地址 (带映射缓存);
+    已是媒体清单或解析失败时返回原 url (后者走 /pl 原两跳展开兜底)。"""
+    if not url.rstrip("/").lower().endswith("/playlist.m3u8"):
+        return url
+    now = _time.time()
+    with _PL_LOCK:
+        hit = _MASTER_VARIANT.get(url)
+    if hit and now - hit[0] < _MASTER_VARIANT_TTL:
+        return hit[1]
+    try:
+        text, final = _fetch_m3u8_layer(url)
+        selected = _select_hls_variant(text, final) if "#EXT-X-STREAM-INF" in text.upper() else ""
+        result = selected or final or url
+    except Exception:
+        return url
+    with _PL_LOCK:
+        _MASTER_VARIANT[url] = (now, result)
+    return result
+
+
 def _pl_prewarm_async(target):
     """详情页后台预热: 提前解析并缓存播放清单, 首次播放秒开; 已缓存/在途则跳过。"""
     if _pl_cache_get(target) is not None:
@@ -2076,7 +2137,8 @@ def _pl_prewarm_async(target):
         try:
             port = _revproxy.get("port") or _ensure_revproxy()
             local = "127.0.0.1:%d" % port if port else None
-            _pl_fetch_cached(target, local)
+            # master 先解析 variant 再缓存媒体清单, 首击 /pl 直接命中单跳缓存
+            _pl_fetch_cached(_resolve_media_playlist(target), local)
         except Exception:
             pass
 
