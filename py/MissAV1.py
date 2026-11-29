@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.32
+# 版本: 1.0.33
 # 更新简介:
+#   v1.0.33
+#     - 修复代理正片首击再次播不出: 根因是命中详情缓存 (300s) 时直接返回、
+#       跳过播放清单预热, 而清单缓存 90s 更短 —— 再次进入详情/历史记录播放时
+#       清单已过期, 首击冷启动 master→子清单两跳超播放器 8s 读超时 (备用单跳故能播)。
+#       修复: 命中详情缓存也预热; playerContent 代理线返回 /pl 前同步预热
+#       (在途单飞共享, 历史记录直接播放也覆盖); 清单缓存 TTL 90s→300s 与详情对齐
+#   v1.0.32
 #   v1.0.32
 #     - 修复简介不显示: vod_content 恢复为纯简介正文 (回到以往位置, 详情信息最后);
 #       番号/发行商/系列/标签改到 vod_remarks, 发行日期/类型仍走 vod_year/vod_class
@@ -1210,6 +1217,12 @@ class Spider(SpiderBase):
         with _cache_lock:
             hit = _detail_cache.get(raw_id)
         if hit and now - hit[0] < DETAIL_CACHE_TTL:
+            # 命中详情缓存也必须预热播放清单: 清单缓存 90s 可能已过期,
+            # 否则再次进入详情/历史记录播放时, 代理正片首击冷启动两跳超播放器读超时
+            try:
+                _prewarm_detail_playlist(hit[1])
+            except Exception:
+                pass
             return hit[1]
 
         if "@@" in raw_id:
@@ -1391,6 +1404,9 @@ class Spider(SpiderBase):
                 return ""
             local = "127.0.0.1:%d" % port
             if ".m3u8" in u.lower():
+                # 与 /pl 在途单飞共享: 未经详情页 (如历史记录直接播放) 也提前开抓,
+                # 避免播放器请求到来时才冷启动 master→子清单两跳
+                _pl_prewarm_async(u)
                 return "http://%s/pl?u=%s" % (local, quote(u, safe=""))
             return _seg_proxy_url(u, local)
 
@@ -1530,7 +1546,7 @@ PROXY_HOP_TIMEOUT = 8  # 固定代理首跳短超时: 失败不自动直连, 避
                        # 8s: 适配 ExoPlayer/OK影视 ~8s 的 /pl 读超时, 冷链路也尽量一次成功
 SRV_VID_CACHE_SECS = 120  # 解析出的播放地址缓存秒数
 SRV_CACHE_MAX = 512  # _cat_cache/_vid_cache 最大条数, 超出按最旧淘汰
-_PL_CACHE_TTL = 90  # 播放清单 (解析+改写后) 缓存秒数; 详情页预热后首次播放秒开
+_PL_CACHE_TTL = 300  # 播放清单 (解析+改写后) 缓存秒数, 与详情缓存一致; 预热后首次播放秒开
 
 # 纯文件夹导航分类: /all.m3u 与预热跳过 (无直接可播放条目, 抓了也是 0 条)
 M3U_SKIP = frozenset(("actresses", "actresses_ranking", "genres", "makers"))
@@ -2054,6 +2070,19 @@ def _pl_prewarm_async(target):
             pass
 
     _threading.Thread(target=_run, daemon=True).start()
+
+
+def _prewarm_detail_playlist(result):
+    """从详情结果提取全部 m3u8 并后台预热 (命中详情缓存时调用)。"""
+    try:
+        v = result["list"][0]
+        for part in (v.get("vod_play_url") or "").split("$$$"):
+            if "$" in part:
+                u = part.split("$", 1)[1].strip()
+                if ".m3u8" in u.lower() and u.startswith(("http://", "https://")):
+                    _pl_prewarm_async(u)
+    except Exception:
+        pass
 
 
 def _seg_fetch_bytes(target, headers, timeout=SRV_TIMEOUT, range_header=None):
