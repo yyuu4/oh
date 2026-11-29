@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.27
+# 版本: 1.0.28
 # 更新简介:
+#   v1.0.28
+#     - 反代改用固定端口 47311, 避免每次启动换端口导致客户端缓存图片 URL 失效显示 NO COVER
+#     - /seg 校验图片文件头, CDN 返回 HTML 错误页时改给彩色卡片
+#     - 本地兜底图换成无色文字的渐变占位, 彻底移除 NO COVER 字样
 #   v1.0.27
 #     - 封面缺失或图床短路故障时统一显示彩色首字母卡片, 不再出现 NO_COVER
 #   v1.0.26
@@ -158,9 +162,19 @@ _SEG_ALLOWED_HOSTS = frozenset((
     "dummyimage.com",
 ))
 
-# 无网络本地占位图: 避免 OK影视无法访问回环反代或代理失效时出现空白
-_LOCAL_NO_COVER_B64 = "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"
+# 无网络本地占位图: 纯色渐变, 不含 NO COVER 字样
+_LOCAL_NO_COVER_B64 = "iVBORw0KGgoAAAANSUhEUgAAAoAAAAFoCAIAAABIUN0GAAAFL0lEQVR42u3VuXHCAABFQSrxiW+b++4OJBBQtQnICRg+IO3MVvCS13pY7AGAsJYEAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABwGPDjYg8AhBkwABgwABgwAGDAAFCnAc/3AECYAQOAAQOAAQMABgwAtRrwDgAIM2AAMGAAMGAAwIABwIABAAMGAAMGAAwYAG5wwE/zHQAQZsAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAB3OODZDgAIM2AAMGAAaMiAn2c7ACDMgAHAgAHAgAEAAwYAAwYADBgADBgAMGAAMGAAwIABwIABoEkD3gIAYQYMAAYMAAYMABgwABgwAGDAAHBnA36ZbQGAMAMGAAMGAAMGAAwYAAwYADBgADBgAODkgKdbACDMgAHAgAHAgAEAAwYAAwYADBgADBgAMGAAMGAAwIAB4EoDfp1uAYAwAwYAAwYAAwYADBgADBgAMGAAMGAAwIABwIABAAMGAAMGAAMGAAwYAOo24AoACDNgADBgADBgAOBSA25PKwAgrNWeVABAmAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABwmwN+m1QAQJgBA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQNAgwY8rgCAMAMGAAMGAAMGAAwYAGo14A0AEGbAAHCNAb+PNwBAmAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwADAccAf4w0AEGbAAGDAAGDAAMDFBjzaAABhBgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAHDmgD9HawAgzIABwIABwIABAAMGAAMGAAwYAAwYADBgADBgAMCAAcCAAcCAAQADBgADBgDOHfBwDQCEGTAAGDAAGDAAcKkBfw3XAECYAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAMBxwN/DNQAQZsAAcJ0BlwBAmAEDgAEDgAEDAAYMAHUa8KAEAMIMGAAMGAAMGAAwYAAwYADAgAHAgAEAAwYAAwYADBgADBgAmjPgn0EJAIQZMAAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMADc64H4JAIS1fvslABBmwABgwABgwADA5QZcAABhBgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwANRrwH/9AgAIM2AAMGAAMGAAwIABwIABAAMGAAMGAAwYAAwYADBgALjWgHsFABBmwABgwABgwACAAQOAAQMABgwABgwAnBpwp1cAAGEGDAAGDAAGDAAYMAAYMABgwABwdwNeAQBhBgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAM0ZcLe3AgDCDBgADBgAmjLg7goACDNgADBgADBgAMCAAcCAAQADBgADBgAMGAAMGAAwYAAwYAAwYADAgAHAgAEAAwaA+xtwr7sCAMIMGAAMGAAMGAAwYAAwYADAgAHAgAEAAwaAmxzwEgAIM2AAMGAAMGAAwIABoE4D7iwBgDADBgADBgADBgAMGABqNOB+ZwkAhBkwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAc/AOpBTJaCYREaAAAAABJRU5ErkJggg=="
 _LOCAL_NO_COVER_URI = "data:image/png;base64," + _LOCAL_NO_COVER_B64
+
+# 反代固定端口: 端口随机变化会让客户端缓存的图片 URL 全部失效并显示 NO COVER
+_REVPROXY_PORTS = (47311, 47312, 47313, 47314)
+
+# 合法图片文件头, 用于识别 CDN 返回的 HTML 错误页
+_IMG_MAGIC = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"RIFF", b"BM")
+
+
+def _is_image_bytes(data):
+    return bool(data) and any(data.startswith(x) for x in _IMG_MAGIC)
 
 # 封面缺失/图床故障时的统一外观: 彩色首字母卡片
 _COVER_CARD_COLORS = (
@@ -424,7 +438,7 @@ class Spider(SpiderBase):
             p = "https://d-surrit.mrstcdn.store/%s/cover-t.jpg" % fallback_id
 
         if not p:
-            p = "https://dummyimage.com/640x360/1e293b/ffffff.png?text=NO_COVER"
+            p = _cover_letter_card("")
 
         # 彻底移除 @Referer= 与 @User-Agent= 等 iOS 无法识别的语法糖后缀
         if "@Referer=" in p:
@@ -1736,8 +1750,18 @@ def _ensure_revproxy(spider=None):
         if _revproxy["httpd"] is not None and _revproxy["port"]:
             return _revproxy["port"]
         try:
-            httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RevProxyHandler)
-            port = httpd.server_address[1]
+            httpd = None
+            port = None
+            for candidate in _REVPROXY_PORTS:
+                try:
+                    httpd = ThreadingHTTPServer(("127.0.0.1", candidate), _RevProxyHandler)
+                    port = candidate
+                    break
+                except OSError:
+                    httpd = None
+            if httpd is None:
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), _RevProxyHandler)
+                port = httpd.server_address[1]
             t = _threading.Thread(target=httpd.serve_forever, daemon=True)
             t.start()
             _revproxy["httpd"] = httpd
@@ -1965,6 +1989,9 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
         try:
             data, ctype, code, crange, arange = _seg_fetch_bytes(
                 target, headers, range_header=rng)
+            # CDN 可能返回 200 的 HTML 错误页, 交给占位卡片兜底而不是把坏内容给客户端
+            if is_image and not rng and not _is_image_bytes(data):
+                raise ValueError("not an image response")
             if is_image:
                 host = (urlparse(target).hostname or "").lower()
                 with _COVER_HOST_LOCK:
