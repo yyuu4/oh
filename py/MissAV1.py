@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.39
+# 版本: 1.0.40
 # 更新简介:
+#   v1.0.40
+#     - 依据电视端诊断定位真因: player 行只有「正片专线」「代理备用」而无「代理正片」,
+#       说明首击失败的实为直连的「正片专线」(名字与「代理正片」相似易混淆)——它不走
+#       代理直连 CDN, 电视直连不通所致, 与走代理的「代理正片」无关
+#     -「正片专线」「备用线路」(直连线) 在代理可用时也改走 7144 反代, 不再裸连 CDN:
+#       修复电视首击失败, 且不漏真实 IP; 代理不可用时返回空地址, 同样绝不直连
+#     - playerContent 入口新增 pc入 诊断, 确认每个播放源是否被调用及传入的 id
+#   v1.0.39
 #   v1.0.39
 #     - 播放诊断改为详情页纯文本显示 (海报墙会截断且分片刷屏导致 /pl、player 行不可见):
 #       ① 分片仅在异常(非 MP2T/502)时记录, 正常 MP2T 与封面不再刷屏;
@@ -1461,6 +1469,7 @@ class Spider(SpiderBase):
             "Connection": "keep-alive"
         }
         flag_s = str(flag or "").strip()
+        _diag("pc入", "%s id=...%s" % (flag_s, str(id)[-28:]))
         # 代理存活: 播放地址改走本机反代 (playlist 用 /pl, 其它用 /seg), 设备不直连 CDN
         # 不查白名单 (回环反代放行任意 http(s)); 反代起失败则不回退直连 —— 会漏真实 IP
         def _via_revproxy(u):
@@ -1488,8 +1497,13 @@ class Spider(SpiderBase):
             else:
                 url = ""
         elif flag_s in ("正片专线", "备用线路"):
-            # 仅用户主动选择直连线路时返回原始 CDN 地址
-            pass
+            # 诊断发现电视端首击失败的实为直连的「正片专线」: 直连 CDN 不通。
+            # 代理可用时直连线也改走 7144 反代, 不再裸连 CDN (裸连既失败又漏真实 IP);
+            # 代理不可用时返回空地址, 同样绝不直连
+            if self._proxy_alive() and url.startswith(("http://", "https://")):
+                url = _via_revproxy(url)
+            else:
+                url = ""
         elif self._proxy_alive() and url.startswith(("http://", "https://")):
             url = _via_revproxy(url)
         else:
