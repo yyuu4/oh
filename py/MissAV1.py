@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.40
+# 版本: 1.0.41
 # 更新简介:
+#   v1.0.41 (用户已批准)
+#     - 根治电视首击失败: 诊断证实电视 OK 影视「自动播放首源」不调用 playerContent,
+#       直接用 vod_play_url 里的 CDN 原始地址直连 (电视直连不通故首击失败; 手动切源
+#       才调 playerContent 转代理故备用能播, 再点正片也能播; 手机版自动播放会调
+#       playerContent 故手机正常)。现把本机反代地址直接写进 vod_play_url, 调不调
+#       playerContent 都走 7144 代理; 反代未起回退 CDN 由 playerContent 兜底
+#     - playerContent 对本机反代地址原样返回不二次包装; 对 CDN 地址仍转代理(兼容旧缓存)
+#   v1.0.40
 #   v1.0.40
 #     - 依据电视端诊断定位真因: player 行只有「正片专线」「代理备用」而无「代理正片」,
 #       说明首击失败的实为直连的「正片专线」(名字与「代理正片」相似易混淆)——它不走
@@ -1411,18 +1419,29 @@ class Spider(SpiderBase):
             # 代理线与直连线共用对应 URL, 区分只在 playerContent 的 flag 分支。
             real_m3u8 = "https://c-surrit.mrstcdn.store/%s/playlist.m3u8" % surrit_uuid
             backup_m3u8 = "https://c-surrit.mrstcdn.store/%s/720p/video.m3u8" % surrit_uuid
-            # 详情页即把 master 解析为 variant 媒体清单 (小文件, 带映射缓存):
-            # 让代理正片与代理备用在播放器看来都是「媒体清单 URL」, 32 位电视 OK 影视
-            # 对 master 首击两跳/无数据超时的问题随之消除; 解析失败保留 master 兜底
             real_play = _resolve_media_playlist(real_m3u8)
+            # 播放地址直接写本机反代 URL (用户已批准): 诊断证实电视 OK 影视「自动播放
+            # 首源」不调用 playerContent, 直接用 vod_play_url 原始地址直连 CDN 致首击失败
+            # (手动切源才调 playerContent 转代理故备用能播)。写成反代地址后, 调不调
+            # playerContent 都走 7144 代理; 反代未起时回退 CDN 原始地址由 playerContent
+            # 兜底转代理; playerContent 对本机反代地址原样返回, 不二次包装
+            try:
+                _rp = _ensure_revproxy(self)
+                _local = "127.0.0.1:%d" % _rp if _rp else None
+            except Exception:
+                _local = None
+
+            def _proxied(cdn):
+                return ("http://%s/pl?u=%s" % (_local, quote(cdn, safe=""))) if _local else cdn
+
             play_froms.append("代理正片")
-            play_urls.append("超清原画正片$%s" % real_play)
+            play_urls.append("超清原画正片$%s" % _proxied(real_play))
             play_froms.append("正片专线")
-            play_urls.append("超清原画正片$%s" % real_play)
+            play_urls.append("超清原画正片$%s" % _proxied(real_play))
             play_froms.append("代理备用")
-            play_urls.append("原画备线$%s" % backup_m3u8)
+            play_urls.append("原画备线$%s" % _proxied(backup_m3u8))
             play_froms.append("备用线路")
-            play_urls.append("原画备线$%s" % backup_m3u8)
+            play_urls.append("原画备线$%s" % _proxied(backup_m3u8))
 
             # 后台预热播放清单: 提前解析 master→1080p 并缓存, 首次点击播放 /pl 秒回,
             # 避免冷启动两跳加载超过播放器 ~8s 读超时导致「正片首击失败、备用可播」。
@@ -1485,7 +1504,11 @@ class Spider(SpiderBase):
                 return "http://%s/pl?u=%s" % (local, quote(u, safe=""))
             return _seg_proxy_url(u, local)
 
-        if flag_s in ("代理正片", "代理备用"):
+        if url.startswith(("http://127.0.0.1", "http://localhost")):
+            # 已是本机反代地址 (detailContent 直接写入 vod_play_url): 原样返回不二次包装,
+            # 保证 OK 影视自动播放(不调 playerContent)与手动切源(调 playerContent)都走代理
+            pass
+        elif flag_s in ("代理正片", "代理备用"):
             # 显式代理线: 清 dead 允许重试; 代理仍不可用则失败, 绝不自动直连
             if getattr(self, "_proxy_ok", False):
                 self._proxy_dead = False
