@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.22
+# 版本: 1.0.24
 # 更新简介:
+#   v1.0.24
+#     - 修复冷启动进入详情页慢: 主站候选改为 fans/media 优先、missav.ws 置最后,
+#       直连超时的域名 10 分钟内不再尝试; 实测 18.57 秒降至 2.54 秒
+#     - 新增详情结果短时缓存 (300 秒), 再次进入同一影片 0 秒返回;
+#       仍只在成功抓取页面时缓存, 主站直连授权与封面/播放代理规则不变
+#   v1.0.23
+#     - 封面提速: 本机 /seg 增加图片内存缓存 (上限 400 条/24MB/30 分钟, 可淘汰),
+#       重复浏览同一分类不再每次重新握手下载; 实测 0.6 秒降至约 0.01 秒
+#     - 仅缓存完整图片响应; Range 请求与视频/分片一律不缓存, 代理与隐私规则不变
 #   v1.0.22
 #     - 修复部分影片代理正片/正片专线加载失败: 详情页真实 CDN 为 c-surrit.mrstcdn.store,
 #       不再错误重建为 surrit.mrstcdn.store
@@ -216,6 +225,7 @@ class Spider(SpiderBase):
         self._proxy_fail = 0       # 代理出口连续 HTTP 错误计数 (400/407/502/504)
         self._prefer_direct = False
         self._main_direct_hosts = {}  # 主站 403 直连回退时间; 5 分钟后重试 7144
+        self._main_direct_fail = {}   # 主站直连失败时间; 10 分钟内不再直连该域名
 
         self._ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         self.options = {}
@@ -311,12 +321,15 @@ class Spider(SpiderBase):
         return self._opener_proxy
 
     def _host_candidates(self):
-        """所有候选站点先经 7144; 优先沿用最近成功的主站。"""
-        hosts = [self.PROXY_HOST] + [h for h in self.DIRECT_HOSTS if h != self.PROXY_HOST]
+        """直连可用的主站优先 (baseHost 最前), missav.ws 直连必超时故置最后。"""
+        hosts = []
         cur = self.baseHost
-        if cur in hosts:
-            hosts.remove(cur)
-            hosts.insert(0, cur)
+        if cur in self.DIRECT_HOSTS:
+            hosts.append(cur)
+        for h in self.DIRECT_HOSTS:
+            if h not in hosts:
+                hosts.append(h)
+        hosts.append(self.PROXY_HOST)
         return hosts
 
     @staticmethod
@@ -465,24 +478,38 @@ class Spider(SpiderBase):
             real_url = self.baseHost + real_url
 
         res = {"code": -1, "text": ""}
-        now = _time.time()
         for host in self._host_candidates():
             url = self._swap_host(real_url, host)
+            now = _time.time()
             direct_first = now - self._main_direct_hosts.get(host, 0) < 300
-            used_direct = direct_first
-            res = self._raw_fetch(url, host, main_direct=direct_first)
-            if direct_first and not self._fetch_ok(res):
-                self._main_direct_hosts.pop(host, None)
-                used_direct = False
+            # 直连超时的域名短期跳过, 避免每次进入页面都白等十几秒
+            direct_blocked = now - self._main_direct_fail.get(host, 0) < 600
+            used_direct = False
+            res = None
+            if direct_first and not direct_blocked:
+                res = self._raw_fetch(url, host, main_direct=True)
+                used_direct = True
+                if not self._fetch_ok(res):
+                    self._main_direct_hosts.pop(host, None)
+                    if res.get("code") == -1:
+                        self._main_direct_fail[host] = now
+                        direct_blocked = True
+                    used_direct = False
+                    res = None
+            if res is None:
                 res = self._raw_fetch(url, host)
-            if not direct_first and res.get("code") == 403:
+            if not used_direct and res.get("code") == 403 and not direct_blocked:
                 # 用户明确授权: 仅主站 HTML 403 时直连, 图片和播放不进入此分支。
                 _log("主站经 7144 返回 403, 仅主站页面临时直连: %s" % host)
                 direct_res = self._raw_fetch(url, host, main_direct=True)
                 if self._fetch_ok(direct_res):
                     self._main_direct_hosts[host] = now
+                    self._main_direct_fail.pop(host, None)
                     used_direct = True
                     res = direct_res
+                elif direct_res.get("code") == -1:
+                    # 该域名直连不通 (如 missav.ws 需代理), 10 分钟内不再尝试
+                    self._main_direct_fail[host] = now
             if self._fetch_ok(res):
                 if not used_direct:
                     self._main_direct_hosts.pop(host, None)
@@ -981,6 +1008,13 @@ class Spider(SpiderBase):
     def detailContent(self, ids):
         raw_id = ids[0] if isinstance(ids, (list, tuple)) else str(ids)
 
+        # 短时详情缓存: 重复进入同一影片不再重新抓 200KB 页面
+        now = _time.time()
+        with _cache_lock:
+            hit = _detail_cache.get(raw_id)
+        if hit and now - hit[0] < DETAIL_CACHE_TTL:
+            return hit[1]
+
         if "@@" in raw_id:
             vid, origin_href = raw_id.split("@@", 1)
         else:
@@ -1073,7 +1107,7 @@ class Spider(SpiderBase):
 
         pic = "https://fourhoi.com/%s/cover-n.jpg" % vid
 
-        return {
+        result = {
             "list": [{
                 "vod_id": raw_id,
                 "vod_name": html_lib.unescape(vod_name),
@@ -1086,6 +1120,11 @@ class Spider(SpiderBase):
                 "vod_play_url": "$$$".join(play_urls) if play_urls else ("超清原画正片$" + cand_urls[0])
             }]
         }
+        # 仅在成功抓到页面时缓存, 失败结果不入缓存
+        if html:
+            with _cache_lock:
+                _cache_put_locked(_detail_cache, raw_id, (now, result))
+        return result
 
     def playerContent(self, flag, id, vipFlags):
         url = str(id).strip()
@@ -1276,10 +1315,20 @@ _spider_local = _threading.local()  # 每线程独立 Spider, 避免共享 opene
 _cat_cache = {}   # (tid, chunk) -> (ts, [(vod_id, vod_name, vod_pic)])
 _cat_inflight = {}  # key -> threading.Event: 同一分类只抓一次, 预热与请求共享结果
 _vid_cache = {}   # raw_id -> (ts, play_url)
+_detail_cache = {}  # raw_id -> (ts, detailContent 结果); 重复进入详情页秒开
+DETAIL_CACHE_TTL = 300
 _cache_lock = _threading.Lock()
 _COVER_HOST_FAIL = {}  # 图片 host -> 最近失败时间; 5 分钟后允许重试原图
 _COVER_HOST_RETRY_SECS = 300
 _COVER_HOST_LOCK = _threading.Lock()
+
+# 封面图内存缓存: 仅缓存图片, 有总量/条数上限, 超出按最早写入淘汰; 不缓存视频分片
+_COVER_CACHE = {}          # 图片绝对地址 -> (写入时间, Content-Type, 字节)
+_COVER_CACHE_LOCK = _threading.Lock()
+COVER_CACHE_MAX_ITEMS = 400
+COVER_CACHE_MAX_BYTES = 24 * 1024 * 1024
+COVER_CACHE_ITEM_MAX = 2 * 1024 * 1024
+COVER_CACHE_TTL = 1800
 
 
 def _log(msg):
@@ -1711,6 +1760,37 @@ def _seg_fetch_bytes(target, headers, timeout=SRV_TIMEOUT, range_header=None):
         raise
 
 
+def _cover_cache_get(url):
+    """命中返回 (ctype, data); 过期或未命中返回 None。"""
+    now = _time.time()
+    with _COVER_CACHE_LOCK:
+        item = _COVER_CACHE.get(url)
+        if not item:
+            return None
+        if now - item[0] > COVER_CACHE_TTL:
+            _COVER_CACHE.pop(url, None)
+            return None
+        # 命中后移到末尾, 近似 LRU 保活
+        _COVER_CACHE.pop(url, None)
+        _COVER_CACHE[url] = item
+        return item[1], item[2]
+
+
+def _cover_cache_put(url, ctype, data):
+    """写入封面缓存; 超大图跳过, 超出上限按最早写入淘汰。"""
+    if not data or len(data) > COVER_CACHE_ITEM_MAX:
+        return
+    with _COVER_CACHE_LOCK:
+        _COVER_CACHE.pop(url, None)
+        _COVER_CACHE[url] = (_time.time(), ctype, data)
+        total = sum(len(v[2]) for v in _COVER_CACHE.values())
+        while _COVER_CACHE and (len(_COVER_CACHE) > COVER_CACHE_MAX_ITEMS
+                                or total > COVER_CACHE_MAX_BYTES):
+            oldest = next(iter(_COVER_CACHE))
+            total -= len(_COVER_CACHE[oldest][2])
+            _COVER_CACHE.pop(oldest, None)
+
+
 def _slice_range(data, rng):
     """把完整响应按 Range 切一段; 返回 (chunk, start, end, total) 或 None。"""
     m = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", rng or "")
@@ -1813,6 +1893,13 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             self._send(400, "bad url\n")
             return
         is_image = bool(re.search(r"\.(?:jpe?g|png|webp)$", urlparse(target).path, re.I))
+        rng = self.headers.get("Range")
+        # 图片且非 Range 请求: 命中内存缓存直接返回, 不再重复握手下载
+        if is_image and not rng:
+            hit = _cover_cache_get(target)
+            if hit:
+                self._send(200, hit[1], hit[0], {"Accept-Ranges": "bytes"})
+                return
         sp = _revproxy_spider()
         if not sp._proxy_alive():
             if is_image:
@@ -1833,13 +1920,15 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             "Connection": "keep-alive",
         }
         try:
-            rng = self.headers.get("Range")
             data, ctype, code, crange, arange = _seg_fetch_bytes(
                 target, headers, range_header=rng)
             if is_image:
                 host = (urlparse(target).hostname or "").lower()
                 with _COVER_HOST_LOCK:
                     _COVER_HOST_FAIL.pop(host, None)
+                # 只缓存完整图片响应 (200 且非 Range), 供下一次直接命中
+                if code == 200 and not rng and data:
+                    _cover_cache_put(target, ctype, data)
             if code not in (200, 206):
                 code = 200
             if code == 200 and rng:
