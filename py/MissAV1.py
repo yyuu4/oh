@@ -1,8 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.28
+# 版本: 1.0.30
 # 更新简介:
+#   v1.0.30
+#     - 所有失败路径下的深蓝渐变兜底图全部替换为彩色首字母卡片: 本地纯 Python
+#       (zlib/struct, 无 PIL、无网络) 渲染 5×7 点阵首字母彩色渐变卡片, 按 badge 缓存;
+#       与网络版 dummyimage 卡片共用同一字母与配色。代理/图床故障时绝不直连、不漏 IP,
+#       也不再出现深蓝渐变占位图。
+#   v1.0.29
+#     - 修复「详情页代理正片首击播不出、点代理备用后再点正片才播」: 根因是代理正片的
+#       /pl 需 2 跳 (master 解析 + 1080p 子清单) 且 1080p 清单更大, 冷启动加载超过
+#       播放器 ~8s 读超时; 代理备用仅 1 跳故能播, 连接预热后正片也能播。
+#       修复: detailContent 后台提前解析并缓存播放清单 (单飞), /pl 与 localProxy
+#       命中即秒回; fetch_abs_playlist 增加同代理瞬断重试 (不直连、不漏 IP);
+#       首跳超时 6s→8s 以适配播放器读超时。代理线仍全程走 7144, 绝不静默直连。
 #   v1.0.28
 #     - 反代改用固定端口 47311, 避免每次启动换端口导致客户端缓存图片 URL 失效显示 NO COVER
 #     - /seg 校验图片文件头, CDN 返回 HTML 错误页时改给彩色卡片
@@ -162,10 +174,6 @@ _SEG_ALLOWED_HOSTS = frozenset((
     "dummyimage.com",
 ))
 
-# 无网络本地占位图: 纯色渐变, 不含 NO COVER 字样
-_LOCAL_NO_COVER_B64 = "iVBORw0KGgoAAAANSUhEUgAAAoAAAAFoCAIAAABIUN0GAAAFL0lEQVR42u3VuXHCAABFQSrxiW+b++4OJBBQtQnICRg+IO3MVvCS13pY7AGAsJYEAGDAAGDAAIABA4ABAwAGDAAGDAAYMAAYMABwGPDjYg8AhBkwABgwABgwAGDAAFCnAc/3AECYAQOAAQOAAQMABgwAtRrwDgAIM2AAMGAAMGAAwIABwIABAAMGAAMGAAwYAG5wwE/zHQAQZsAAYMAAYMAAgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAGDAAIABA4ABAwAGDAB3OODZDgAIM2AAMGAAaMiAn2c7ACDMgAHAgAHAgAEAAwYAAwYADBgADBgAMGAAMGAAwIABwIABoEkD3gIAYQYMAAYMAAYMABgwABgwAGDAAHBnA36ZbQGAMAMGAAMGAAMGAAwYAAwYADBgADBgAODkgKdbACDMgAHAgAHAgAEAAwYAAwYADBgADBgAMGAAMGAAwIAB4EoDfp1uAYAwAwYAAwYAAwYADBgADBgAMGAAMGAAwIABwIABAAMGAAMGAAMGAAwYAOo24AoACDNgADBgADBgAOBSA25PKwAgrNWeVABAmAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABwmwN+m1QAQJgBA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwACAAQOAAQNAgwY8rgCAMAMGAAMGAAMGAAwYAGo14A0AEGbAAHCNAb+PNwBAmAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAIABA4ABA4ABAwAGDAAGDAAYMAAYMABgwABgwADAccAf4w0AEGbAAGDAAGDAAMDFBjzaAABhBgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwABgwAHDmgD9HawAgzIABwIABwIABAAMGAAMGAAwYAAwYADBgADBgAMCAAcCAAcCAAQADBgADBgDOHfBwDQCEGTAAGDAAGDAAcKkBfw3XAECYAQOAAQOAAQMABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDgAEDAAYMAAYMABgwABgwAGDAAGDAAMBxwN/DNQAQZsAAcJ0BlwBAmAEDgAEDgAEDAAYMAHUa8KAEAMIMGAAMGAAMGAAwYAAwYADAgAHAgAEAAwYAAwYADBgADBgAmjPgn0EJAIQZMAAYMAAYMABgwABgwACAAQOAAQMABgwABgwAGDAAGDAAGDAAYMAAYMAAgAEDgAEDAAYMADc64H4JAIS1fvslABBmwABgwABgwADA5QZcAABhBgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAAYMABgwANRrwH/9AgAIM2AAMGAAMGAAwIABwIABAAMGAAMGAAwYAAwYADBgALjWgHsFABBmwABgwABgwACAAQOAAQMABgwABgwAnBpwp1cAAGEGDAAGDAAGDAAYMAAYMABgwABwdwNeAQBhBgwABgwABgwAGDAAGDAAYMAAYMAAgAEDgAEDAAYMAAYMAM0ZcLe3AgDCDBgADBgAmjLg7goACDNgADBgADBgAMCAAcCAAQADBgADBgAMGAAMGAAwYAAwYAAwYADAgAHAgAEAAwaA+xtwr7sCAMIMGAAMGAAMGAAwYAAwYADAgAHAgAEAAwaAmxzwEgAIM2AAMGAAMGAAwIABoE4D7iwBgDADBgADBgADBgAMGABqNOB+ZwkAhBkwABgwABgwAGDAAGDAAIABA4ABAwAGDAAGDAAc/AOpBTJaCYREaAAAAABJRU5ErkJggg=="
-_LOCAL_NO_COVER_URI = "data:image/png;base64," + _LOCAL_NO_COVER_B64
-
 # 反代固定端口: 端口随机变化会让客户端缓存的图片 URL 全部失效并显示 NO COVER
 _REVPROXY_PORTS = (47311, 47312, 47313, 47314)
 
@@ -183,8 +191,8 @@ _COVER_CARD_COLORS = (
 )
 
 
-def _cover_letter_card(ref):
-    """按影片编号/名称生成彩色首字母卡片, 避免出现 NO_COVER。"""
+def _cover_badge(ref):
+    """从封面/占位 URL 提取要显示的首字母 (取不到则 '?')。"""
     badge = "?"
     try:
         parsed = urllib.parse.urlparse(ref or "")
@@ -197,8 +205,124 @@ def _cover_letter_card(ref):
         badge = label.upper()[:1] or "?"
     except Exception:
         pass
+    return badge
+
+
+def _cover_letter_card(ref):
+    """按影片编号/名称生成彩色首字母卡片 (经 7144 加载), 避免出现 NO_COVER。"""
+    badge = _cover_badge(ref)
     bg, fg = _COVER_CARD_COLORS[sum(ord(c) for c in badge) % len(_COVER_CARD_COLORS)]
     return "https://dummyimage.com/640x360/%s/%s.png?text=%s" % (bg, fg, quote(badge))
+
+
+# ---- 本地彩色首字母卡片: 无网络/无 PIL, 用于替换深蓝渐变兜底图 ----
+# 7 行 x 5 列点阵字体 ('#' = 亮像素); 字体外字符统一回退 '?', 保证始终彩色卡片
+_FONT_5X7 = {
+    "0": (".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."),
+    "1": ("..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    "2": (".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"),
+    "3": ("#####", "....#", "...#.", "..#..", "...#.", "....#", ".###."),
+    "4": ("...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."),
+    "5": ("#####", "#....", "####.", "....#", "....#", "#...#", ".###."),
+    "6": ("..##.", ".#...", "#....", "####.", "#...#", "#...#", ".###."),
+    "7": ("#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."),
+    "8": (".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."),
+    "9": (".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."),
+    "A": (".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    "B": ("####.", "#...#", "#...#", "####.", "#...#", "#...#", "####."),
+    "C": (".####", "#....", "#....", "#....", "#....", "#....", ".####"),
+    "D": ("####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####."),
+    "E": ("#####", "#....", "#....", "####.", "#....", "#....", "#####"),
+    "F": ("#####", "#....", "#....", "####.", "#....", "#....", "#...."),
+    "G": (".####", "#....", "#....", "#..##", "#...#", "#...#", ".####"),
+    "H": ("#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
+    "I": (".###.", "..#..", "..#..", "..#..", "..#..", "..#..", ".###."),
+    "J": ("..###", "...#.", "...#.", "...#.", "...#.", "#..#.", ".##.."),
+    "K": ("#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#"),
+    "L": ("#....", "#....", "#....", "#....", "#....", "#....", "#####"),
+    "M": ("#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#"),
+    "N": ("#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#"),
+    "O": (".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    "P": ("####.", "#...#", "#...#", "####.", "#....", "#....", "#...."),
+    "Q": (".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#"),
+    "R": ("####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#"),
+    "S": (".####", "#....", "#....", ".###.", "....#", "....#", "####."),
+    "T": ("#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."),
+    "U": ("#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."),
+    "V": ("#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#.."),
+    "W": ("#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#"),
+    "X": ("#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#"),
+    "Y": ("#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#.."),
+    "Z": ("#####", "....#", "...#.", "..#..", ".#...", "#....", "#####"),
+    "?": (".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#.."),
+    "!": ("..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#.."),
+    " ": (".....", ".....", ".....", ".....", ".....", ".....", "....."),
+}
+_LOCAL_CARD_BYTES = {}  # badge -> 渲染好的 PNG 字节 (仅约 36 种, 缓存避免重复绘制)
+
+
+def _u32(n):
+    return (n & 0xffffffff).to_bytes(4, "big")
+
+
+def _hex_rgb(h):
+    h = (h or "").lstrip("#")
+    if len(h) < 6:
+        return (30, 58, 138)
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _render_letter_card_png(badge, W=640, H=360, scale=40):
+    """纯 Python 生成一张彩色首字母卡片 PNG (垂直渐变背景 + 居中大字)。"""
+    glyph = _FONT_5X7.get(badge) or _FONT_5X7["?"]
+    bg, fg = _COVER_CARD_COLORS[sum(ord(c) for c in badge) % len(_COVER_CARD_COLORS)]
+    bgr = _hex_rgb(bg)
+    fgr = _hex_rgb(fg)
+    bot = tuple(min(255, c + 45) for c in bgr)
+    fg_b = bytes(fgr)
+    gw, gh = 5 * scale, 7 * scale
+    x0 = (W - gw) // 2
+    y0 = (H - gh) // 2
+    raw = bytearray()
+    for y in range(H):
+        t = y / (H - 1)
+        r = int(bgr[0] * (1 - t) + bot[0] * t)
+        g = int(bgr[1] * (1 - t) + bot[1] * t)
+        b = int(bgr[2] * (1 - t) + bot[2] * t)
+        row = bytearray((r, g, b)) * W
+        gy = (y - y0) // scale
+        if 0 <= gy < 7:
+            line = glyph[gy]
+            for gx in range(5):
+                if line[gx] == "#":
+                    xs = x0 + gx * scale
+                    x1 = max(0, xs)
+                    x2 = min(W, xs + scale)
+                    if x2 > x1:
+                        row[x1 * 3:x2 * 3] = fg_b * (x2 - x1)
+        raw.append(0)          # PNG 行过滤器: None
+        raw.extend(row)
+    sig = b"\x89PNG\r\n\x1a\n"
+
+    def chunk(typ, data):
+        return _u32(len(data)) + typ + data + _u32(zlib.crc32(typ + data))
+
+    ihdr = W.to_bytes(4, "big") + H.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    return sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+
+
+def _local_letter_card_bytes(ref):
+    badge = _cover_badge(ref)
+    data = _LOCAL_CARD_BYTES.get(badge)
+    if data is None:
+        data = _render_letter_card_png(badge)
+        if len(_LOCAL_CARD_BYTES) < 64:
+            _LOCAL_CARD_BYTES[badge] = data
+    return data
+
+
+def _local_letter_card_datauri(ref):
+    return "data:image/png;base64," + base64.b64encode(_local_letter_card_bytes(ref)).decode("ascii")
 
 # 服务模式置 True: 封面由 Handler 按请求 Host 改写 /seg, 不用 127.0.0.1 反代
 # (否则局域网订阅端拿不到服务器回环地址)
@@ -449,7 +573,7 @@ class Spider(SpiderBase):
     def _maybe_seg(self, url):
         """可用封面走 7144; 图床短期故障时使用本地 PNG, 之后自动重试。"""
         if not url:
-            return _LOCAL_NO_COVER_URI
+            return _local_letter_card_datauri("")
         if _static_mode or _srv_mode:
             return url
         host = (urlparse(url).hostname or "").lower()
@@ -459,14 +583,14 @@ class Spider(SpiderBase):
             if failed_at and _time.time() - failed_at < _COVER_HOST_RETRY_SECS:
                 # 图床短期故障: 用彩色首字母卡片顶替, 不再出现 NO_COVER
                 if host == "dummyimage.com":
-                    return _LOCAL_NO_COVER_URI
+                    return _local_letter_card_datauri(url)
                 url = _cover_letter_card(url)
         if not self._proxy_alive() or not url.startswith(("http://", "https://")):
-            return _LOCAL_NO_COVER_URI
+            return _local_letter_card_datauri(url)
         port = _ensure_revproxy(self)
         if not port:
             _log("反代启动失败, 使用本地封面以隐藏真实 IP: %s" % url)
-            return _LOCAL_NO_COVER_URI
+            return _local_letter_card_datauri(url)
         return _seg_proxy_url(url, "127.0.0.1:%d" % port)
 
     def _raw_fetch(self, target_url, host_ctx="", main_direct=False):
@@ -1162,6 +1286,15 @@ class Spider(SpiderBase):
             play_froms.append("备用线路")
             play_urls.append("原画备线$%s" % backup_m3u8)
 
+            # 后台预热播放清单: 提前解析 master→1080p 并缓存, 首次点击播放 /pl 秒回,
+            # 避免冷启动两跳加载超过播放器 ~8s 读超时导致「正片首击失败、备用可播」。
+            # 预热仍全程走 7144, 不直连; 失败静默, 不影响详情页返回。
+            try:
+                _pl_prewarm_async(real_m3u8)
+                _pl_prewarm_async(backup_m3u8)
+            except Exception:
+                pass
+
         pic = "https://d-surrit.mrstcdn.store/%s/cover-n.jpg" % vid
 
         result = {
@@ -1282,11 +1415,10 @@ class Spider(SpiderBase):
         }
         if typ in ("m3u8", "pl"):
             try:
-                body = fetch_abs_playlist(target)
-                if sp._proxy_alive():
-                    port = _ensure_revproxy(sp)
-                    if port:
-                        body = _rewrite_playlist_via_seg(body, "127.0.0.1:%d" % port)
+                # 优先命中详情页预热缓存 (秒回); 仍全程走 7144, 失败不直连
+                port = _ensure_revproxy(sp) if sp._proxy_alive() else None
+                local = "127.0.0.1:%d" % port if port else None
+                body, _ = _pl_fetch_cached(target, local)
                 return [200, "application/vnd.apple.mpegurl", body]
             except Exception:
                 if sp._proxy_alive():
@@ -1339,9 +1471,11 @@ SRV_PAGES = 5        # 每块抓几页 (--pages), /all.m3u 用
 SRV_CAT_PAGES = 5    # /cat/ 单分类默认页数 (与预热对齐, 可用 ?pages=N 覆盖)
 SRV_CACHE_MINS = 30  # 分类列表缓存分钟数
 SRV_TIMEOUT = 15     # m3u8 下发超时秒数
-PROXY_HOP_TIMEOUT = 6  # 固定代理首跳短超时: 失败不自动直连, 避免播放器长时间等待
+PROXY_HOP_TIMEOUT = 8  # 固定代理首跳短超时: 失败不自动直连, 避免播放器长时间等待
+                       # 8s: 适配 ExoPlayer/OK影视 ~8s 的 /pl 读超时, 冷链路也尽量一次成功
 SRV_VID_CACHE_SECS = 120  # 解析出的播放地址缓存秒数
 SRV_CACHE_MAX = 512  # _cat_cache/_vid_cache 最大条数, 超出按最旧淘汰
+_PL_CACHE_TTL = 90  # 播放清单 (解析+改写后) 缓存秒数; 详情页预热后首次播放秒开
 
 # 纯文件夹导航分类: /all.m3u 与预热跳过 (无直接可播放条目, 抓了也是 0 条)
 M3U_SKIP = frozenset(("actresses", "actresses_ranking", "genres", "makers"))
@@ -1375,6 +1509,11 @@ _vid_cache = {}   # raw_id -> (ts, play_url)
 _detail_cache = {}  # raw_id -> (ts, detailContent 结果); 重复进入详情页秒开
 DETAIL_CACHE_TTL = 300
 _cache_lock = _threading.Lock()
+# 播放清单缓存: target_url -> (ts, 改写后的 m3u8 文本)
+# 详情页提前解析 master→1080p 并缓存, 首次播放 /pl 秒回, 避免冷启动 2 跳超过播放器读超时
+_PL_CACHE = {}
+_PL_INFLIGHT = {}      # target_url -> threading.Event: 在途预热单飞, 避免重复抓取
+_PL_LOCK = _threading.Lock()
 _COVER_HOST_FAIL = {}  # 图片 host -> 最近失败时间; 5 分钟后允许重试原图
 _COVER_HOST_RETRY_SECS = 300
 _COVER_HOST_LOCK = _threading.Lock()
@@ -1661,10 +1800,8 @@ def fetch_abs_playlist(url, depth=0):
         'Connection': 'keep-alive',
     })
 
-    def _open_once():
+    def _open_once(to):
         opener = sp._opener_for(url)
-        # 代理存活首跳用短超时; 代理请求失败后由调用方报错, 不自动直连
-        to = PROXY_HOP_TIMEOUT if sp._proxy_alive() else SRV_TIMEOUT
         with opener.open(req, timeout=to) as r:
             raw = r.read()
             enc = getattr(r, 'headers', {}).get('Content-Encoding', '')
@@ -1683,14 +1820,26 @@ def fetch_abs_playlist(url, depth=0):
                         pass
             return raw.decode('utf-8', 'replace'), r.geturl()
 
+    to_first = PROXY_HOP_TIMEOUT if sp._proxy_alive() else SRV_TIMEOUT
     try:
-        text, final = _open_once()
+        text, final = _open_once(to_first)
     except Exception as e:
-        # 代理连接层失败 (含超时) → 标死并终止, 不直连重试
+        # 冷启动/瞬时抖动: 同代理重试一次 (用完整超时), 绝不直连 (防止漏真实 IP)
         reason = getattr(e, "reason", e)
         if sp._proxy_alive() and _conn_layer_fail(reason):
-            sp._mark_proxy_dead()
-        raise
+            try:
+                text, final = _open_once(SRV_TIMEOUT)
+            except Exception as e2:
+                reason2 = getattr(e2, "reason", e2)
+                if sp._proxy_alive() and _conn_layer_fail(reason2):
+                    sp._mark_proxy_dead()
+                raise
+        else:
+            raise
+    # 请求成功: 代理恢复存活, 清除之前的瞬时失败计数
+    if sp._proxy_ok:
+        sp._proxy_dead = False
+        sp._proxy_fail = 0
 
     # Master Playlist：主动选择最佳清晰度。
     if depth < 3 and '#EXT-X-STREAM-INF' in text.upper():
@@ -1786,6 +1935,70 @@ def _revproxy_spider():
         sp.init(opts)
         _spider_local.spider = sp
     return sp
+
+
+def _pl_cache_get(target):
+    now = _time.time()
+    with _PL_LOCK:
+        item = _PL_CACHE.get(target)
+        if item and now - item[0] < _PL_CACHE_TTL:
+            return item[1]
+        return None
+
+
+def _pl_fetch_cached(target, rewrite_host):
+    """取「改写后的播放清单」: 命中缓存秒回; 在途预热则等其结果; 否则现抓并写缓存。
+    全程仍走 7144 (fetch_abs_playlist / _rewrite), 失败抛异常由调用方转 502, 绝不直连。
+    返回 (body, from_cache)。"""
+    body = _pl_cache_get(target)
+    if body is not None:
+        return body, True
+    ev = None
+    owner = False
+    with _PL_LOCK:
+        ev = _PL_INFLIGHT.get(target)
+        if ev is None:
+            ev = _threading.Event()
+            _PL_INFLIGHT[target] = ev
+            owner = True
+    if not owner:
+        # 有预热在途: 等它完成 (不超过播放器读超时), 完成后优先命中缓存
+        ev.wait(timeout=9.0)
+        body = _pl_cache_get(target)
+        if body is not None:
+            return body, True
+        # 预热失败或超时: 自行抓取
+    try:
+        body = fetch_abs_playlist(target)
+        if rewrite_host:
+            body = _rewrite_playlist_via_seg(body, rewrite_host)
+            with _PL_LOCK:
+                _PL_CACHE[target] = (_time.time(), body)
+        return body, False
+    finally:
+        if owner:
+            with _PL_LOCK:
+                _PL_INFLIGHT.pop(target, None)
+            ev.set()
+
+
+def _pl_prewarm_async(target):
+    """详情页后台预热: 提前解析并缓存播放清单, 首次播放秒开; 已缓存/在途则跳过。"""
+    if _pl_cache_get(target) is not None:
+        return
+    with _PL_LOCK:
+        if target in _PL_INFLIGHT:
+            return
+
+    def _run():
+        try:
+            port = _revproxy.get("port") or _ensure_revproxy()
+            local = "127.0.0.1:%d" % port if port else None
+            _pl_fetch_cached(target, local)
+        except Exception:
+            pass
+
+    _threading.Thread(target=_run, daemon=True).start()
 
 
 def _seg_fetch_bytes(target, headers, timeout=SRV_TIMEOUT, range_header=None):
@@ -1970,7 +2183,7 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
         sp = _revproxy_spider()
         if not sp._proxy_alive():
             if is_image:
-                self._send(200, base64.b64decode(_LOCAL_NO_COVER_B64), "image/png")
+                self._send(200, _local_letter_card_bytes(target), "image/png")
             else:
                 self._send(502, "proxy unavailable\n")
             return
@@ -2030,7 +2243,7 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
                     return
                 except Exception:
                     pass
-                self._send(200, base64.b64decode(_LOCAL_NO_COVER_B64), "image/png")
+                self._send(200, _local_letter_card_bytes(target), "image/png")
                 return
             self._send(502, "seg fetch failed\n")
 
@@ -2048,11 +2261,10 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             self._send(403, "host not allowed\n")
             return
         try:
-            body = fetch_abs_playlist(target)
-            if sp._proxy_alive():
-                port = _revproxy.get("port") or _ensure_revproxy()
-                if port:
-                    body = _rewrite_playlist_via_seg(body, "127.0.0.1:%d" % port)
+            # 优先命中详情页预热的缓存 (秒回), 避免冷启动 master→1080p 两跳超过播放器读超时
+            port = _revproxy.get("port") or _ensure_revproxy()
+            local = "127.0.0.1:%d" % port if port else None
+            body, _ = _pl_fetch_cached(target, local)
             self._send(200, body, "application/vnd.apple.mpegurl")
         except Exception:
             if sp._proxy_alive():
