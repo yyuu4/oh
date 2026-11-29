@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.37
+# 版本: 1.0.38
 # 更新简介:
+#   v1.0.38
+#     - 回退 v1.0.37 的无 Content-Length 流式响应 (电视老播放器很可能不兼容),
+#       /pl 恢复一次性 Content-Length 下发, 与 v1.0.29 行为一致; 正片仍为 variant 单跳
+#     - 新增界面内「播放诊断」分类: 电视端取不到日志, 把 playerContent//pl//seg 的
+#       目标类型、耗时、状态码、字节数、是否卡片等记录内存, 在电视上进入该分类即可
+#       直接查看, 用于定位 32 位电视 OK 影视首击失败的真实原因 (不改变播放行为)
+#   v1.0.37
 #   v1.0.37
 #     - 根治 32 位电视 OK 影视首击失败 (同文件 64 位手机版正常, 故非插件代码回归):
 #       实测 /pl 首字节时间=整个 456KB 清单拉完才一次性下发, 电视版「无数据读超时」
@@ -789,7 +796,8 @@ class Spider(SpiderBase):
             {"type_name": "人妻斩", "type_id": "marriedslash"},
             {"type_name": "XXX-AV", "type_id": "xxxav"},
             {"type_name": "韩国直播", "type_id": "klive"},
-            {"type_name": "中国直播", "type_id": "clive"}
+            {"type_name": "中国直播", "type_id": "clive"},
+            {"type_name": "播放诊断", "type_id": "play_diag"}
         ]
 
         result = {"class": classes}
@@ -1114,6 +1122,11 @@ class Spider(SpiderBase):
     def categoryContent(self, tid, pg, filter, extend):
         slug = str(tid).strip()
         page = int(pg) if str(pg).isdigit() else 1
+        if slug == "play_diag":
+            lines = _diag_lines() or ["暂无记录, 请先在电视上点一次代理正片, 再回本分类查看"]
+            return {"page": 1, "pagecount": 1, "limit": len(lines), "total": len(lines),
+                    "list": [{"vod_id": "diag@%d" % i, "vod_name": l, "vod_pic": "", "vod_remarks": ""}
+                             for i, l in enumerate(lines)]}
 
         if slug.startswith("folder@"):
             target_url = slug.replace("folder@", "")
@@ -1471,6 +1484,7 @@ class Spider(SpiderBase):
             url = _via_revproxy(url)
         else:
             url = ""
+        _diag("player", "%s %s" % (flag_s, "master" if "playlist.m3u8" in url else ("media" if ".m3u8" in url else (url[:24] or "空"))))
         return {
             "parse": 0,
             "jx": 0,
@@ -2102,6 +2116,27 @@ def _pl_fetch_cached(target, rewrite_host):
 # master 解析+variant 子清单两跳合并进一次播放器请求, 慢网络首击必超 8s 读超时
 # (备用仅单跳故能播, 备用播后连接/缓存热了正片也能播)。提前解析成媒体清单地址,
 # /pl 就只剩「媒体清单」单跳, 与备用同量级。映射不含 token, 可长缓存。
+# 界面内播放诊断: 电视端取不到日志, 把 /pl /seg 关键指标存内存,
+# 首页「播放诊断」分类直接以列表文字显示, 便于在电视上查看定位
+_PLAY_DIAG = []
+_PLAY_DIAG_LOCK = _threading.Lock()
+
+
+def _diag(tag, msg):
+    try:
+        line = "%s %s %s" % (_time.strftime("%H:%M:%S"), tag, msg)
+        with _PLAY_DIAG_LOCK:
+            _PLAY_DIAG.append(line)
+            del _PLAY_DIAG[:-40]
+    except Exception:
+        pass
+
+
+def _diag_lines():
+    with _PLAY_DIAG_LOCK:
+        return list(reversed(_PLAY_DIAG))
+
+
 _MASTER_VARIANT = {}
 _MASTER_VARIANT_TTL = 1800
 
@@ -2374,6 +2409,8 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
         if is_image and re.search(r'/(?:\d{3,4}p|4k)/[^/]+\.(?:jpe?g|png|webp)$', urlparse(target).path, re.I):
             is_image = False
         rng = self.headers.get("Range")
+        _t = _time.time()
+        _kind = "img" if is_image else "seg"
         # 图片且非 Range 请求: 命中内存缓存直接返回, 不再重复握手下载
         if is_image and not rng:
             hit = _cover_cache_get(target)
@@ -2418,6 +2455,7 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
                 sliced = _slice_range(data, rng)
                 if sliced:
                     chunk, start, end, total = sliced
+                    _diag("/seg", "%s 206 %dB %.1fs" % (_kind, len(chunk), _time.time() - _t))
                     self._send(206, chunk, ctype, {
                         "Content-Range": "bytes %d-%d/%d" % (start, end, total),
                         "Accept-Ranges": "bytes"})
@@ -2425,6 +2463,7 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             extra = {"Accept-Ranges": arange or "bytes"}
             if code == 206 and crange:
                 extra["Content-Range"] = crange
+            _diag("/seg", "%s %d %s %dB %.1fs" % (_kind, code, ctype, len(data), _time.time() - _t))
             self._send(code, data, ctype, extra)
         except Exception as seg_err:
             # 原图 CDN 故障时仍经 7144 取占位图, 不直连、不泄露真实 IP
@@ -2445,70 +2484,8 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
                     pass
                 self._send(200, _local_letter_card_bytes(target), "image/png")
                 return
+            _diag("/seg", "%s 502 %.1fs %s" % (_kind, _time.time() - _t, seg_err))
             self._send(502, "seg fetch failed\n")
-
-    def _stream_media_playlist(self, target, local):
-        """无缓存的媒体清单: 经 7144 逐行拉取并即时转发 (无 Content-Length, 读到 EOF),
-        首行 #EXTM3U 即达, 消除「拉完才发」的无数据等待 (32 位电视 OK 影视短读超时
-        首击失败的根因); 同时收集改写后文本写缓存, 供下次秒回。全程 7144 不直连。
-        未发响应头前失败返回 False (调用方回退 _pl_fetch_cached); 已发数据则不再回退。"""
-        sp = _revproxy_spider()
-        if not sp._proxy_alive():
-            return False
-        ref, origin = _site_ref_origin()
-        headers = {
-            "User-Agent": sp._ua, "Referer": ref, "Origin": origin,
-            "Accept": "application/vnd.apple.mpegurl,application/x-mpegURL,*/*",
-            "Connection": "keep-alive",
-        }
-        try:
-            opener = sp._opener_for(target)
-            req = urllib.request.Request(target, headers=headers)
-            to = PROXY_HOP_TIMEOUT if sp._proxy_alive() else SRV_TIMEOUT
-            r = opener.open(req, timeout=to)
-        except Exception:
-            return False
-        try:
-            final = r.geturl()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            out = []
-
-            def _abs(u):
-                return u if u.startswith(("http://", "https://")) else _urljoin(final, u)
-
-            for raw in r:
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                stripped = line.strip()
-                if stripped and not stripped.startswith("#"):
-                    line = _seg_proxy_url(_abs(stripped), local)
-                elif "URI=" in line:
-                    line = re.sub(r'URI="([^"]+)"',
-                                  lambda mm: 'URI="%s"' % _seg_proxy_url(_abs(mm.group(1)), local),
-                                  line)
-                out.append(line)
-                self.wfile.write(line.encode("utf-8") + b"\n")
-            self.wfile.flush()
-            with _PL_LOCK:
-                _PL_CACHE[target] = (_time.time(), "\n".join(out) + "\n")
-            if getattr(sp, "_proxy_ok", False):
-                sp._proxy_dead = False
-                sp._proxy_fail = 0
-            self.close_connection = True
-            return True
-        except Exception:
-            # 已开始发数据 (或客户端断开), 不能再回退重发响应头, 直接结束
-            self.close_connection = True
-            return True
-        finally:
-            try:
-                r.close()
-            except Exception:
-                pass
 
     def _handle_pl(self, qs):
         target = qs.get("u", [""])[0]
@@ -2523,21 +2500,19 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
         if not _revproxy_host_ok(target, True):
             self._send(403, "host not allowed\n")
             return
+        _t = _time.time()
+        _mk = "master" if target.rstrip("/").lower().endswith("/playlist.m3u8") else "media"
         try:
             port = _revproxy.get("port") or _ensure_revproxy()
             local = "127.0.0.1:%d" % port if port else None
-            t0 = _cached_variant(target) or target
-            body = _pl_cache_get(t0)
-            if body is not None:
-                self._send(200, body, "application/vnd.apple.mpegurl")
-                return
-            # 媒体清单无缓存: 流式逐行转发, 首行即达, 消除无数据等待; master 走原两跳兜底
-            if local and not t0.rstrip("/").lower().endswith("/playlist.m3u8") \
-                    and self._stream_media_playlist(t0, local):
-                return
-            body, _ = _pl_fetch_cached(t0, local)
+            # 预热已解析出 variant 则直接用媒体清单 (单跳), 否则按原样两跳展开;
+            # 一次性 Content-Length 下发 (与 v1.0.29 一致, 电视老播放器兼容性最好,
+            # 不使用无 CL 的流式响应)
+            body, _ = _pl_fetch_cached(_cached_variant(target) or target, local)
+            _diag("/pl", "%s 200 %.1fs %dB" % (_mk, _time.time() - _t, len(body)))
             self._send(200, body, "application/vnd.apple.mpegurl")
-        except Exception:
+        except Exception as _e:
+            _diag("/pl", "%s 失败 %.1fs %s" % (_mk, _time.time() - _t, _e))
             if sp._proxy_alive():
                 self._send(502, "playlist fetch failed via proxy\n")
             else:
