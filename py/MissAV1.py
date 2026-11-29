@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.30
+# 版本: 1.0.31
 # 更新简介:
+#   v1.0.31
+#     - 详情页与网页端对齐: 补齐发行日期、番号、类型、发行商、系列、标签;
+#       按真实页面 info 区 <span>字段:</span> 行解析 (标签兼容繁体「标籤」),
+#       填充 vod_year/vod_pubdate/vod_class/type_name 标准字段,
+#       并将完整元信息拼到简介前部, 任何客户端均可见
+#   v1.0.30
 #   v1.0.30
 #     - 所有失败路径下的深蓝渐变兜底图全部替换为彩色首字母卡片: 本地纯 Python
 #       (zlib/struct, 无 PIL、无网络) 渲染 5×7 点阵首字母彩色渐变卡片, 按 badge 缓存;
@@ -1267,6 +1273,51 @@ class Spider(SpiderBase):
         desc = html_lib.unescape(desc_m.group(1)).strip() if desc_m else ""
         escaped_desc = desc.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+        # info 区其余字段: 发行日期/番号/类型/发行商/系列/标签, 与网页端对齐
+        # 每行结构: <div class="text-secondary"><span>字段:</span> ... </div>
+        def _info_values(label):
+            m = re.search(r'<span>\s*%s\s*[:：]\s*</span>([\s\S]*?)</div>' % label, html)
+            if not m:
+                return []
+            seg = m.group(1)
+            vals = []
+            for a in re.findall(r'<a[^>]*>([\s\S]*?)</a>', seg):
+                t = html_lib.unescape(re.sub(r'<[^>]+>', '', a)).strip()
+                if t and t not in vals:
+                    vals.append(t)
+            if not vals:
+                # 发行日期在 <time>, 番号在 <span class="font-medium">, 均为纯文本
+                t = html_lib.unescape(re.sub(r'<[^>]+>', '', seg)).strip()
+                if t:
+                    vals.append(t)
+            return vals
+
+        release_date = (_info_values("发行日期") or [""])[0]
+        code_text = (_info_values("番号") or [""])[0] or vid.upper()
+        genres = _info_values("类型")
+        makers = _info_values("发行商")
+        series = _info_values("系列")
+        labels = _info_values("标[签籤]")  # 页面标签行为繁体「标籤」, 兼容简体
+
+        # 元信息拼到简介前部, 保证任何客户端都能看到完整字段
+        meta_lines = []
+        if code_text:
+            meta_lines.append("番号: " + code_text)
+        if release_date:
+            meta_lines.append("发行日期: " + release_date)
+        if genres:
+            meta_lines.append("类型: " + ", ".join(genres))
+        if makers:
+            meta_lines.append("发行商: " + ", ".join(makers))
+        if series:
+            meta_lines.append("系列: " + ", ".join(series))
+        if labels:
+            meta_lines.append("标签: " + ", ".join(labels))
+        full_content = escaped_desc
+        if meta_lines:
+            head = "\n".join(meta_lines).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            full_content = head + ("\n\n" + escaped_desc if escaped_desc else "")
+
         surrit_uuid = self._extract_surrit_uuid(html)
 
         play_froms = []
@@ -1304,8 +1355,12 @@ class Spider(SpiderBase):
                 "vod_pic": self._maybe_seg(pic),
                 "vod_actor": actor_text,
                 "vod_director": director_text,
+                "vod_year": release_date,
+                "vod_pubdate": release_date,
+                "vod_class": ", ".join(genres),
+                "type_name": genres[0] if genres else "",
                 "vod_remarks": "",
-                "vod_content": escaped_desc,
+                "vod_content": full_content,
                 "vod_play_from": "$$$".join(play_froms) if play_froms else "正片专线",
                 "vod_play_url": "$$$".join(play_urls) if play_urls else ("超清原画正片$" + cand_urls[0])
             }]
