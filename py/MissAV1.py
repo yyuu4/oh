@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.35
+# 版本: 1.0.36
 # 更新简介:
+#   v1.0.36
+#     - 回归 v1.0.29 播放行为并消除 v1.0.35 引入的新阻塞: playerContent 不再做任何
+#       同步网络请求 (v1.0.35 同步解析 master 在慢网络下 pc 达 3.6s, 会被 OK 影视
+#       调用超时掐断致首击失败)。master→variant 解析仅放后台预热线程;
+#       /pl 与 localProxy 改用非阻塞映射 _cached_variant (只读缓存不拉取):
+#       预热完成则直接媒体清单秒回 (单跳), 未完成与 v1.0.29 两跳展开完全一致。
+#       保留 v1.0.34 分片透传与 v1.0.33 详情缓存命中预热
+#   v1.0.35
 #   v1.0.35
 #     - 根治代理正片「首击播不出、备用能播、备用播后正片也能播」: 正片 playlist.m3u8
 #       是 master, 原来 /pl 把 master 解析+variant 子清单两跳合并进一次播放器请求,
@@ -1424,9 +1432,8 @@ class Spider(SpiderBase):
                 return ""
             local = "127.0.0.1:%d" % port
             if ".m3u8" in u.lower():
-                # 代理正片 master 先解析成 variant 媒体清单 (小文件+映射缓存):
-                # /pl 只承担「媒体清单」单跳, 与代理备用同量级, 首击不再两跳超时
-                u = _resolve_media_playlist(u)
+                # playerContent 绝不做同步网络解析 (会阻塞 OK 影视调用, 慢网络首击被掐);
+                # 与 v1.0.29 一致: 仅后台预热提前抓清单, /pl 命中缓存秒回
                 _pl_prewarm_async(u)
                 return "http://%s/pl?u=%s" % (local, quote(u, safe=""))
             return _seg_proxy_url(u, local)
@@ -1507,10 +1514,12 @@ class Spider(SpiderBase):
         }
         if typ in ("m3u8", "pl"):
             try:
-                # 优先命中详情页预热缓存 (秒回); 仍全程走 7144, 失败不直连
+                # 优先命中详情页预热缓存 (秒回); 仍全程走 7144, 失败不直连。
+                # master 同样先解析 variant (与 playerContent 一致), 避免 localProxy
+                # 成为仅剩的两跳路径: 正片 master 两跳超时、备用单跳能播的差异即来源于此
                 port = _ensure_revproxy(sp) if sp._proxy_alive() else None
                 local = "127.0.0.1:%d" % port if port else None
-                body, _ = _pl_fetch_cached(target, local)
+                body, _ = _pl_fetch_cached(_cached_variant(target) or target, local)
                 return [200, "application/vnd.apple.mpegurl", body]
             except Exception:
                 if sp._proxy_alive():
@@ -2106,7 +2115,8 @@ def _fetch_m3u8_layer(url):
 
 def _resolve_media_playlist(url):
     """master m3u8 → 选中的 variant 媒体清单地址 (带映射缓存);
-    已是媒体清单或解析失败时返回原 url (后者走 /pl 原两跳展开兜底)。"""
+    已是媒体清单或解析失败时返回原 url (后者走 /pl 原两跳展开兜底)。
+    会同步拉取 master, 仅允许在后台预热线程中调用, 不得阻塞 playerContent//pl。"""
     if not url.rstrip("/").lower().endswith("/playlist.m3u8"):
         return url
     now = _time.time()
@@ -2123,6 +2133,17 @@ def _resolve_media_playlist(url):
     with _PL_LOCK:
         _MASTER_VARIANT[url] = (now, result)
     return result
+
+
+def _cached_variant(url):
+    """非阻塞查询 master→variant 映射 (仅读缓存, 不拉取); 无则返回 None。"""
+    if not url.rstrip("/").lower().endswith("/playlist.m3u8"):
+        return None
+    with _PL_LOCK:
+        hit = _MASTER_VARIANT.get(url)
+    if hit and _time.time() - hit[0] < _MASTER_VARIANT_TTL:
+        return hit[1]
+    return None
 
 
 def _pl_prewarm_async(target):
@@ -2428,7 +2449,9 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             # 优先命中详情页预热的缓存 (秒回), 避免冷启动 master→1080p 两跳超过播放器读超时
             port = _revproxy.get("port") or _ensure_revproxy()
             local = "127.0.0.1:%d" % port if port else None
-            body, _ = _pl_fetch_cached(target, local)
+            # 预热已解析出 variant 则直接用媒体清单 (单跳), 否则按原样两跳展开
+            # (与 v1.0.29 最坏情况一致); 只查映射不拉取, /pl 不因解析额外阻塞
+            body, _ = _pl_fetch_cached(_cached_variant(target) or target, local)
             self._send(200, body, "application/vnd.apple.mpegurl")
         except Exception:
             if sp._proxy_alive():
