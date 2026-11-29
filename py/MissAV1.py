@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.41
+# 版本: 1.0.42
 # 更新简介:
+#   v1.0.42
+#     - 复检回退 v1.0.40 误改: 直连线(正片专线/备用线路)恢复 CDN 原始地址直连,
+#       保留用户手动直连选项 (避免代理失效时连备用直连也没有); 代理线(代理正片/
+#       代理备用)仍写反代地址走 7144 代理, v1.0.41 首击修复不受影响
+#   v1.0.41
 #   v1.0.41 (用户已批准)
 #     - 根治电视首击失败: 诊断证实电视 OK 影视「自动播放首源」不调用 playerContent,
 #       直接用 vod_play_url 里的 CDN 原始地址直连 (电视直连不通故首击失败; 手动切源
@@ -1437,11 +1442,11 @@ class Spider(SpiderBase):
             play_froms.append("代理正片")
             play_urls.append("超清原画正片$%s" % _proxied(real_play))
             play_froms.append("正片专线")
-            play_urls.append("超清原画正片$%s" % _proxied(real_play))
+            play_urls.append("超清原画正片$%s" % real_play)
             play_froms.append("代理备用")
             play_urls.append("原画备线$%s" % _proxied(backup_m3u8))
             play_froms.append("备用线路")
-            play_urls.append("原画备线$%s" % _proxied(backup_m3u8))
+            play_urls.append("原画备线$%s" % backup_m3u8)
 
             # 后台预热播放清单: 提前解析 master→1080p 并缓存, 首次点击播放 /pl 秒回,
             # 避免冷启动两跳加载超过播放器 ~8s 读超时导致「正片首击失败、备用可播」。
@@ -1520,13 +1525,10 @@ class Spider(SpiderBase):
             else:
                 url = ""
         elif flag_s in ("正片专线", "备用线路"):
-            # 诊断发现电视端首击失败的实为直连的「正片专线」: 直连 CDN 不通。
-            # 代理可用时直连线也改走 7144 反代, 不再裸连 CDN (裸连既失败又漏真实 IP);
-            # 代理不可用时返回空地址, 同样绝不直连
-            if self._proxy_alive() and url.startswith(("http://", "https://")):
-                url = _via_revproxy(url)
-            else:
-                url = ""
+            # 直连线: 用户手动选择时返回 CDN 原始地址直连。代理线首击问题已由
+            # vod_play_url 写反代地址 (v1.0.41) 解决, 与直连线无关; 恢复手动直连选项,
+            # 避免代理失效时连备用直连也没有 (v1.0.40 误改直连线走代理, 予以回退)
+            pass
         elif self._proxy_alive() and url.startswith(("http://", "https://")):
             url = _via_revproxy(url)
         else:
