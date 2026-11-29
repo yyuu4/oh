@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.36
+# 版本: 1.0.37
 # 更新简介:
+#   v1.0.37
+#     - 根治 32 位电视 OK 影视首击失败 (同文件 64 位手机版正常, 故非插件代码回归):
+#       实测 /pl 首字节时间=整个 456KB 清单拉完才一次性下发, 电视版「无数据读超时」
+#       更短, 首击等待期间收不到任何数据被判失败; 备用/再击因清单已缓存立即发数据
+#       故成功。两处修复:
+#       ① 详情页同步解析 master→variant (带映射缓存), 代理正片与备用在播放器看来
+#         都是媒体清单 URL, 不再有 master 两跳差异;
+#       ② /pl 媒体清单无缓存时改流式逐行转发 (无 Content-Length, 读到 EOF),
+#         首行 #EXTM3U 即达、播放器持续有数据, 不再无数据超时; 同时写缓存供下次秒回;
+#         master 保留两跳展开兜底, playerContent 仍零网络请求
+#   v1.0.36
 #   v1.0.36
 #     - 回归 v1.0.29 播放行为并消除 v1.0.35 引入的新阻塞: playerContent 不再做任何
 #       同步网络请求 (v1.0.35 同步解析 master 在慢网络下 pc 达 3.6s, 会被 OK 影视
@@ -1369,10 +1380,14 @@ class Spider(SpiderBase):
             # 代理线与直连线共用对应 URL, 区分只在 playerContent 的 flag 分支。
             real_m3u8 = "https://c-surrit.mrstcdn.store/%s/playlist.m3u8" % surrit_uuid
             backup_m3u8 = "https://c-surrit.mrstcdn.store/%s/720p/video.m3u8" % surrit_uuid
+            # 详情页即把 master 解析为 variant 媒体清单 (小文件, 带映射缓存):
+            # 让代理正片与代理备用在播放器看来都是「媒体清单 URL」, 32 位电视 OK 影视
+            # 对 master 首击两跳/无数据超时的问题随之消除; 解析失败保留 master 兜底
+            real_play = _resolve_media_playlist(real_m3u8)
             play_froms.append("代理正片")
-            play_urls.append("超清原画正片$%s" % real_m3u8)
+            play_urls.append("超清原画正片$%s" % real_play)
             play_froms.append("正片专线")
-            play_urls.append("超清原画正片$%s" % real_m3u8)
+            play_urls.append("超清原画正片$%s" % real_play)
             play_froms.append("代理备用")
             play_urls.append("原画备线$%s" % backup_m3u8)
             play_froms.append("备用线路")
@@ -1382,7 +1397,7 @@ class Spider(SpiderBase):
             # 避免冷启动两跳加载超过播放器 ~8s 读超时导致「正片首击失败、备用可播」。
             # 预热仍全程走 7144, 不直连; 失败静默, 不影响详情页返回。
             try:
-                _pl_prewarm_async(real_m3u8)
+                _pl_prewarm_async(real_play)
                 _pl_prewarm_async(backup_m3u8)
             except Exception:
                 pass
@@ -2432,6 +2447,69 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
                 return
             self._send(502, "seg fetch failed\n")
 
+    def _stream_media_playlist(self, target, local):
+        """无缓存的媒体清单: 经 7144 逐行拉取并即时转发 (无 Content-Length, 读到 EOF),
+        首行 #EXTM3U 即达, 消除「拉完才发」的无数据等待 (32 位电视 OK 影视短读超时
+        首击失败的根因); 同时收集改写后文本写缓存, 供下次秒回。全程 7144 不直连。
+        未发响应头前失败返回 False (调用方回退 _pl_fetch_cached); 已发数据则不再回退。"""
+        sp = _revproxy_spider()
+        if not sp._proxy_alive():
+            return False
+        ref, origin = _site_ref_origin()
+        headers = {
+            "User-Agent": sp._ua, "Referer": ref, "Origin": origin,
+            "Accept": "application/vnd.apple.mpegurl,application/x-mpegURL,*/*",
+            "Connection": "keep-alive",
+        }
+        try:
+            opener = sp._opener_for(target)
+            req = urllib.request.Request(target, headers=headers)
+            to = PROXY_HOP_TIMEOUT if sp._proxy_alive() else SRV_TIMEOUT
+            r = opener.open(req, timeout=to)
+        except Exception:
+            return False
+        try:
+            final = r.geturl()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            out = []
+
+            def _abs(u):
+                return u if u.startswith(("http://", "https://")) else _urljoin(final, u)
+
+            for raw in r:
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#"):
+                    line = _seg_proxy_url(_abs(stripped), local)
+                elif "URI=" in line:
+                    line = re.sub(r'URI="([^"]+)"',
+                                  lambda mm: 'URI="%s"' % _seg_proxy_url(_abs(mm.group(1)), local),
+                                  line)
+                out.append(line)
+                self.wfile.write(line.encode("utf-8") + b"\n")
+            self.wfile.flush()
+            with _PL_LOCK:
+                _PL_CACHE[target] = (_time.time(), "\n".join(out) + "\n")
+            if getattr(sp, "_proxy_ok", False):
+                sp._proxy_dead = False
+                sp._proxy_fail = 0
+            self.close_connection = True
+            return True
+        except Exception:
+            # 已开始发数据 (或客户端断开), 不能再回退重发响应头, 直接结束
+            self.close_connection = True
+            return True
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+
     def _handle_pl(self, qs):
         target = qs.get("u", [""])[0]
         if not target.startswith(("http://", "https://")):
@@ -2446,12 +2524,18 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             self._send(403, "host not allowed\n")
             return
         try:
-            # 优先命中详情页预热的缓存 (秒回), 避免冷启动 master→1080p 两跳超过播放器读超时
             port = _revproxy.get("port") or _ensure_revproxy()
             local = "127.0.0.1:%d" % port if port else None
-            # 预热已解析出 variant 则直接用媒体清单 (单跳), 否则按原样两跳展开
-            # (与 v1.0.29 最坏情况一致); 只查映射不拉取, /pl 不因解析额外阻塞
-            body, _ = _pl_fetch_cached(_cached_variant(target) or target, local)
+            t0 = _cached_variant(target) or target
+            body = _pl_cache_get(t0)
+            if body is not None:
+                self._send(200, body, "application/vnd.apple.mpegurl")
+                return
+            # 媒体清单无缓存: 流式逐行转发, 首行即达, 消除无数据等待; master 走原两跳兜底
+            if local and not t0.rstrip("/").lower().endswith("/playlist.m3u8") \
+                    and self._stream_media_playlist(t0, local):
+                return
+            body, _ = _pl_fetch_cached(t0, local)
             self._send(200, body, "application/vnd.apple.mpegurl")
         except Exception:
             if sp._proxy_alive():
