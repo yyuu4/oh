@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.38
+# 版本: 1.0.39
 # 更新简介:
+#   v1.0.39
+#     - 播放诊断改为详情页纯文本显示 (海报墙会截断且分片刷屏导致 /pl、player 行不可见):
+#       ① 分片仅在异常(非 MP2T/502)时记录, 正常 MP2T 与封面不再刷屏;
+#       ②「播放诊断」分类只一个条目, 点进详情后在简介区完整显示多行诊断文本,
+#       可滚动查看 player//pl/分片异常, 便于在电视上读出首击失败的真实原因
+#   v1.0.38
 #   v1.0.38
 #     - 回退 v1.0.37 的无 Content-Length 流式响应 (电视老播放器很可能不兼容),
 #       /pl 恢复一次性 Content-Length 下发, 与 v1.0.29 行为一致; 正片仍为 variant 单跳
@@ -1123,10 +1129,10 @@ class Spider(SpiderBase):
         slug = str(tid).strip()
         page = int(pg) if str(pg).isdigit() else 1
         if slug == "play_diag":
-            lines = _diag_lines() or ["暂无记录, 请先在电视上点一次代理正片, 再回本分类查看"]
-            return {"page": 1, "pagecount": 1, "limit": len(lines), "total": len(lines),
-                    "list": [{"vod_id": "diag@%d" % i, "vod_name": l, "vod_pic": "", "vod_remarks": ""}
-                             for i, l in enumerate(lines)]}
+            n = len(_diag_lines())
+            return {"page": 1, "pagecount": 1, "limit": 1, "total": 1,
+                    "list": [{"vod_id": "diag:show", "vod_name": "播放诊断 · 点击查看",
+                              "vod_pic": "", "vod_remarks": "%d 条记录" % n}]}
 
         if slug.startswith("folder@"):
             target_url = slug.replace("folder@", "")
@@ -1263,6 +1269,10 @@ class Spider(SpiderBase):
 
     def detailContent(self, ids):
         raw_id = ids[0] if isinstance(ids, (list, tuple)) else str(ids)
+        if str(raw_id) == "diag:show":
+            text = "\n".join(_diag_lines()) or "暂无诊断记录, 请先播放一次代理正片"
+            return {"list": [{"vod_id": "diag:show", "vod_name": "播放诊断", "vod_pic": "",
+                              "vod_content": text, "vod_play_from": "", "vod_play_url": ""}]}
 
         # 短时详情缓存: 重复进入同一影片不再重新抓 200KB 页面
         now = _time.time()
@@ -2455,7 +2465,6 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
                 sliced = _slice_range(data, rng)
                 if sliced:
                     chunk, start, end, total = sliced
-                    _diag("/seg", "%s 206 %dB %.1fs" % (_kind, len(chunk), _time.time() - _t))
                     self._send(206, chunk, ctype, {
                         "Content-Range": "bytes %d-%d/%d" % (start, end, total),
                         "Accept-Ranges": "bytes"})
@@ -2463,7 +2472,8 @@ class _RevProxyHandler(BaseHTTPRequestHandler):
             extra = {"Accept-Ranges": arange or "bytes"}
             if code == 206 and crange:
                 extra["Content-Range"] = crange
-            _diag("/seg", "%s %d %s %dB %.1fs" % (_kind, code, ctype, len(data), _time.time() - _t))
+            if _kind == "seg" and "MP2T" not in ctype:
+                _diag("/seg", "分片异常 %d %s %dB %.1fs" % (code, ctype, len(data), _time.time() - _t))
             self._send(code, data, ctype, extra)
         except Exception as seg_err:
             # 原图 CDN 故障时仍经 7144 取占位图, 不直连、不泄露真实 IP
