@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 #
-# 版本: 1.0.42
+# 版本: 1.0.43
 # 更新简介:
+#   v1.0.43
+#     - 复查修复 (P1 三项): ① 慢域名快速失败——经 7144 403/超时的主站域名冷却 90s
+#       (_HOST_COOLDOWN_SECS), 冷却期内 _fetch 跳过该域名, 全部候选都在冷却时自动
+#       放开防止整站锁死, 消除筛选页首测 26s 级白等; ② 播放诊断同时落盘
+#       ~/.missav_diag.log (行带日期, 上限 256KB 超出滚动为 .1, ext 传 {"diagLog": false}
+#       关闭), 插件重启后诊断不丢; ③ 更新简介头部去重 (v1.0.30~41 版本标题各重复两遍)
 #   v1.0.42
 #     - 复检回退 v1.0.40 误改: 直连线(正片专线/备用线路)恢复 CDN 原始地址直连,
 #       保留用户手动直连选项 (避免代理失效时连备用直连也没有); 代理线(代理正片/
 #       代理备用)仍写反代地址走 7144 代理, v1.0.41 首击修复不受影响
-#   v1.0.41
 #   v1.0.41 (用户已批准)
 #     - 根治电视首击失败: 诊断证实电视 OK 影视「自动播放首源」不调用 playerContent,
 #       直接用 vod_play_url 里的 CDN 原始地址直连 (电视直连不通故首击失败; 手动切源
@@ -16,7 +21,6 @@
 #       playerContent 都走 7144 代理; 反代未起回退 CDN 由 playerContent 兜底
 #     - playerContent 对本机反代地址原样返回不二次包装; 对 CDN 地址仍转代理(兼容旧缓存)
 #   v1.0.40
-#   v1.0.40
 #     - 依据电视端诊断定位真因: player 行只有「正片专线」「代理备用」而无「代理正片」,
 #       说明首击失败的实为直连的「正片专线」(名字与「代理正片」相似易混淆)——它不走
 #       代理直连 CDN, 电视直连不通所致, 与走代理的「代理正片」无关
@@ -24,19 +28,16 @@
 #       修复电视首击失败, 且不漏真实 IP; 代理不可用时返回空地址, 同样绝不直连
 #     - playerContent 入口新增 pc入 诊断, 确认每个播放源是否被调用及传入的 id
 #   v1.0.39
-#   v1.0.39
 #     - 播放诊断改为详情页纯文本显示 (海报墙会截断且分片刷屏导致 /pl、player 行不可见):
 #       ① 分片仅在异常(非 MP2T/502)时记录, 正常 MP2T 与封面不再刷屏;
 #       ②「播放诊断」分类只一个条目, 点进详情后在简介区完整显示多行诊断文本,
 #       可滚动查看 player//pl/分片异常, 便于在电视上读出首击失败的真实原因
-#   v1.0.38
 #   v1.0.38
 #     - 回退 v1.0.37 的无 Content-Length 流式响应 (电视老播放器很可能不兼容),
 #       /pl 恢复一次性 Content-Length 下发, 与 v1.0.29 行为一致; 正片仍为 variant 单跳
 #     - 新增界面内「播放诊断」分类: 电视端取不到日志, 把 playerContent//pl//seg 的
 #       目标类型、耗时、状态码、字节数、是否卡片等记录内存, 在电视上进入该分类即可
 #       直接查看, 用于定位 32 位电视 OK 影视首击失败的真实原因 (不改变播放行为)
-#   v1.0.37
 #   v1.0.37
 #     - 根治 32 位电视 OK 影视首击失败 (同文件 64 位手机版正常, 故非插件代码回归):
 #       实测 /pl 首字节时间=整个 456KB 清单拉完才一次性下发, 电视版「无数据读超时」
@@ -48,14 +49,12 @@
 #         首行 #EXTM3U 即达、播放器持续有数据, 不再无数据超时; 同时写缓存供下次秒回;
 #         master 保留两跳展开兜底, playerContent 仍零网络请求
 #   v1.0.36
-#   v1.0.36
 #     - 回归 v1.0.29 播放行为并消除 v1.0.35 引入的新阻塞: playerContent 不再做任何
 #       同步网络请求 (v1.0.35 同步解析 master 在慢网络下 pc 达 3.6s, 会被 OK 影视
 #       调用超时掐断致首击失败)。master→variant 解析仅放后台预热线程;
 #       /pl 与 localProxy 改用非阻塞映射 _cached_variant (只读缓存不拉取):
 #       预热完成则直接媒体清单秒回 (单跳), 未完成与 v1.0.29 两跳展开完全一致。
 #       保留 v1.0.34 分片透传与 v1.0.33 详情缓存命中预热
-#   v1.0.35
 #   v1.0.35
 #     - 根治代理正片「首击播不出、备用能播、备用播后正片也能播」: 正片 playlist.m3u8
 #       是 master, 原来 /pl 把 master 解析+variant 子清单两跳合并进一次播放器请求,
@@ -64,7 +63,6 @@
 #       与预热 (小文件+映射缓存 1800s), /pl 从此只承担「媒体清单」单跳, 与备用同量级;
 #       清晰度仍按 master 自动优选 (1080p 影片正片不受影响);
 #       /pl 对 master 保留两跳展开作兼容兜底; localProxy 未改, 走同一 /pl 兼容路径
-#   v1.0.34
 #   v1.0.34
 #     - 修复代理正片首击播不出的真正根因: surrit 把 HLS 视频分片伪装成图片扩展名
 #       (/<uuid>/720p/video0.jpeg, 内容实为 MP2T), /seg 按扩展名当图片处理,
@@ -76,13 +74,11 @@
 #     - 清单缓存 TTL 回退 90s (v1.0.33 的 300s 撤回); 详情缓存命中预热与
 #       playerContent /pl 前预热保留, 覆盖历史记录直接播放的冷启动
 #   v1.0.33
-#   v1.0.33
 #     - 修复代理正片首击再次播不出: 根因是命中详情缓存 (300s) 时直接返回、
 #       跳过播放清单预热, 而清单缓存 90s 更短 —— 再次进入详情/历史记录播放时
 #       清单已过期, 首击冷启动 master→子清单两跳超播放器 8s 读超时 (备用单跳故能播)。
 #       修复: 命中详情缓存也预热; playerContent 代理线返回 /pl 前同步预热
 #       (在途单飞共享, 历史记录直接播放也覆盖); 清单缓存 TTL 90s→300s 与详情对齐
-#   v1.0.32
 #   v1.0.32
 #     - 修复简介不显示: vod_content 恢复为纯简介正文 (回到以往位置, 详情信息最后);
 #       番号/发行商/系列/标签改到 vod_remarks, 发行日期/类型仍走 vod_year/vod_class
@@ -90,12 +86,10 @@
 #       (Glide 不支持), 代理死亡/图床故障时也统一返回本机反代 /seg 的 http URL,
 #       由 /seg 输出本地彩色首字母卡片字节兜底, 不直连、不漏 IP
 #   v1.0.31
-#   v1.0.31
 #     - 详情页与网页端对齐: 补齐发行日期、番号、类型、发行商、系列、标签;
 #       按真实页面 info 区 <span>字段:</span> 行解析 (标签兼容繁体「标籤」),
 #       填充 vod_year/vod_pubdate/vod_class/type_name 标准字段,
 #       并将完整元信息拼到简介前部, 任何客户端均可见
-#   v1.0.30
 #   v1.0.30
 #     - 所有失败路径下的深蓝渐变兜底图全部替换为彩色首字母卡片: 本地纯 Python
 #       (zlib/struct, 无 PIL、无网络) 渲染 5×7 点阵首字母彩色渐变卡片, 按 badge 缓存;
@@ -241,6 +235,7 @@
 # 约定: 以后每次更新递增版本号并在此追加一条更新简介 (最新在最上)
 
 import sys
+import os
 import re
 import json
 import base64
@@ -489,6 +484,7 @@ class Spider(SpiderBase):
         self._prefer_direct = False
         self._main_direct_hosts = {}  # 主站 403 直连回退时间; 5 分钟后重试 7144
         self._main_direct_fail = {}   # 主站直连失败时间; 10 分钟内不再直连该域名
+        self._host_cooldown = {}      # 经 7144 403/超时的域名 -> 冷却截止; 期内 _fetch 跳过
 
         self._ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
         self.options = {}
@@ -625,6 +621,10 @@ class Spider(SpiderBase):
                 self.options = json.loads(extend)
             except Exception:
                 self.options = {}
+        # 诊断落盘开关: ext 传 {"diagLog": false} 关闭 (默认开, 不传即开)
+        global _DIAG_LOG_ON
+        if isinstance(self.options, dict) and "diagLog" in self.options:
+            _DIAG_LOG_ON = str(self.options.get("diagLog")).lower() not in ("0", "false", "no", "off")
         # 代理存活时确保本机反代在跑 (TVBox 插件播放/封面走它, 不直连 CDN)
         try:
             if self._proxy_alive():
@@ -746,7 +746,16 @@ class Spider(SpiderBase):
             real_url = self.baseHost + real_url
 
         res = {"code": -1, "text": ""}
-        for host in self._host_candidates():
+        # 慢域名快速失败: 冷却中的域名跳过 (仍有已授权直连窗口的域名除外);
+        # 全部冷却时只放开冷却最早的一个做单点探测, 既不整站锁死也不全量重付超时
+        candidates = self._host_candidates()
+        now0 = _time.time()
+        live = [h for h in candidates
+                if now0 >= self._host_cooldown.get(h, 0)
+                or now0 - self._main_direct_hosts.get(h, 0) < 300]
+        if not live:
+            live = [min(candidates, key=lambda h: self._host_cooldown.get(h, 0))]
+        for host in live:
             url = self._swap_host(real_url, host)
             now = _time.time()
             direct_first = now - self._main_direct_hosts.get(host, 0) < 300
@@ -766,6 +775,11 @@ class Spider(SpiderBase):
                     res = None
             if res is None:
                 res = self._raw_fetch(url, host)
+                if res.get("code") in (403, -1):
+                    # 该域名经 7144 拒绝/超时: 冷却期内不再为它白等 (本回合并仍可直连回退)
+                    self._host_cooldown[host] = now + _HOST_COOLDOWN_SECS
+                elif self._fetch_ok(res):
+                    self._host_cooldown.pop(host, None)
             if not used_direct and res.get("code") == 403 and not direct_blocked:
                 # 用户明确授权: 仅主站 HTML 403 时直连, 图片和播放不进入此分支。
                 _log("主站经 7144 返回 403, 仅主站页面临时直连: %s" % host)
@@ -1696,6 +1710,9 @@ _PL_LOCK = _threading.Lock()
 _COVER_HOST_FAIL = {}  # 图片 host -> 最近失败时间; 5 分钟后允许重试原图
 _COVER_HOST_RETRY_SECS = 300
 _COVER_HOST_LOCK = _threading.Lock()
+# 主站域名经 7144 403/超时后的冷却秒数: 冷却期内 _fetch 跳过该域名, 避免每次进页面
+# 重复白等 20+ 秒 (实测 missav.ws 403 一次让筛选页首测 26s); 全部域名冷却时自动放开
+_HOST_COOLDOWN_SECS = 90
 
 # 封面图内存缓存: 仅缓存图片, 有总量/条数上限, 超出按最早写入淘汰; 不缓存视频分片
 _COVER_CACHE = {}          # 图片绝对地址 -> (写入时间, Content-Type, 字节)
@@ -2169,6 +2186,25 @@ def _pl_fetch_cached(target, rewrite_host):
 # 首页「播放诊断」分类直接以列表文字显示, 便于在电视上查看定位
 _PLAY_DIAG = []
 _PLAY_DIAG_LOCK = _threading.Lock()
+# 诊断落盘: 电视端取不到 stdout, 插件重启后内存诊断即丢; 同时追加到文件供外部读取。
+# 上限 256KB 超出滚动为 .1 (保留最近一份); init 传 {"diagLog": false} 关闭
+_DIAG_LOG_PATH = os.path.join(os.path.expanduser("~"), ".missav_diag.log")
+_DIAG_LOG_MAX = 256 * 1024
+_DIAG_LOG_ON = True
+
+
+def _diag_log_write(line):
+    """落盘一行诊断; 任何失败静默, 绝不影响播放主流程。"""
+    try:
+        try:
+            if os.path.getsize(_DIAG_LOG_PATH) > _DIAG_LOG_MAX:
+                os.replace(_DIAG_LOG_PATH, _DIAG_LOG_PATH + ".1")
+        except OSError:
+            pass
+        with open(_DIAG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
 
 
 def _diag(tag, msg):
@@ -2177,6 +2213,9 @@ def _diag(tag, msg):
         with _PLAY_DIAG_LOCK:
             _PLAY_DIAG.append(line)
             del _PLAY_DIAG[:-40]
+        if _DIAG_LOG_ON:
+            # 文件行带日期, 跨天不混淆 (内存行保持短时间戳, 电视上好读)
+            _diag_log_write("%s %s" % (_time.strftime("%Y-%m-%d"), line))
     except Exception:
         pass
 
