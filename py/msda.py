@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
@@ -7,6 +7,7 @@ VERSION = "1.1.2"
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
 # v1.1.2 网页查验同步：补播放排行页签 tab=play_rank + 周期筛选 period=all/7d/30d → /v1/lists/play-rank（网页新入口，实测 200）。
+# v1.1.3 网页再对齐：列表/搜索 36/60、默认 links 与 links→playable→new 顺序、日历 both 改客户端交集（上游同时传 playable+links 会 500）、排行显示 play_count、日历跨度可 ext.calendarSpan 调整、图片代理可 ext.picProxy 覆盖。
 # v1.1.1 分类出图修复：正常图床直连；连接失败仅跳过该 host 的直连并自动回退显式/图片专用/本机代理（常见端口实测探测），成功线路缓存复用；单图 403/404/解码失败不再整 host 拉黑，冷却期也不再返回空 vod_pic；连接/读取超时拆为 4s/12s。
 # v1.1.0 出图根因修复：自建 127.0.0.1/pic/ 封面服务（vod_pic 短链，盒子只拉本机）+ _shrink_pic Pillow 兜底降采样 ≤720px + 图片 8s 短超时 + 连接层失败整 host 冷却 600s（heydouga/tokyo-hot 等不拖页）；磁盘缓存键 v3。
 # v1.0.9 验收修正：TLS verify 默认 True（ext.verify=false 显式关闭）；页签文案改回 filter-chip 的 有磁链/可播（v1.0.8 误用列表标题）；LTX 组名改回 LTX（同前误用标题）。115 cookie 默认保留（用户要求）。
@@ -54,7 +55,7 @@ except Exception:
 # (1) 网页代理：只管「爬虫抓网页/下图片」，播放地址由 App 自己去取。
 # 元数据接口直连可用，默认不强制走代理；若直连被 Cloudflare 拦可在 ext.proxy 覆盖。
 PROXY = ""
-# 图片专用回退代理：未设置 ext.proxy 时，在原图直连失败后启用，避免元数据 API 被代理出口 403。
+# 图片专用回退代理：未设置 ext.proxy 时，在原图直连失败后启用；ext.picProxy 可覆盖，0/off 置空（自动探测仍保留）。
 PIC_PROXY = "http://192.168.1.8:7144"
 
 # (2) 图片反代：图片显示不出来时再开（默认关闭）
@@ -67,7 +68,8 @@ IMG_PROXY = ""
 #     "api": "https://fanza-api.fastcdn.dpdns.org",
 #     "cookie115": "", "enableOffline115": true,
 #     "offlineSavePath": "0", "offlineAppVer": "4.8.2",
-#     "offlineProxy": "", "offlineDebug": 1
+#     "offlineProxy": "", "offlineDebug": 1,
+#     "picProxy": "http://192.168.1.8:7144", "calendarSpan": 15
 #   }
 
 # FANZA 元数据索引：前端 SPA + 独立数据 API
@@ -81,11 +83,11 @@ PREVIEW_PREFIX = "http://msdapv/"
 # 在线解析伪链前缀（/api/rv/v1/resolve，播放时取 variants）
 RESOLVE_PREFIX = "http://msdars/"
 
-PAGE_SIZE = 24
-SEARCH_LIMIT = 30
+PAGE_SIZE = 36
+SEARCH_LIMIT = 60
 # 日历单日全量上限：接口 total 被 limit 截断，一次拉全后本地分页才能拿到真实总量
 CALENDAR_FETCH_MAX = 500
-# 搜索单次拉取上限（page*limit 线性增长的护栏；30*17=510 → 深页封顶）
+# 搜索单次拉取上限（page*limit 线性增长的护栏；60*9=540 → 深页封顶）
 SEARCH_FETCH_MAX = 500
 # 115 离线任务列表扫描上限（删除确认按 page_count 全页扫，防失控）
 OFFLINE_FIND_MAX_PAGES = 30
@@ -984,6 +986,7 @@ class Spider:
         self.timeout = 20
         self.page_size = PAGE_SIZE
         self.search_limit = SEARCH_LIMIT
+        self.calendar_span = 15
         self.enable_magnet = True
         self.enable_uncensored = True
         self.cookie = ""
@@ -1104,6 +1107,13 @@ class Spider:
             self.img_proxy = str(extend.get("img") or extend.get("imgProxy") or "").strip()
         if "imgProxyOff" in extend or "noImgProxy" in extend or "imgOff" in extend:
             self.img_proxy_off = bool(extend.get("imgProxyOff", extend.get("noImgProxy", extend.get("imgOff"))))
+        if "picProxy" in extend:
+            self.pic_proxy = _norm_proxy(extend.get("picProxy"))
+        if "calendarSpan" in extend:
+            try:
+                self.calendar_span = max(1, min(90, int(extend["calendarSpan"])))
+            except Exception:
+                pass
         if extend.get("key") or extend.get("siteKey"):
             self._ext_site_key = str(
                 extend.get("key") or extend.get("siteKey") or "").strip()
@@ -1378,6 +1388,9 @@ class Spider:
         fl = _to_text(m.get("first_link_at") or "")
         if fl:
             remark_parts.append("磁链 %s" % fl[:10])
+        pc = _safe_int(m.get("play_count"), 0)
+        if pc > 0:
+            remark_parts.append("播放%d" % pc)
         # main_svc 为来源站代号（digital/mono/fc2/uc_*），去 uc_ 前缀直出
         svc = _to_text(m.get("main_svc") or "")
         if svc.startswith("uc_"):
@@ -1459,14 +1472,14 @@ class Spider:
         ]
 
     @staticmethod
-    def _tab_group(init="new"):
-        """列表页签：全部新作 / 有磁链 / 可播 / 播放排行（对齐网页 filter-chip
-        及 tab=play_rank；最新有磁链/现在可播 是列表标题，不作页签名）"""
+    def _tab_group(init="links"):
+        """列表页签：有磁链 / 可播 / 全部新作 / 播放排行（对齐网页 filter-chip
+        顺序；play_rank 仅网页 URL 直达，保留为扩展页签）"""
         return {"key": "tab", "name": "页签", "init": init,
                 "value": [
-                    {"n": "全部新作", "v": "new"},
                     {"n": "有磁链", "v": "links"},
                     {"n": "可播", "v": "playable"},
+                    {"n": "全部新作", "v": "new"},
                     {"n": "播放排行", "v": "play_rank"},
                 ]}
 
@@ -1486,9 +1499,9 @@ class Spider:
         仅 tab=play_rank 生效 → /v1/lists/play-rank?period=）"""
         return {"key": "period", "name": "周期（仅播放排行）", "init": "all",
                 "value": [
-                    {"n": "全部", "v": "all"},
-                    {"n": "最近7天", "v": "7d"},
-                    {"n": "最近30天", "v": "30d"},
+                    {"n": "总榜", "v": "all"},
+                    {"n": "近 7 日", "v": "7d"},
+                    {"n": "近 30 日", "v": "30d"},
                 ]}
 
     @staticmethod
@@ -1527,8 +1540,12 @@ class Spider:
         except Exception:
             base = datetime.date.today()
             today = base.isoformat()
+        try:
+            span = max(1, min(90, int(getattr(self, "calendar_span", 15) or 15)))
+        except Exception:
+            span = 15
         vals = []
-        for off in range(-15, 16):
+        for off in range(-span, span + 1):
             day = base + datetime.timedelta(days=off)
             ds = day.isoformat()
             if ds == today:
@@ -1546,7 +1563,7 @@ class Spider:
             if c["type_id"] == "uncensored" and not self.enable_uncensored:
                 continue
             classes.append(dict(c))
-        tab_days = [self._tab_group("new"), self._days_group(),
+        tab_days = [self._tab_group("links"), self._days_group(),
                     self._tags_group(), self._ltx_group(),
                     self._period_group()]
         filters = {}
@@ -1592,7 +1609,7 @@ class Spider:
         """筛选 → lists/new|links|playable|play-rank 查询参数"""
         limit = limit or self.page_size
         params = {"limit": limit, "page": page}
-        tab = _to_text(fs.get("tab") or "new")
+        tab = _to_text(fs.get("tab") or "links")
         days = _safe_int(fs.get("days"), 7)
         if days < 1:
             days = 7
@@ -1626,41 +1643,58 @@ class Spider:
                 params["days"] = days
         return path, params
 
+    def _calendar_fetch(self, date, extra=None, fetch_limit=200):
+        """按 since/until 拉全单日列表；接口单页上限 ~200，按 total 循环补齐。"""
+        params = {"since": date, "until": date, "limit": fetch_limit,
+                  "page": 1}
+        params.update(extra or {})
+        data = self._api_get("/v1/lists/new", params)
+        works = list(data.get("items") or data.get("works") or [])
+        total = _safe_int(data.get("total"), len(works))
+        # 接口单页截断时按页补齐（上限 10 页 = 2000 条，防失控）
+        pg = 1
+        while len(works) < total and pg < 10:
+            pg += 1
+            params["page"] = pg
+            data = self._api_get("/v1/lists/new", params)
+            chunk = data.get("items") or data.get("works") or []
+            if not chunk:
+                break
+            works.extend(chunk)
+        return works, total
+
     def _calendar_list(self, fs, page):
         """发售日历：/v1/lists/new?since=&until=（对齐网页 listNew，非 /v1/calendar）。
-        筛选 cal=all|playable|links|both → playable=1 / links=1 可叠加。
-        单日作品量小：按页拉全（接口单页上限 ~200，需循环）缓存完整列表，
-        本地按 36/页分页（翻 page1/2/3 只产生网络请求的必要次数；
-        缓存键 (date, cal) 不含 page）。total 取接口真实 total（非 len 截断值）。"""
+        筛选 cal=all|playable|links|both；上游同时传 playable+links 会 500
+        （no such index: idx_works_class_play），both 改为分别拉取后按 id 交集。
+        单日作品量小：按页拉全缓存完整列表，本地按 36/页分页；
+        缓存键 (date, cal) 不含 page。"""
         date = _to_text(fs.get("date") or "") or _today()
         cal = _to_text(fs.get("cal") or "all") or "all"
         limit = 36
-        fetch_limit = 200   # 实测接口单页上限；>200 会被截断
         cache_key = "%s|%s" % (date, cal)
         now = time.time()
         hit = self._cal_cache.get(cache_key)
         if hit and now - hit[0] < 300:
             works, total = hit[1], hit[2]
         else:
-            params = {"since": date, "until": date, "limit": fetch_limit,
-                      "page": 1}
-            if cal in ("playable", "both"):
-                params["playable"] = 1
-            if cal in ("links", "both"):
-                params["links"] = 1
-            data = self._api_get("/v1/lists/new", params)
-            works = list(data.get("items") or data.get("works") or [])
-            total = _safe_int(data.get("total"), len(works))
-            # 接口单页截断时按页补齐（上限 10 页 = 2000 条，防失控）
-            pg = 1
-            while len(works) < total and pg < 10:
-                pg += 1
-                params["page"] = pg
-                data = self._api_get("/v1/lists/new", params)
-                chunk = data.get("items") or data.get("works") or []
-                if not chunk:
-                    break
-                works.extend(chunk)
+            if cal == "both":
+                playable_works, _ = self._calendar_fetch(
+                    date, {"playable": 1})
+                links_works, _ = self._calendar_fetch(date, {"links": 1})
+                link_ids = {_to_text(w.get("id")) for w in links_works
+                            if isinstance(w, dict)}
+                works = [w for w in playable_works
+                         if isinstance(w, dict)
+                         and _to_text(w.get("id")) in link_ids]
+                total = len(works)
+            else:
+                extra = {}
+                if cal == "playable":
+                    extra["playable"] = 1
+                elif cal == "links":
+                    extra["links"] = 1
+                works, total = self._calendar_fetch(date, extra)
             self._cal_cache[cache_key] = (now, works, total)
             if len(self._cal_cache) > 16:
                 self._cal_cache.pop(next(iter(self._cal_cache)), None)
