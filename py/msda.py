@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.1.4"
+VERSION = "1.1.5"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 播放排行(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.1.5 首页登录态修复：上游按 IP 限额返回 401 IP_LOGIN_REQUIRED/LOGIN_REQUIRED 时，使用 ext.username/password 自动登录并合并会话 Cookie 后重试，不再静默显示空首页。
 # v1.1.4 SPA 重写对齐：数据 API 全迁 /v1/ui/*（s/n|s/m|s/p|s/r|q|c|res，旧 /v1/lists|search|works|links 已 404/空）；_http_get 遇 428 POW_REQUIRED 自动 tick/a+tick/b 换 fc_pow 重试。
 # v1.1.3 网页再对齐：列表/搜索 36/60、默认 links 与 links→playable→new 顺序、日历 both 改客户端交集（上游同时传 playable+links 会 500）、排行显示 play_count、日历跨度可 ext.calendarSpan 调整、图片代理可 ext.picProxy 覆盖。
 # v1.1.2 网页查验同步：补播放排行页签 tab=play_rank + 周期筛选 period=all/7d/30d → /v1/lists/play-rank（网页新入口，实测 200）。
@@ -67,6 +68,7 @@ IMG_PROXY = ""
 #     "proxy": "7890", "img": "https://...",
 #     "host": "https://fanza.fastcdn.dpdns.org",
 #     "api": "https://fanza-api.fastcdn.dpdns.org",
+#     "username": "", "password": "",
 #     "cookie115": "", "enableOffline115": true,
 #     "offlineSavePath": "0", "offlineAppVer": "4.8.2",
 #     "offlineProxy": "", "offlineDebug": 1,
@@ -1000,6 +1002,10 @@ class Spider:
         self._ext_site_key = ""
         self._pow_lock = threading.Lock()
         self._pow_cookie_full = ""
+        self.auth_username = ""
+        self.auth_password = ""
+        self._auth_lock = threading.Lock()
+        self._auth_block_until = 0.0
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1122,6 +1128,10 @@ class Spider:
                 extend.get("key") or extend.get("siteKey") or "").strip()
         if extend.get("cookie"):
             self.cookie = str(extend["cookie"])
+        self.auth_username = _to_text(
+            extend.get("username") or extend.get("user") or "")
+        self.auth_password = str(extend.get("password") or "")
+        self._auth_block_until = 0.0
         if extend.get("lang"):
             self.lang = str(extend["lang"])
         if "enableMagnet" in extend:
@@ -1328,12 +1338,87 @@ class Spider:
             out["Cookie"] = (ck + "; " if ck else "") + full
         return out
 
+    @staticmethod
+    def _merge_auth_cookie(old, new):
+        """按 Cookie 名合并登录后的会话，替换同名过期值。"""
+        pairs = {}
+        for text in (old, new):
+            for part in _to_text(text).split(";"):
+                if "=" not in part:
+                    continue
+                key, value = part.split("=", 1)
+                key = key.strip()
+                if key:
+                    pairs[key] = value.strip()
+        return "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
+
+    def _auth_refresh(self):
+        """401 登录要求：POST /v1/auth/login，会话 Cookie 写入 Session 与显式 Cookie。"""
+        if not self.auth_username or not self.auth_password:
+            return False
+        if time.time() < self._auth_block_until:
+            return False
+        with self._auth_lock:
+            if time.time() < self._auth_block_until:
+                return False
+            host = (self.host or HOST).rstrip("/")
+            hdrs = (dict(LIST_HEADERS) if self._has_impersonate()
+                    else {"User-Agent": "Mozilla/5.0",
+                          "Accept": "application/json"})
+            hdrs.update({"Content-Type": "application/json",
+                         "Origin": host, "Referer": host + "/"})
+            if _to_text(self.cookie):
+                hdrs["Cookie"] = self.cookie
+            kwargs = {"headers": hdrs, "timeout": 15, "verify": self.verify,
+                      "json": {"username": self.auth_username,
+                               "password": self.auth_password}}
+            try:
+                if self.s is not None:
+                    r = self.s.post((self.api or API_BASE).rstrip("/")
+                                    + "/v1/auth/login", **kwargs)
+                elif creq is not None:
+                    r = creq.post((self.api or API_BASE).rstrip("/")
+                                  + "/v1/auth/login", impersonate="chrome",
+                                  **kwargs)
+                elif requests:
+                    r = requests.post((self.api or API_BASE).rstrip("/")
+                                      + "/v1/auth/login", **kwargs)
+                else:
+                    return False
+                if getattr(r, "status_code", 0) not in (200, 204):
+                    self._auth_block_until = time.time() + 60
+                    return False
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict) and data.get("error"):
+                        self._auth_block_until = time.time() + 60
+                        return False
+                jars = [getattr(r, "cookies", None)]
+                if self.s is not None:
+                    jars.append(getattr(self.s, "cookies", None))
+                pairs = {}
+                for jar in jars:
+                    try:
+                        pairs.update(jar.get_dict())
+                    except Exception:
+                        pass
+                if pairs:
+                    cookie = "; ".join("%s=%s" % (k, v)
+                                       for k, v in pairs.items())
+                    self.cookie = self._merge_auth_cookie(self.cookie, cookie)
+                self._auth_block_until = 0.0
+                return True
+            except Exception:
+                self._auth_block_until = time.time() + 60
+                return False
+
     def _http_get(self, url, params=None, headers=None, timeout=None,
                   as_json=True):
         """GET url → dict/list（失败返回 {} / []）。
         FANZA 有 Cloudflare：优先 curl_cffi TLS 指纹；无指纹用 okhttp 头，
         403/HTML 再换头重试一次，避免应用侧（无 curl_cffi）整页空列表。
-        428 POW_REQUIRED：自动 tick/a+tick/b 换 fc_pow 后重试一次。"""
+        428 POW_REQUIRED：自动 tick/a+tick/b 换 fc_pow 后重试一次。
+        401 LOGIN_REQUIRED：有账号配置时自动登录并携带新会话重试一次。"""
         t = timeout or self.timeout
         base = self._api_headers()
         if _to_text(self.cookie):
@@ -1354,7 +1439,10 @@ class Spider:
         if alt != base:
             attempts_plan.append(alt)
 
+        auth_done = False
+
         def _do(hdrs):
+            nonlocal auth_done
             hdrs = dict(hdrs)
             pow_done = False
             # range 多留 1 次：428 解题 continue 后仍要有一次真正重试
@@ -1397,6 +1485,24 @@ class Spider:
                             hdrs = self._merge_pow_cookie(hdrs)
                             continue
                         return None, "pow_required"
+                    # IP 触发限额后上游要求登录；登录成功更新 Cookie 后重试。
+                    if r.status_code == 401:
+                        code = ""
+                        try:
+                            jd = r.json()
+                            if isinstance(jd, dict):
+                                code = _to_text(jd.get("code") or "")
+                        except Exception:
+                            pass
+                        if code in ("IP_LOGIN_REQUIRED", "LOGIN_REQUIRED") \
+                                and not auth_done:
+                            auth_done = True
+                            if self._auth_refresh():
+                                if _to_text(self.cookie):
+                                    hdrs["Cookie"] = self.cookie
+                                hdrs = self._merge_pow_cookie(hdrs)
+                                continue
+                        return None, "login_required"
                     # Cloudflare 挑战页 / 非 JSON：换头重试信号
                     ctype = _to_text(
                         (getattr(r, "headers", None) or {}).get(
