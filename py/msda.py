@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.1.5"
+VERSION = "1.1.6"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 播放排行(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.1.6 播放兼容修复：预览改用简洁 Mozilla UA（完整 Chrome UA + 普通播放器 TLS 会被 fastcdn 403）；在线 HLS 请求补 Range: bytes=0-，修部分 CDN 普通 GET 403、Range 206 导致无法起播。
 # v1.1.5 首页登录态修复：上游按 IP 限额返回 401 IP_LOGIN_REQUIRED/LOGIN_REQUIRED 时，使用 ext.username/password 自动登录并合并会话 Cookie 后重试，不再静默显示空首页。
 # v1.1.4 SPA 重写对齐：数据 API 全迁 /v1/ui/*（s/n|s/m|s/p|s/r|q|c|res，旧 /v1/lists|search|works|links 已 404/空）；_http_get 遇 428 POW_REQUIRED 自动 tick/a+tick/b 换 fc_pow 重试。
 # v1.1.3 网页再对齐：列表/搜索 36/60、默认 links 与 links→playable→new 顺序、日历 both 改客户端交集（上游同时传 playable+links 会 500）、排行显示 play_count、日历跨度可 ext.calendarSpan 调整、图片代理可 ext.picProxy 覆盖。
@@ -113,6 +114,8 @@ HTTP_RETRY_STATUS = (500, 502, 503, 504)
 
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# 视频 CDN 兼容 UA：完整 Chrome UA + 普通播放器 TLS 会触发 fastcdn 403
+MEDIA_UA = "Mozilla/5.0"
 
 LIST_HEADERS = {
     "User-Agent": WEB_UA,
@@ -2196,7 +2199,7 @@ class Spider:
                     seen.add(u)
         if not cands or self.s is None:
             return ""
-        headers = {"User-Agent": self.ua, "Referer": self.host + "/",
+        headers = {"User-Agent": MEDIA_UA, "Referer": self.host + "/",
                    "Accept": "*/*"}
         deadline = time.time() + 10
         for c in cands:
@@ -3731,7 +3734,7 @@ class Spider:
             if url:
                 return {
                     "parse": 0, "jx": 0, "playUrl": "", "url": url,
-                    "header": {"User-Agent": self.ua,
+                    "header": {"User-Agent": MEDIA_UA,
                                "Referer": self.host + "/", "Accept": "*/*"},
                 }
             return _play_err("预览暂不可用（候选全部失效），请稍后重试或改用磁力")
@@ -3745,6 +3748,11 @@ class Spider:
                 code, content_class = payload, "av"
             variants = self._resolve_variants(code, content_class)
             last_err = ""
+            media_headers = {"User-Agent": MEDIA_UA,
+                             "Referer": self.host + "/", "Accept": "*/*"}
+            hls_headers = dict(media_headers)
+            # 部分 CDN 无 Range 的普通 GET 返回 403；开放范围取完整分片可正常播放。
+            hls_headers["Range"] = "bytes=0-"
             for v in variants:
                 text = self._data_uri_to_text(v.get("url") or "")
                 if not text:
@@ -3759,8 +3767,7 @@ class Spider:
                     return {
                         "parse": 0, "jx": 0, "playUrl": "", "url": u,
                         "format": "application/x-mpegURL",
-                        "header": {"User-Agent": self.ua,
-                                   "Referer": self.host + "/", "Accept": "*/*"},
+                        "header": hls_headers,
                     }
                 # 非播放列表：取首条 http 直链（原行为）
                 for line in text.splitlines():
@@ -3768,14 +3775,12 @@ class Spider:
                     if line.startswith(("http://", "https://")):
                         return {
                             "parse": 0, "jx": 0, "playUrl": "", "url": line,
-                            "header": {"User-Agent": self.ua,
-                                       "Referer": self.host + "/", "Accept": "*/*"},
+                            "header": media_headers,
                         }
                 if text.strip().startswith(("http://", "https://")):
                     return {
                         "parse": 0, "jx": 0, "playUrl": "", "url": text.strip(),
-                        "header": {"User-Agent": self.ua,
-                                   "Referer": self.host + "/", "Accept": "*/*"},
+                        "header": media_headers,
                     }
                 last_err = "无可用直链"
             return _play_err("在线解析暂不可用（%s），请改用磁力或115离线"
