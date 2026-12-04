@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.1.6"
+VERSION = "1.1.7"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 播放排行(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.1.7 在线播放修复：本机 HLS 服务同时代理嵌套列表、分片和 URI 资源，由本机补 Range 后回传；不再依赖 OK 影视向 CDN 透传自定义 Range。
 # v1.1.6 播放兼容修复：预览改用简洁 Mozilla UA（完整 Chrome UA + 普通播放器 TLS 会被 fastcdn 403）；在线 HLS 请求补 Range: bytes=0-，修部分 CDN 普通 GET 403、Range 206 导致无法起播。
 # v1.1.5 首页登录态修复：上游按 IP 限额返回 401 IP_LOGIN_REQUIRED/LOGIN_REQUIRED 时，使用 ext.username/password 自动登录并合并会话 Cookie 后重试，不再静默显示空首页。
 # v1.1.4 SPA 重写对齐：数据 API 全迁 /v1/ui/*（s/n|s/m|s/p|s/r|q|c|res，旧 /v1/lists|search|works|links 已 404/空）；_http_get 遇 428 POW_REQUIRED 自动 tick/a+tick/b 换 fc_pow 重试。
@@ -33,7 +34,7 @@ import html as html_mod
 import base64
 import hashlib
 import warnings
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urljoin
 
 try:
     import requests
@@ -665,15 +666,14 @@ def _shrink_pic(data, mime, max_w=720):
     return data, mime
 
 
-# ==================== 本地 HLS 播放列表服务 ====================
-# 在线 resolve 返回的 data URI 是完整 M3U8（可达 128KB），播放器不认 data:，
-# 也绝不能只取首行分片（那只是 4 秒片段）。这里把它缓存到内存，用本机
-# ThreadingHTTPServer 交出真正的 .m3u8 地址；分片在列表里都是绝对 https，
-# 播放器自行拉取，无需代理分片。参照 javdbui.py 自建图片服务同款做法。
+# ==================== 本地 HLS 播放列表/分片服务 ====================
+# 在线 resolve 返回的 data URI 是完整 M3U8。播放器不认 data:，且部分 CDN
+# 普通 GET 403、Range 才返回视频。这里把列表内 URL 全部改写到本机服务，
+# 由本机补 Range 并转发嵌套列表、分片和密钥，播放器不再直接请求 CDN。
 _HLS_CACHE = {}            # token -> (ts, text)
 _HLS_CACHE_MAX = 8
 _HLS_TTL = 1800
-_HLS_SRV = {"base": "", "tried": False}
+_HLS_SRV = {"base": "", "tried": False, "spider": None}
 _HLS_SRV_LOCK = threading.Lock()
 
 
@@ -689,6 +689,52 @@ def _hls_put(text):
         _HLS_CACHE.pop(oldest, None)
     _HLS_CACHE[tok] = (now, text)
     return tok
+
+
+def _hls_open(url, client_range=""):
+    """以播放器无关的请求头读取 CDN；显式代理不可用时禁止降级直连。"""
+    import urllib.request
+    spider = _HLS_SRV.get("spider")
+    headers = {"User-Agent": MEDIA_UA, "Accept": "*/*",
+               "Accept-Encoding": "identity",
+               "Range": client_range or "bytes=0-"}
+    if spider is not None:
+        headers["Referer"] = spider.host + "/"
+    req = urllib.request.Request(url, headers=headers)
+    proxy = getattr(spider, "proxy", "") if spider is not None else ""
+    handlers = [urllib.request.ProxyHandler(
+        {"http": proxy, "https": proxy} if proxy else {})]
+    if spider is not None and not spider.verify:
+        import ssl
+        handlers.append(urllib.request.HTTPSHandler(
+            context=ssl._create_unverified_context()))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=30)
+
+
+def _hls_rewrite(text, base, origin=""):
+    """把播放列表中的分片、嵌套列表及 URI 资源改写到本机服务。"""
+    def wrap(value):
+        value = value.strip()
+        absolute = urljoin(origin, value) if origin else value
+        if not absolute.startswith(("http://", "https://")):
+            return value
+        suffix = ".m3u8" if ".m3u8" in absolute.split("?", 1)[0].lower() else ""
+        return "%s/msda/u/%s%s" % (base, _pic_pack(absolute), suffix)
+
+    def wrap_tag(match):
+        return 'URI="%s"' % wrap(match.group(1))
+
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            if 'URI="' in line:
+                line = re.sub(r'URI="([^"]+)"', wrap_tag, line)
+        elif stripped:
+            line = wrap(stripped)
+        out.append(line)
+    return "\n".join(out) + "\n"
 
 
 def _hls_server_base():
@@ -721,8 +767,83 @@ def _hls_server_base():
                 def log_message(self, fmt, *args):
                     pass                # 电视端 stdout 很贵，别刷日志
 
+                def _serve_upstream(self, tok, with_body):
+                    url = _pic_unpack(tok)
+                    if not url:
+                        self.send_error(404)
+                        return
+                    try:
+                        upstream = _hls_open(
+                            url, self.headers.get("Range", ""))
+                    except Exception as e:
+                        self.send_error(getattr(e, "code", None) or 502)
+                        return
+                    responded = False
+                    try:
+                        status = getattr(upstream, "status", None) or upstream.getcode()
+                        ctype = upstream.headers.get("Content-Type", "")
+                        final_url = upstream.geturl()
+                        is_playlist = ("mpegurl" in ctype.lower() or
+                                       final_url.split("?", 1)[0].lower().endswith(".m3u8"))
+                        body = None
+                        if is_playlist:
+                            text = upstream.read().decode("utf-8-sig", "replace")
+                            if not text.lstrip().startswith("#EXTM3U"):
+                                raise ValueError("invalid upstream playlist")
+                            body = _hls_rewrite(
+                                text, _HLS_SRV["base"], final_url).encode("utf-8")
+                            status = 200
+                            ctype = "application/vnd.apple.mpegurl"
+                        client_range = self.headers.get("Range", "")
+                        content_range = upstream.headers.get("Content-Range", "")
+                        if status == 206 and not client_range and body is None:
+                            status = 200
+                            content_range = ""
+                        self.send_response(status)
+                        responded = True
+                        self.send_header("Content-Type",
+                                         ctype or "application/octet-stream")
+                        length = (len(body) if body is not None else
+                                  upstream.headers.get("Content-Length"))
+                        if length is not None:
+                            self.send_header("Content-Length", str(length))
+                        if content_range:
+                            self.send_header("Content-Range", content_range)
+                        accept_ranges = upstream.headers.get("Accept-Ranges")
+                        if accept_ranges:
+                            self.send_header("Accept-Ranges", accept_ranges)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.end_headers()
+                        if with_body:
+                            if body is not None:
+                                self.wfile.write(body)
+                            else:
+                                while True:
+                                    chunk = upstream.read(64 * 1024)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    except Exception:
+                        if not responded:
+                            try:
+                                self.send_error(502)
+                            except Exception:
+                                pass
+                        self.close_connection = True
+                    finally:
+                        upstream.close()
+
                 def _serve(self, with_body):
                     path = (self.path or "").split("?", 1)[0]
+                    if path.startswith("/msda/u/"):
+                        tok = path[len("/msda/u/"):]
+                        if tok.endswith(".m3u8"):
+                            tok = tok[:-len(".m3u8")]
+                        self._serve_upstream(tok, with_body)
+                        return
                     body = b""
                     if path.startswith("/msda/") and path.endswith(".m3u8"):
                         tok = path[len("/msda/"):-len(".m3u8")]
@@ -777,12 +898,15 @@ def _hls_server_base():
         return _HLS_SRV["base"]
 
 
-def _hls_local_url(text):
-    """完整 m3u8 文本 → 本地短 URL；服务不可用返回 ""。"""
+def _hls_local_url(text, spider=None):
+    """完整 m3u8 → 本机播放列表，列表内媒体资源也走本机代理。"""
     base = _hls_server_base()
     if not base:
         return ""
-    return "%s/msda/%s.m3u8" % (base, _hls_put(text))
+    if spider is not None:
+        _HLS_SRV["spider"] = spider
+    rewritten = _hls_rewrite(text, base)
+    return "%s/msda/%s.m3u8" % (base, _hls_put(rewritten))
 
 
 # ==================== 本机封面图片服务 ====================
@@ -3750,24 +3874,21 @@ class Spider:
             last_err = ""
             media_headers = {"User-Agent": MEDIA_UA,
                              "Referer": self.host + "/", "Accept": "*/*"}
-            hls_headers = dict(media_headers)
-            # 部分 CDN 无 Range 的普通 GET 返回 403；开放范围取完整分片可正常播放。
-            hls_headers["Range"] = "bytes=0-"
             for v in variants:
                 text = self._data_uri_to_text(v.get("url") or "")
                 if not text:
                     last_err = "data URI 无法还原"
                     continue
                 if text.lstrip().startswith("#EXTM3U"):
-                    # 完整 HLS 播放列表 → 落本机 .m3u8 服务，交整段给播放器
-                    u = _hls_local_url(text)
+                    # 列表和分片都走本机服务，播放器无需向 CDN 透传特殊请求头
+                    u = _hls_local_url(text, self)
                     if not u:
                         last_err = "本地 m3u8 服务不可用"
                         continue
                     return {
                         "parse": 0, "jx": 0, "playUrl": "", "url": u,
                         "format": "application/x-mpegURL",
-                        "header": hls_headers,
+                        "header": media_headers,
                     }
                 # 非播放列表：取首条 http 直链（原行为）
                 for line in text.splitlines():
@@ -4135,6 +4256,11 @@ class Spider:
         try:
             if _PIC_SRV.get("spider") is self:
                 _PIC_SRV["spider"] = None
+        except Exception:
+            pass
+        try:
+            if _HLS_SRV.get("spider") is self:
+                _HLS_SRV["spider"] = None
         except Exception:
             pass
         return None
