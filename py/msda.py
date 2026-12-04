@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.1.3"
+VERSION = "1.1.4"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
-# 列表页签：全部新作(lists/new) / 有磁链(lists/links) / 可播(lists/playable) / 播放排行(lists/play-rank)
-# 数据 API：fanza-api.fastcdn.dpdns.org/v1/*；播放解析：站点 /api/rv/v1/resolve
+# 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 播放排行(ui/s/r)
+# 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
-# v1.1.2 网页查验同步：补播放排行页签 tab=play_rank + 周期筛选 period=all/7d/30d → /v1/lists/play-rank（网页新入口，实测 200）。
+# v1.1.4 SPA 重写对齐：数据 API 全迁 /v1/ui/*（s/n|s/m|s/p|s/r|q|c|res，旧 /v1/lists|search|works|links 已 404/空）；_http_get 遇 428 POW_REQUIRED 自动 tick/a+tick/b 换 fc_pow 重试。
 # v1.1.3 网页再对齐：列表/搜索 36/60、默认 links 与 links→playable→new 顺序、日历 both 改客户端交集（上游同时传 playable+links 会 500）、排行显示 play_count、日历跨度可 ext.calendarSpan 调整、图片代理可 ext.picProxy 覆盖。
+# v1.1.2 网页查验同步：补播放排行页签 tab=play_rank + 周期筛选 period=all/7d/30d → /v1/lists/play-rank（网页新入口，实测 200）。
 # v1.1.1 分类出图修复：正常图床直连；连接失败仅跳过该 host 的直连并自动回退显式/图片专用/本机代理（常见端口实测探测），成功线路缓存复用；单图 403/404/解码失败不再整 host 拉黑，冷却期也不再返回空 vod_pic；连接/读取超时拆为 4s/12s。
 # v1.1.0 出图根因修复：自建 127.0.0.1/pic/ 封面服务（vod_pic 短链，盒子只拉本机）+ _shrink_pic Pillow 兜底降采样 ≤720px + 图片 8s 短超时 + 连接层失败整 host 冷却 600s（heydouga/tokyo-hot 等不拖页）；磁盘缓存键 v3。
 # v1.0.9 验收修正：TLS verify 默认 True（ext.verify=false 显式关闭）；页签文案改回 filter-chip 的 有磁链/可播（v1.0.8 误用列表标题）；LTX 组名改回 LTX（同前误用标题）。115 cookie 默认保留（用户要求）。
@@ -997,6 +998,8 @@ class Spider:
         self.verify = True   # 默认校验 TLS；ext.verify=false 显式关闭
         self.img_proxy_off = False
         self._ext_site_key = ""
+        self._pow_lock = threading.Lock()
+        self._pow_cookie_full = ""
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1216,17 +1219,128 @@ class Spider:
             return dict(LIST_HEADERS)
         return dict(LIST_HEADERS_PLAIN)
 
+    def _pow_refresh(self):
+        """428 POW_REQUIRED：GET /v1/ui/tick/a → SHA256(salt:nonce) 前 bits 位为 0
+        → POST /v1/ui/tick/b。成功把 fc_pow 写入 self._pow_cookie_full 并返回 True。"""
+        lock = getattr(self, "_pow_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._pow_lock = lock
+        with lock:
+            api = (self.api or API_BASE).rstrip("/")
+            host = (self.host or HOST).rstrip("/")
+            hdrs = self._api_headers()
+            hdrs["Origin"] = host
+            hdrs["Referer"] = host + "/"
+            hdrs["Accept"] = "application/json, text/plain, */*"
+            if _to_text(self.cookie):
+                hdrs["Cookie"] = self.cookie
+
+            def _req(method, url, **kw):
+                if creq is not None and getattr(
+                        self.s, "impersonate", None) is not None:
+                    fn = self.s.get if method == "GET" else self.s.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                if self.s is not None:
+                    fn = self.s.get if method == "GET" else self.s.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                if creq is not None:
+                    fn = creq.get if method == "GET" else creq.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, impersonate="chrome", **kw)
+                if requests:
+                    fn = requests.get if method == "GET" else requests.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                return None
+
+            try:
+                r = _req("GET", api + "/v1/ui/tick/a")
+                if r is None or getattr(r, "status_code", 0) != 200:
+                    return False
+                ch = r.json()
+                if not isinstance(ch, dict) or "bits" not in ch:
+                    return False
+                bits = int(ch["bits"])
+                salt = str(ch.get("salt") or "")
+                prefix = (salt + ":").encode("utf-8")
+                nonce = 0
+                found = False
+                while nonce < 30000000:
+                    h = hashlib.sha256(
+                        prefix + str(nonce).encode("utf-8")).digest()
+                    full, rem = divmod(bits, 8)
+                    if ((not full or h[:full] == b"\x00" * full)
+                            and (not rem or (h[full] >> (8 - rem)) == 0)):
+                        found = True
+                        break
+                    nonce += 1
+                if not found:
+                    return False
+                payload = {
+                    "challenge": ch.get("challenge"),
+                    "salt": salt,
+                    "bits": bits,
+                    "exp": ch.get("exp"),
+                    "sig": ch.get("sig"),
+                    "nonce": nonce,
+                }
+                r2 = _req("POST", api + "/v1/ui/tick/b", json=payload)
+                if r2 is None or getattr(r2, "status_code", 0) not in (200, 204):
+                    return False
+                token = None
+                try:
+                    token = r2.cookies.get("fc_pow")
+                except Exception:
+                    token = None
+                if not token:
+                    sc = _to_text(
+                        (getattr(r2, "headers", None) or {}).get(
+                            "Set-Cookie") or "")
+                    m = re.search(r"fc_pow=([^;,\s]+)", sc)
+                    if m:
+                        token = m.group(1)
+                if not token:
+                    try:
+                        if self.s is not None:
+                            token = self.s.cookies.get("fc_pow")
+                    except Exception:
+                        token = None
+                if not token:
+                    return False
+                self._pow_cookie_full = "fc_pow=" + token
+                return True
+            except Exception:
+                return False
+
+    def _merge_pow_cookie(self, hdrs):
+        """把已求解的 fc_pow 并入请求 Cookie 头（显式 Cookie 会盖掉会话 jar）。"""
+        full = _to_text(getattr(self, "_pow_cookie_full", "") or "")
+        if not full:
+            return hdrs
+        out = dict(hdrs or {})
+        ck = _to_text(out.get("Cookie") or "")
+        if "fc_pow=" in ck:
+            out["Cookie"] = re.sub(r"fc_pow=[^;]*", full, ck)
+        else:
+            out["Cookie"] = (ck + "; " if ck else "") + full
+        return out
+
     def _http_get(self, url, params=None, headers=None, timeout=None,
                   as_json=True):
         """GET url → dict/list（失败返回 {} / []）。
         FANZA 有 Cloudflare：优先 curl_cffi TLS 指纹；无指纹用 okhttp 头，
-        403/HTML 再换头重试一次，避免应用侧（无 curl_cffi）整页空列表。"""
+        403/HTML 再换头重试一次，避免应用侧（无 curl_cffi）整页空列表。
+        428 POW_REQUIRED：自动 tick/a+tick/b 换 fc_pow 后重试一次。"""
         t = timeout or self.timeout
         base = self._api_headers()
         if _to_text(self.cookie):
             base["Cookie"] = self.cookie
         if headers:
             base.update(headers)
+        base = self._merge_pow_cookie(base)
         attempts_plan = [base]
         if self._has_impersonate():
             alt = dict(LIST_HEADERS_PLAIN)
@@ -1236,11 +1350,16 @@ class Spider:
             alt["Cookie"] = self.cookie
         if headers:
             alt.update(headers)
+        alt = self._merge_pow_cookie(alt)
         if alt != base:
             attempts_plan.append(alt)
 
         def _do(hdrs):
-            for i in range(HTTP_RETRY + 1):
+            hdrs = dict(hdrs)
+            pow_done = False
+            # range 多留 1 次：428 解题 continue 后仍要有一次真正重试
+            #（HTTP_RETRY=1 时原 range(2) 若第 2 次才 428，解题后循环已尽）
+            for i in range(HTTP_RETRY + 2):
                 try:
                     if creq is not None and getattr(
                             self.s, "impersonate", None) is not None:
@@ -1261,6 +1380,23 @@ class Spider:
                     if r.status_code in HTTP_RETRY_STATUS and i < HTTP_RETRY:
                         time.sleep(HTTP_RETRY_DELAY)
                         continue
+                    # 428 POW_REQUIRED：解题换 fc_pow 后重试（每请求只解一次）
+                    if r.status_code == 428:
+                        pow_hit = False
+                        try:
+                            jd = r.json()
+                            if isinstance(jd, dict) and _to_text(
+                                    jd.get("code") or "") == "POW_REQUIRED":
+                                pow_hit = True
+                        except Exception:
+                            if "POW_REQUIRED" in _to_text(
+                                    getattr(r, "text", "") or ""):
+                                pow_hit = True
+                        if pow_hit and not pow_done and self._pow_refresh():
+                            pow_done = True
+                            hdrs = self._merge_pow_cookie(hdrs)
+                            continue
+                        return None, "pow_required"
                     # Cloudflare 挑战页 / 非 JSON：换头重试信号
                     ctype = _to_text(
                         (getattr(r, "headers", None) or {}).get(
@@ -1496,7 +1632,7 @@ class Spider:
     @staticmethod
     def _period_group():
         """排行周期（对齐网页 play_rank entity-pill：all/7d/30d，默认 all；
-        仅 tab=play_rank 生效 → /v1/lists/play-rank?period=）"""
+        仅 tab=play_rank 生效 → /v1/ui/s/r?period=）"""
         return {"key": "period", "name": "周期（仅播放排行）", "init": "all",
                 "value": [
                     {"n": "总榜", "v": "all"},
@@ -1591,14 +1727,14 @@ class Spider:
 
     def homeVideoContent(self):
         # 首页推荐：AV 板块最新新作
-        data = self._api_get("/v1/lists/new",
+        data = self._api_get("/v1/ui/s/n",
                              {"class": "av", "limit": 50, "page": 1})
         works = data.get("items") or data.get("works") or []
         lst = self._works_to_list(works)
         if not lst:
             # 空 q 直接 400（"q must be at least 2 characters (or use
             # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
-            data = self._api_get("/v1/search",
+            data = self._api_get("/v1/ui/q",
                                  {"q": "", "class": "av", "limit": 50,
                                   "playable": 1})
             works = data.get("items") or data.get("works") or []
@@ -1606,7 +1742,7 @@ class Spider:
         return {"list": lst[:50]}
 
     def _list_params(self, fs, page, limit=None):
-        """筛选 → lists/new|links|playable|play-rank 查询参数"""
+        """筛选 → ui/s/n|s/m|s/p|s/r 查询参数"""
         limit = limit or self.page_size
         params = {"limit": limit, "page": page}
         tab = _to_text(fs.get("tab") or "links")
@@ -1614,25 +1750,25 @@ class Spider:
         if days < 1:
             days = 7
         if tab == "links":
-            path = "/v1/lists/links"
+            path = "/v1/ui/s/m"
             # 单选 tags（UI 磁力标签组）；客户端若直传逗号串也原样透传
             tags = _to_text(fs.get("tags") or "").strip().lower()
             if tags:
                 params["tags"] = tags
         elif tab == "playable":
-            path = "/v1/lists/playable"
+            path = "/v1/ui/s/p"
             # 网页 playable 分区 ltx=1 仅 LTX 破解
             if _to_text(fs.get("ltx") or "") == "1":
                 params["ltx"] = 1
         elif tab == "play_rank":
-            # 网页 play_rank：/v1/lists/play-rank?period=all|7d|30d
-            path = "/v1/lists/play-rank"
+            # 网页 play_rank：/v1/ui/s/r?period=all|7d|30d
+            path = "/v1/ui/s/r"
             period = _to_text(fs.get("period") or "all").strip().lower()
             if period not in ("all", "7d", "30d"):
                 period = "all"
             params["period"] = period
         else:
-            path = "/v1/lists/new"
+            path = "/v1/ui/s/n"
             # av 板块网页对「今日」用 since/until；其余用 days
             # days==1：兼容旧 ext 直传 days=1（非 UI「今日」筛选也走 since/until）
             if days == 1:
@@ -1648,7 +1784,7 @@ class Spider:
         params = {"since": date, "until": date, "limit": fetch_limit,
                   "page": 1}
         params.update(extra or {})
-        data = self._api_get("/v1/lists/new", params)
+        data = self._api_get("/v1/ui/s/n", params)
         works = list(data.get("items") or data.get("works") or [])
         total = _safe_int(data.get("total"), len(works))
         # 接口单页截断时按页补齐（上限 10 页 = 2000 条，防失控）
@@ -1656,7 +1792,7 @@ class Spider:
         while len(works) < total and pg < 10:
             pg += 1
             params["page"] = pg
-            data = self._api_get("/v1/lists/new", params)
+            data = self._api_get("/v1/ui/s/n", params)
             chunk = data.get("items") or data.get("works") or []
             if not chunk:
                 break
@@ -1664,7 +1800,7 @@ class Spider:
         return works, total
 
     def _calendar_list(self, fs, page):
-        """发售日历：/v1/lists/new?since=&until=（对齐网页 listNew，非 /v1/calendar）。
+        """发售日历：/v1/ui/s/n?since=&until=（对齐网页 listNew，非 /v1/calendar）。
         筛选 cal=all|playable|links|both；上游同时传 playable+links 会 500
         （no such index: idx_works_class_play），both 改为分别拉取后按 id 交集。
         单日作品量小：按页拉全缓存完整列表，本地按 36/页分页；
@@ -1743,7 +1879,7 @@ class Spider:
 
     # ---------- 磁力 / 预览 / 在线解析 ----------
     def _work_links(self, code, number=""):
-        """GET /v1/links?code= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
+        """GET /v1/ui/res?code= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
         FANZA 磁力挂在 code（番号）上，不是 work id。"""
         code = _to_text(code or number).strip()
         if not code:
@@ -1752,7 +1888,7 @@ class Spider:
         hit = self._magnets_cache.get(code)
         if hit and now - hit[0] < 120:
             return hit[1]
-        data = self._api_get("/v1/links", {"code": code})
+        data = self._api_get("/v1/ui/res", {"code": code})
         # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
         if not isinstance(data, dict) or "error" in data or "links" not in data:
             return []
@@ -1795,7 +1931,7 @@ class Spider:
         return out
 
     def _get_work(self, vid, force=False):
-        """GET /v1/works/{id}，300s 缓存；失败返回 {}。"""
+        """GET /v1/ui/c/{id}，300s 缓存；失败返回 {}。"""
         vid = _to_text(vid)
         if not vid:
             return {}
@@ -1803,7 +1939,7 @@ class Spider:
         hit = self._work_cache.get(vid)
         if hit and not force and now - hit[0] < 300:
             return hit[1]
-        data = self._api_get("/v1/works/" + quote(vid, safe=""))
+        data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
         work = data if isinstance(data, dict) else {}
         if work:
             # 顺手缓存列表期 meta
@@ -1837,13 +1973,13 @@ class Spider:
         ch = hit.get(ckey)
         if ch and now - ch[0] < 60:
             return ch[1]
-        # 优先网页同款 workByCode：GET /v1/works?code= 单次精确命中
+        # 优先网页同款 workByCode：GET /v1/ui/c?code= 单次精确命中
         # （服务端归一化番号：NOSKN106 → NOSKN-106，search 精确比对会漏）。
         # 响应是列表包装 {count, items, ...}；items[0] 只有 15 字段，缺
         # entities/sample_*/sources → 必须再 _get_work 拿全字段。
         work = {}
         try:
-            data = self._api_get("/v1/works", {"code": code})
+            data = self._api_get("/v1/ui/c", {"code": code})
             items = data.get("items") if isinstance(data, dict) else None
             w0 = (items[0] if isinstance(items, list) and items
                   and isinstance(items[0], dict) else None)
@@ -1864,7 +2000,7 @@ class Spider:
                 classes = [c for c in classes if c != "uncensored"]
             try:
                 for cls in classes:
-                    data = self._api_get("/v1/search",
+                    data = self._api_get("/v1/ui/q",
                                          {"q": code, "class": cls, "limit": 8})
                     for w in data.get("items") or []:
                         if not isinstance(w, dict):
@@ -2251,7 +2387,7 @@ class Spider:
             return {"list": lst, "page": page, "pagecount": pagecount,
                     "limit": len(lst), "total": total}
 
-        # /v1/search 只认 limit，不支持 offset/page → 拉 page*limit 后切片；
+        # /v1/ui/q 只认 limit，不支持 offset/page → 拉 page*limit 后切片；
         # 触顶 SEARCH_FETCH_MAX（500）防深页请求体积膨胀
         fetch_limit = min(self.search_limit * page, SEARCH_FETCH_MAX)
         classes = ["av"]
@@ -2262,7 +2398,7 @@ class Spider:
         merged = {}
         total_est = 0
         for cls in classes:
-            data = self._api_get("/v1/search", {
+            data = self._api_get("/v1/ui/q", {
                 "q": keyword, "class": cls, "limit": fetch_limit,
             })
             works = data.get("items") or data.get("works") or []
