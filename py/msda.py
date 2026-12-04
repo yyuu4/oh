@@ -78,6 +78,9 @@ IMG_PROXY = ""
 # FANZA 元数据索引：前端 SPA + 独立数据 API
 HOST = "https://fanza.fastcdn.dpdns.org"
 API_BASE = "https://fanza-api.fastcdn.dpdns.org"
+# FANZA 私有登录配置（请勿分享包含凭据的文件）；ext.username/password 可覆盖
+DEFAULT_FANZA_USERNAME = "yeeyeet"
+DEFAULT_FANZA_PASSWORD = "niuniu5978"
 
 # 预览：DMM 官方免费预告反代（挂在 host 上，部分番号有）
 PREVIEW_API = "/api/dmm/preview"
@@ -1002,8 +1005,8 @@ class Spider:
         self._ext_site_key = ""
         self._pow_lock = threading.Lock()
         self._pow_cookie_full = ""
-        self.auth_username = ""
-        self.auth_password = ""
+        self.auth_username = DEFAULT_FANZA_USERNAME
+        self.auth_password = DEFAULT_FANZA_PASSWORD
         self._auth_lock = threading.Lock()
         self._auth_block_until = 0.0
 
@@ -1129,8 +1132,10 @@ class Spider:
         if extend.get("cookie"):
             self.cookie = str(extend["cookie"])
         self.auth_username = _to_text(
-            extend.get("username") or extend.get("user") or "")
-        self.auth_password = str(extend.get("password") or "")
+            extend.get("username") or extend.get("user")
+            or DEFAULT_FANZA_USERNAME)
+        self.auth_password = str(
+            extend.get("password") or DEFAULT_FANZA_PASSWORD)
         self._auth_block_until = 0.0
         if extend.get("lang"):
             self.lang = str(extend["lang"])
