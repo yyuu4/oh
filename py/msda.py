@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.1.7"
+VERSION = "1.1.8"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 播放排行(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.1.8 在线兼容修复：保留 EXT-X-BYTERANGE 的 206 路径；播放器忽略 byte-range、整段请求时识别并去除 PNG 包装，输出纯 MPEG-TS + video/mp2t，避免伪装图片头导致部分播放器无法起播。
 # v1.1.7 在线播放修复：本机 HLS 服务同时代理嵌套列表、分片和 URI 资源，由本机补 Range 后回传；不再依赖 OK 影视向 CDN 透传自定义 Range。
 # v1.1.6 播放兼容修复：预览改用简洁 Mozilla UA（完整 Chrome UA + 普通播放器 TLS 会被 fastcdn 403）；在线 HLS 请求补 Range: bytes=0-，修部分 CDN 普通 GET 403、Range 206 导致无法起播。
 # v1.1.5 首页登录态修复：上游按 IP 限额返回 401 IP_LOGIN_REQUIRED/LOGIN_REQUIRED 时，使用 ext.username/password 自动登录并合并会话 Cookie 后重试，不再静默显示空首页。
@@ -712,6 +713,17 @@ def _hls_open(url, client_range=""):
     return opener.open(req, timeout=30)
 
 
+def _hls_ts_offset(data):
+    """识别原样 TS 或 PNG 包装后的 TS 同步偏移，其它格式不碰。"""
+    if not data.startswith((b"\x89PNG\r\n\x1a\n", b"G")):
+        return -1
+    limit = min(4096, len(data) - 188 * 3 + 1)
+    for offset in range(max(0, limit)):
+        if all(data[offset + 188 * n] == 0x47 for n in range(3)):
+            return offset
+    return -1
+
+
 def _hls_rewrite(text, base, origin=""):
     """把播放列表中的分片、嵌套列表及 URI 资源改写到本机服务。"""
     def wrap(value):
@@ -786,6 +798,9 @@ def _hls_server_base():
                         is_playlist = ("mpegurl" in ctype.lower() or
                                        final_url.split("?", 1)[0].lower().endswith(".m3u8"))
                         body = None
+                        initial = b""
+                        strip_prefix = 0
+                        ts_offset = -1
                         if is_playlist:
                             text = upstream.read().decode("utf-8-sig", "replace")
                             if not text.lstrip().startswith("#EXTM3U"):
@@ -796,15 +811,29 @@ def _hls_server_base():
                             ctype = "application/vnd.apple.mpegurl"
                         client_range = self.headers.get("Range", "")
                         content_range = upstream.headers.get("Content-Range", "")
+                        if body is None:
+                            initial = upstream.read(4096)
+                            ts_offset = _hls_ts_offset(initial)
+                            if ts_offset >= 0 and (ts_offset == 0 or
+                                                   client_range in ("", "bytes=0-")):
+                                ctype = "video/mp2t"
+                                # 标准播放器按 EXT-X-BYTERANGE 请求时保留 206；
+                                # 忽略该标签的播放器拿整段时，去掉 PNG 包装再发。
+                                if client_range in ("", "bytes=0-"):
+                                    strip_prefix = ts_offset
+                                    status = 200
+                                    content_range = ""
                         if status == 206 and not client_range and body is None:
                             status = 200
                             content_range = ""
+                        length = (len(body) if body is not None else
+                                  upstream.headers.get("Content-Length"))
+                        if strip_prefix and length is not None:
+                            length = str(max(0, int(length) - strip_prefix))
                         self.send_response(status)
                         responded = True
                         self.send_header("Content-Type",
                                          ctype or "application/octet-stream")
-                        length = (len(body) if body is not None else
-                                  upstream.headers.get("Content-Length"))
                         if length is not None:
                             self.send_header("Content-Length", str(length))
                         if content_range:
@@ -819,8 +848,13 @@ def _hls_server_base():
                             if body is not None:
                                 self.wfile.write(body)
                             else:
+                                pending = initial[strip_prefix:]
                                 while True:
-                                    chunk = upstream.read(64 * 1024)
+                                    if pending:
+                                        chunk = pending
+                                        pending = b""
+                                    else:
+                                        chunk = upstream.read(64 * 1024)
                                     if not chunk:
                                         break
                                     self.wfile.write(chunk)
