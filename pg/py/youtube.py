@@ -6,15 +6,23 @@ import sys
 import json
 import html
 import time
+import uuid
+import threading
 from urllib.parse import quote, unquote, parse_qs, urlencode, urlparse, urlunparse, urljoin
 
 import requests
 from base.spider import Spider
 
+try:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    _HAS_HTTP_SERVER = True
+except Exception:
+    _HAS_HTTP_SERVER = False
+
 sys.path.append('..')
 
-VERSION = "1.0.1"
-VERSION_NOTE = "IOS 客户端优先取流（ANDROID_VR 直链约 31% 处 403 导致 50s 卡死）；VR 仅后备"
+VERSION = "1.0.2"
+VERSION_NOTE = "新增插件自带本地流服务（真 206/Content-Range，解决 OK影视 壳不透传 Range 导致的报错/转圈/播一段停）；起不来回落壳代理；IOS 优先取流"
 
 # ---------- 日志路径 ----------
 DEBUG_LOG = '/storage/emulated/0/源码/ytb_debug.log'
@@ -42,6 +50,232 @@ def debug_log(message, data=None):
             f.write(line + '\n')
     except Exception:
         pass
+
+# ==================== 插件自带本地流服务（OK影视 壳不透传 Range） ====================
+# 背景：壳的 /proxy?do=py 实测会丢掉 Range，媒体只能拿到首段，表现为黑屏报错、
+# 长时间转圈或播几十秒后卡死。这里在插件进程内起一个支持 206/Content-Range 的
+# 127.0.0.1 流服务：MPD 与音视频段都走它，上游仍按 Range 取流；起不来时回落壳代理。
+_STREAM_ENTRIES = {}
+_STREAM_ENTRIES_LOCK = threading.Lock()
+_STREAM_SERVER = None
+_STREAM_SERVER_LOCK = threading.Lock()
+_STREAM_TTL = 6 * 3600
+
+
+def _stream_cleanup(now=None):
+    now = now or time.time()
+    with _STREAM_ENTRIES_LOCK:
+        expired = [k for k, v in list(_STREAM_ENTRIES.items()) if (v.get('expires') or 0) < now]
+        for key in expired:
+            _STREAM_ENTRIES.pop(key, None)
+
+
+def _build_mpd_text(entry, video_base, audio_base):
+    """按缓存条目生成 DASH MPD；壳代理与本地流服务共用同一份文本。"""
+    try:
+        duration_s = int(float(entry.get('duration') or 0))
+    except (TypeError, ValueError):
+        duration_s = 0
+    if duration_s < 0:
+        duration_s = 0
+    video_item = entry.get('video_item') or {}
+    audio_item = entry.get('audio_item') or {}
+    video_mime = (video_item.get('mimeType') or 'video/webm').split(';')[0]
+    audio_mime = (audio_item.get('mimeType') or 'audio/mp4').split(';')[0]
+    video_init = video_item.get('initRange') or {}
+    video_index = video_item.get('indexRange') or {}
+    audio_init = audio_item.get('initRange') or {}
+    audio_index = audio_item.get('indexRange') or {}
+    mpd = f'''<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{duration_s}S" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period id="1" start="PT0S">
+    <AdaptationSet mimeType="{html.escape(video_mime)}" startWithSAP="1" segmentAlignment="true" scanType="progressive">
+      <Representation id="v{video_item.get('itag', 1)}" bandwidth="{video_item.get('bitrate', 1000000)}" codecs="{html.escape(video_item.get('codecs') or '')}" height="{video_item.get('height', 0)}" width="{video_item.get('width', 0)}">
+        <BaseURL>{html.escape(video_base)}</BaseURL>
+        <SegmentBase indexRange="{video_index.get('start', '0')}-{video_index.get('end', '0')}"><Initialization range="{video_init.get('start', '0')}-{video_init.get('end', '0')}"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+'''
+    if entry.get('audio_url'):
+        mpd += f'''    <AdaptationSet mimeType="{html.escape(audio_mime)}" startWithSAP="1" segmentAlignment="true" lang="und">
+      <Representation id="a{audio_item.get('itag', 1)}" bandwidth="{audio_item.get('bitrate', 128000)}" codecs="{html.escape(audio_item.get('codecs') or '')}" audioSamplingRate="44100">
+        <BaseURL>{html.escape(audio_base)}</BaseURL>
+        <SegmentBase indexRange="{audio_index.get('start', '0')}-{audio_index.get('end', '0')}"><Initialization range="{audio_init.get('start', '0')}-{audio_init.get('end', '0')}"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+'''
+    mpd += '  </Period>\n</MPD>'
+    return mpd
+
+
+def _stream_start():
+    global _STREAM_SERVER
+    if not _HAS_HTTP_SERVER:
+        return 0
+    with _STREAM_SERVER_LOCK:
+        if _STREAM_SERVER is not None:
+            try:
+                return int(_STREAM_SERVER.server_address[1])
+            except Exception:
+                return 0
+        try:
+            srv = ThreadingHTTPServer(('127.0.0.1', 0), _YtStreamHandler)
+            srv.daemon_threads = True
+            threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
+        except Exception as e:
+            debug_log('stream server start failed', repr(e))
+            return 0
+        _STREAM_SERVER = srv
+        debug_log('stream server started', {'port': srv.server_address[1]})
+        return int(srv.server_address[1])
+
+
+def _stream_register(entry):
+    """登记一次播放会话，返回本地 MPD 地址；服务不可用时返回空串（调用方回落壳代理）。"""
+    port = _stream_start()
+    if not port:
+        return ''
+    token = uuid.uuid4().hex
+    _stream_cleanup()
+    entry = dict(entry)
+    entry['expires'] = time.time() + _STREAM_TTL
+    entry['port'] = port
+    with _STREAM_ENTRIES_LOCK:
+        _STREAM_ENTRIES[token] = entry
+    return 'http://127.0.0.1:%d/mpd/%s.mpd' % (port, token)
+
+
+class _YtStreamHandler(BaseHTTPRequestHandler):
+    """127.0.0.1 流服务：/mpd/<token> 出清单，/media/<token>/<video|audio> 支持 Range。"""
+    protocol_version = 'HTTP/1.1'
+    server_version = 'ytstream/1.0'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_HEAD(self):
+        self._serve(head=True)
+
+    def do_GET(self):
+        self._serve(head=False)
+
+    def _plain(self, status, text):
+        body = (text or '').encode('utf-8')
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Connection', 'close')
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _lookup(self):
+        path = (self.path or '').split('?', 1)[0]
+        segs = [x for x in path.split('/') if x]
+        if len(segs) < 2:
+            return None, None, segs
+        token = segs[1]
+        if token.endswith('.mpd'):
+            token = token[:-4]
+        now = time.time()
+        with _STREAM_ENTRIES_LOCK:
+            entry = _STREAM_ENTRIES.get(token)
+            if not entry or (entry.get('expires') or 0) < now:
+                return None, token, segs
+            entry['expires'] = now + _STREAM_TTL
+        return entry, token, segs
+
+    def _serve(self, head=False):
+        try:
+            entry, token, segs = self._lookup()
+            if not entry:
+                self._plain(404, 'expired')
+                return
+            kind = segs[0]
+            if kind == 'mpd':
+                port = entry.get('port') or 0
+                video_base = 'http://127.0.0.1:%d/media/%s/video' % (port, token)
+                audio_base = 'http://127.0.0.1:%d/media/%s/audio' % (port, token)
+                body = _build_mpd_text(entry, video_base, audio_base).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/dash+xml')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                if not head:
+                    self.wfile.write(body)
+                return
+            if kind == 'media' and len(segs) > 2 and segs[2] in ('video', 'audio'):
+                self._media(entry, segs[2], head)
+                return
+            self._plain(404, 'not found')
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            debug_log('stream handler error', repr(e))
+            self._plain(500, 'server error')
+
+    def _media(self, entry, track, head=False):
+        url = entry.get('video_url') if track == 'video' else entry.get('audio_url')
+        if not url:
+            self._plain(404, 'no stream')
+            return
+        headers = dict(entry.get(track + '_headers') or {})
+        rng = self.headers.get('Range') or ''
+        # googlevideo 无 Range 会 403：客户端没带就补开区间，再把整包按 200 回给播放器
+        headers['Range'] = rng or 'bytes=0-'
+        headers['Accept-Encoding'] = 'identity'
+        upstream = None
+        try:
+            upstream = requests.get(url, headers=headers, proxies=entry.get('proxies') or None,
+                                    stream=True, timeout=(10, 60))
+            status = upstream.status_code
+            if status not in (200, 206):
+                upstream.close()
+                debug_log('stream upstream bad status', {'track': track, 'status': status})
+                self._plain(502 if status >= 400 else status, 'upstream %d' % status)
+                return
+            ctype = upstream.headers.get('content-type') or ('video/webm' if track == 'video' else 'audio/mp4')
+            content_range = upstream.headers.get('content-range') or ''
+            content_length = upstream.headers.get('content-length') or ''
+            send_status = 206 if rng else 200
+            if send_status == 206 and not content_range:
+                # 上游没按 Range 回，不能谎报 206
+                send_status = 200
+            if not rng:
+                content_range = ''
+            self.send_response(send_status)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Accept-Ranges', 'bytes')
+            if content_range:
+                self.send_header('Content-Range', content_range)
+            if content_length:
+                self.send_header('Content-Length', content_length)
+            self.send_header('Connection', 'close')
+            self.close_connection = True
+            self.end_headers()
+            if head:
+                upstream.close()
+                return
+            for chunk in upstream.iter_content(chunk_size=65536):
+                if chunk:
+                    self.wfile.write(chunk)
+            upstream.close()
+        except (BrokenPipeError, ConnectionResetError):
+            try:
+                upstream.close()
+            except Exception:
+                pass
+        except Exception as e:
+            debug_log('stream relay error', {'track': track, 'error': repr(e)[:160]})
+            try:
+                upstream.close()
+            except Exception:
+                pass
+
 
 # ==================== 从 youtube.json 加载分类和过滤器 ====================
 YOUTUBE_CLASSES = [
@@ -2471,6 +2705,29 @@ class Spider(Spider):
                 quality = quality_or_type if quality_or_type in ('best', '4k', '2k', '1080p') else 'best'
                 return self._play_video(video_id, quality)
 
+    def _stream_play_url(self, data, vid, quality):
+        """优先插件自带本地流服务（真 206），不可用或配置 stream=proxy 时回落壳代理。"""
+        if str(self.extendDict.get('stream') or 'local').lower() != 'proxy':
+            try:
+                video_item = data.get('video_item') or {}
+                audio_item = data.get('audio_item') or {}
+                entry = {
+                    'video_url': data.get('video_url'),
+                    'audio_url': data.get('audio_url'),
+                    'video_item': video_item,
+                    'audio_item': audio_item,
+                    'video_headers': video_item.get('headers') or {},
+                    'audio_headers': audio_item.get('headers') or {},
+                    'duration': data.get('duration') or 0,
+                    'proxies': dict(self.session.proxies or {}),
+                }
+                url = _stream_register(entry)
+                if url:
+                    return url
+            except Exception as e:
+                debug_log('stream play url error', repr(e))
+        return f'http://127.0.0.1:9978/proxy?do=py&type=mpd&vid={vid}&quality={quality}'
+
     # ---------- 按高度和 SDR/HDR 类型播放点播 ----------
     def _play_video_by_height_and_type(self, video_id, target_height, hdr_type):
         try:
@@ -2499,7 +2756,7 @@ class Spider(Spider):
             audio = self.yt_video.choose_audio(formats)
             if audio:
                 cache_key = f'yt_{video_id}_{target_height}_{hdr_type}'
-                self.setCache(cache_key, {
+                cache_data = {
                     'video_tracks': [selected_video],
                     'video_url': selected_video['url'],
                     'audio_url': audio['url'],
@@ -2507,11 +2764,12 @@ class Spider(Spider):
                     'audio_item': audio,
                     'duration': data.get('duration') or 0,
                     'expires': time.time() + 300,
-                })
+                }
+                self.setCache(cache_key, cache_data)
                 return {
                     'parse': 0,
                     'jx': 0,
-                    'url': f'http://127.0.0.1:9978/proxy?do=py&type=mpd&vid={video_id}&quality={target_height}_{hdr_type}',
+                    'url': self._stream_play_url(cache_data, video_id, f'{target_height}_{hdr_type}'),
                     'format': 'application/dash+xml'
                 }
             else:
@@ -2828,15 +3086,16 @@ class Spider(Spider):
                 debug_log('selected audio', {'itag': audio.get('itag') if audio else None, 'client': audio.get('client') if audio else None, 'mime': audio.get('mimeType') if audio else None, 'bitrate': audio.get('bitrate') if audio else None})
                 if audio:
                     cache_key = f'yt_{video_id}_{quality}'
-                    self.setCache(cache_key, {
+                    cache_data = {
                         'video_url': playable['url'],
                         'audio_url': audio['url'],
                         'video_item': playable,
                         'audio_item': audio,
                         'duration': data.get('duration') or 0,
                         'expires': time.time() + 300,
-                    })
-                    return {'parse': 0, 'jx': 0, 'url': f'http://127.0.0.1:9978/proxy?do=py&type=mpd&vid={video_id}&quality={quality}', 'format': 'application/dash+xml'}
+                    }
+                    self.setCache(cache_key, cache_data)
+                    return {'parse': 0, 'jx': 0, 'url': self._stream_play_url(cache_data, video_id, quality), 'format': 'application/dash+xml'}
                 debug_log('return direct url', self.yt_video._url_summary(playable.get('url')))
                 headers = self.header.copy()
                 headers.update(playable.get('headers') or {})
@@ -3005,51 +3264,16 @@ class Spider(Spider):
         data = self.getCache(f'yt_{vid}_{quality}') if vid else None
         if not data:
             return [404, 'text/plain', '视频缓存已过期或不存在']
-        video_url = data.get('video_url')
-        audio_url = data.get('audio_url')
-        try:
-            duration_s = int(float(data.get('duration') or 0))
-        except (TypeError, ValueError):
-            duration_s = 0
-        if duration_s < 0:
-            duration_s = 0
-        video_item = data.get('video_item') or {}
-        audio_item = data.get('audio_item') or {}
         media_base = f'http://127.0.0.1:9978/proxy?do=py&type=media&vid={vid}&quality={quality}'
-        duration_pt = f"PT{duration_s}S"
         if self.direct_segments:
-            # seg=direct：BaseURL 直连原始 URL，Range 由播放器直接发给上游（绕开壳不透传 Range）
-            video_base = video_url or ''
-            audio_base = audio_url or ''
+            # seg=direct：BaseURL 直连原始 URL，Range 由播放器直接发给上游
+            video_base = data.get('video_url') or ''
+            audio_base = data.get('audio_url') or ''
         else:
             video_base = media_base + '&track=video'
             audio_base = media_base + '&track=audio'
-        video_mime = (video_item.get('mimeType') or 'video/webm').split(';')[0]
-        audio_mime = (audio_item.get('mimeType') or 'audio/mp4').split(';')[0]
-        video_init = video_item.get('initRange') or {}
-        video_index = video_item.get('indexRange') or {}
-        audio_init = audio_item.get('initRange') or {}
-        audio_index = audio_item.get('indexRange') or {}
-        mpd = f'''<?xml version="1.0" encoding="UTF-8"?>
-<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="{duration_pt}" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
-  <Period id="1" start="PT0S">
-    <AdaptationSet mimeType="{html.escape(video_mime)}" startWithSAP="1" segmentAlignment="true" scanType="progressive">
-      <Representation id="v{video_item.get('itag', 1)}" bandwidth="{video_item.get('bitrate', 1000000)}" codecs="{html.escape(video_item.get('codecs') or '')}" height="{video_item.get('height', 0)}" width="{video_item.get('width', 0)}">
-        <BaseURL>{html.escape(video_base)}</BaseURL>
-        <SegmentBase indexRange="{video_index.get('start', '0')}-{video_index.get('end', '0')}"><Initialization range="{video_init.get('start', '0')}-{video_init.get('end', '0')}"/></SegmentBase>
-      </Representation>
-    </AdaptationSet>
-'''
-        if audio_url:
-            mpd += f'''    <AdaptationSet mimeType="{html.escape(audio_mime)}" startWithSAP="1" segmentAlignment="true" lang="und">
-      <Representation id="a{audio_item.get('itag', 1)}" bandwidth="{audio_item.get('bitrate', 128000)}" codecs="{html.escape(audio_item.get('codecs') or '')}" audioSamplingRate="44100">
-        <BaseURL>{html.escape(audio_base)}</BaseURL>
-        <SegmentBase indexRange="{audio_index.get('start', '0')}-{audio_index.get('end', '0')}"><Initialization range="{audio_init.get('start', '0')}-{audio_init.get('end', '0')}"/></SegmentBase>
-      </Representation>
-    </AdaptationSet>
-'''
-        mpd += '  </Period>\n</MPD>'
-        return [200, 'application/dash+xml', mpd]
+        mpd = _build_mpd_text(data, video_base, audio_base)
+        return [200, 'application/dash+xml', mpd, {'Content-Length': str(len(mpd.encode('utf-8')))}]
 
     def _proxy_media(self, params):
         vid = params.get('vid')
