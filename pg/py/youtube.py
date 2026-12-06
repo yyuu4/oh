@@ -13,6 +13,9 @@ from base.spider import Spider
 
 sys.path.append('..')
 
+VERSION = "1.0.0"
+VERSION_NOTE = "选流按目标高度取最小达标档；MPD duration 安全转换；media 代理无 Range 时截 2MB 防整包；seg=direct 直连分段开关"
+
 # ---------- 日志路径 ----------
 DEBUG_LOG = '/storage/emulated/0/源码/ytb_debug.log'
 def _ensure_log_dir():
@@ -2505,20 +2508,25 @@ class Spider(Spider):
             data = self.yt_video.extract(video_id)
             formats = data.get('formats', [])
             video_streams = [f for f in formats if f.get('vcodec') != 'none' and f.get('acodec') == 'none']
-            # 按高度筛选（>= target_height 中取最小，若无则取最大）
-            candidates = [f for f in video_streams if int(f.get('height', 0)) >= target_height]
-            if not candidates:
-                candidates = video_streams
-            # 再按 HDR 类型筛选
+            # 先按 HDR 类型筛选（类型硬约束），无匹配回退全量
             is_hdr_wanted = (hdr_type == 'hdr')
-            candidates = [f for f in candidates if self.yt_video._is_hdr_video(f) == is_hdr_wanted]
-            if not candidates:
-                # 若无匹配，则取该类型中任意一个（或回退到无类型）
-                candidates = [f for f in video_streams if self.yt_video._is_hdr_video(f) == is_hdr_wanted]
-            if not candidates:
-                candidates = video_streams  # 最终回退
-            # 选码率最高的
-            selected_video = max(candidates, key=lambda x: int(x.get('bitrate') or 0))
+            typed = [f for f in video_streams if self.yt_video._is_hdr_video(f) == is_hdr_wanted]
+            if not typed:
+                typed = video_streams  # 最终回退
+            # >= target_height 中取最小高度；若无则取该类型最高档
+            candidates = [f for f in typed if int(f.get('height', 0)) >= target_height]
+            if candidates:
+                min_h = min(int(f.get('height', 0)) for f in candidates)
+                candidates = [f for f in candidates if int(f.get('height', 0)) == min_h]
+            else:
+                max_h = max(int(f.get('height', 0)) for f in typed)
+                candidates = [f for f in typed if int(f.get('height', 0)) == max_h]
+            # 同高度内按 codec 优先级 + 码率
+            candidates.sort(key=lambda x: (
+                self.yt_video._video_codec_priority(x),
+                int(x.get('bitrate') or 0)
+            ), reverse=True)
+            selected_video = candidates[0]
             audio = self.yt_video.choose_audio(formats)
             if audio:
                 cache_key = f'yt_{video_id}_{target_height}_{hdr_type}'
@@ -3060,11 +3068,23 @@ class Spider(Spider):
             return [404, 'text/plain', '视频缓存已过期或不存在']
         video_url = data.get('video_url')
         audio_url = data.get('audio_url')
-        duration = data.get('duration') or 'PT0S'
+        try:
+            duration_s = int(float(data.get('duration') or 0))
+        except (TypeError, ValueError):
+            duration_s = 0
+        if duration_s < 0:
+            duration_s = 0
         video_item = data.get('video_item') or {}
         audio_item = data.get('audio_item') or {}
         media_base = f'http://127.0.0.1:9978/proxy?do=py&type=media&vid={vid}&quality={quality}'
-        duration_pt = f"PT{int(duration or 0)}S"
+        duration_pt = f"PT{duration_s}S"
+        if self.direct_segments:
+            # seg=direct：BaseURL 直连原始 URL，Range 由播放器直接发给上游（绕开壳不透传 Range）
+            video_base = video_url or ''
+            audio_base = audio_url or ''
+        else:
+            video_base = media_base + '&track=video'
+            audio_base = media_base + '&track=audio'
         video_mime = (video_item.get('mimeType') or 'video/webm').split(';')[0]
         audio_mime = (audio_item.get('mimeType') or 'audio/mp4').split(';')[0]
         video_init = video_item.get('initRange') or {}
@@ -3076,7 +3096,7 @@ class Spider(Spider):
   <Period id="1" start="PT0S">
     <AdaptationSet mimeType="{html.escape(video_mime)}" startWithSAP="1" segmentAlignment="true" scanType="progressive">
       <Representation id="v{video_item.get('itag', 1)}" bandwidth="{video_item.get('bitrate', 1000000)}" codecs="{html.escape(video_item.get('codecs') or '')}" height="{video_item.get('height', 0)}" width="{video_item.get('width', 0)}">
-        <BaseURL>{html.escape(media_base + '&track=video')}</BaseURL>
+        <BaseURL>{html.escape(video_base)}</BaseURL>
         <SegmentBase indexRange="{video_index.get('start', '0')}-{video_index.get('end', '0')}"><Initialization range="{video_init.get('start', '0')}-{video_init.get('end', '0')}"/></SegmentBase>
       </Representation>
     </AdaptationSet>
@@ -3084,7 +3104,7 @@ class Spider(Spider):
         if audio_url:
             mpd += f'''    <AdaptationSet mimeType="{html.escape(audio_mime)}" startWithSAP="1" segmentAlignment="true" lang="und">
       <Representation id="a{audio_item.get('itag', 1)}" bandwidth="{audio_item.get('bitrate', 128000)}" codecs="{html.escape(audio_item.get('codecs') or '')}" audioSamplingRate="44100">
-        <BaseURL>{html.escape(media_base + '&track=audio')}</BaseURL>
+        <BaseURL>{html.escape(audio_base)}</BaseURL>
         <SegmentBase indexRange="{audio_index.get('start', '0')}-{audio_index.get('end', '0')}"><Initialization range="{audio_init.get('start', '0')}-{audio_init.get('end', '0')}"/></SegmentBase>
       </Representation>
     </AdaptationSet>
@@ -3108,6 +3128,10 @@ class Spider(Spider):
         range_header = params.get('range') or params.get('Range')
         if range_header:
             headers['Range'] = range_header
+        else:
+            # 壳未透传 Range：googlevideo 无 Range 会 403，主动取前 2MB（init 段在头部），防整包
+            headers['Range'] = 'bytes=0-2097151'
+            debug_log('proxy media missing range, fallback first 2MB', {'vid': vid, 'quality': quality, 'track': track})
         try:
             r = self.session.get(target_url, headers=headers, stream=True, timeout=30)
             content_type = r.headers.get('content-type', 'application/octet-stream')
@@ -3116,7 +3140,26 @@ class Spider(Spider):
                 resp_headers['Content-Range'] = r.headers.get('content-range')
             if r.headers.get('content-length'):
                 resp_headers['Content-Length'] = r.headers.get('content-length')
-            return [r.status_code, content_type, r.content, resp_headers]
+            if r.status_code == 206:
+                # Range 生效：body 即所请求片段，体积有界
+                body = r.content
+                return [r.status_code, content_type, body, resp_headers]
+            # 上游回整包（壳未透传 Range 或上游忽略 Range）：截前 2MB 兜底，禁止整包读入
+            total = int(r.headers.get('content-length') or 0)
+            body = b''
+            for chunk in r.iter_content(chunk_size=65536):
+                if not chunk:
+                    break
+                body += chunk
+                if len(body) >= 2 * 1024 * 1024:
+                    break
+            r.close()
+            debug_log('proxy media no-range truncated', {'vid': vid, 'quality': quality, 'track': track, 'total': total, 'served': len(body)})
+            if total > len(body):
+                resp_headers['Content-Range'] = f'bytes 0-{len(body) - 1}/{total}'
+                resp_headers['Content-Length'] = str(len(body))
+                return [206, content_type, body, resp_headers]
+            return [r.status_code, content_type, body, resp_headers]
         except Exception as e:
             return [500, 'text/plain', f'代理媒体失败: {str(e)}']
 
