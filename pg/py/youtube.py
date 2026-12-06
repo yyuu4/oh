@@ -13,8 +13,8 @@ from base.spider import Spider
 
 sys.path.append('..')
 
-VERSION = "1.0.0"
-VERSION_NOTE = "选流按目标高度取最小达标档；MPD duration 安全转换；media 代理无 Range 时截 2MB 防整包；seg=direct 直连分段开关"
+VERSION = "1.0.1"
+VERSION_NOTE = "IOS 客户端优先取流（ANDROID_VR 直链约 31% 处 403 导致 50s 卡死）；VR 仅后备"
 
 # ---------- 日志路径 ----------
 DEBUG_LOG = '/storage/emulated/0/源码/ytb_debug.log'
@@ -1565,12 +1565,12 @@ class YouTubeLite:
         r.raise_for_status()
         return r.json()
 
-    # ---------- 0712 优化：ANDROID_VR 快速返回 ----------
+    # ---------- 取流客户端：IOS 优先（整文件可读）；ANDROID_VR 仅作后备（直链约 31% 处 403） ----------
     def _call_player_api(self, video_id, api_key, context, referer, visitor_data=None, sts=None):
         clients = [
+            {'client': {'clientName': 'IOS', 'clientVersion': '21.02.3', 'deviceMake': 'Apple', 'deviceModel': 'iPhone16,2', 'userAgent': 'com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)', 'osName': 'iPhone', 'osVersion': '18.3.2.22D82', 'hl': 'en', 'gl': 'US'}},
             {'client': {'clientName': 'ANDROID_VR', 'clientVersion': '1.65.10', 'deviceMake': 'Oculus', 'deviceModel': 'Quest 3', 'androidSdkVersion': 32, 'userAgent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip', 'osName': 'Android', 'osVersion': '12L', 'hl': 'en', 'gl': 'US'}},
             {'client': {'clientName': 'ANDROID', 'clientVersion': '21.02.35', 'androidSdkVersion': 30, 'userAgent': 'com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip', 'osName': 'Android', 'osVersion': '11', 'hl': 'en', 'gl': 'US'}},
-            {'client': {'clientName': 'IOS', 'clientVersion': '21.02.3', 'deviceMake': 'Apple', 'deviceModel': 'iPhone16,2', 'userAgent': 'com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)', 'osName': 'iPhone', 'osVersion': '18.3.2.22D82', 'hl': 'en', 'gl': 'US'}},
             context,
             {'client': {'clientName': 'MWEB', 'clientVersion': '2.20260115.01.00', 'userAgent': 'Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)', 'hl': 'en', 'gl': 'US'}},
         ]
@@ -1611,8 +1611,11 @@ class YouTubeLite:
                     data['_client_name'] = client_name
                     data['_client_ua'] = client_ua
                     results.append(data)
-                    # 0712 快速返回：ANDROID_VR 有 direct_video 即返回
-                    if client_name == 'ANDROID_VR' and direct_video:
+                    # IOS 整文件可读，有 direct_video 即返回；ANDROID_VR 仅后备（约 31% 处 403）
+                    if client_name == 'IOS' and direct_video:
+                        debug_log('player api fast return', {'client': client_name, 'direct_video': len(direct_video)})
+                        return results
+                    if client_name == 'ANDROID_VR' and direct_video and not results:
                         debug_log('player api fast return', {'client': client_name, 'direct_video': len(direct_video)})
                         return results
                 if has_streaming and fallback is None:
