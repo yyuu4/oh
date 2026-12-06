@@ -6,23 +6,12 @@ import sys
 import json
 import html
 import time
-import uuid
-import threading
 from urllib.parse import quote, unquote, parse_qs, urlencode, urlparse, urlunparse, urljoin
 
 import requests
 from base.spider import Spider
 
-try:
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    _HAS_HTTP_SERVER = True
-except Exception:
-    _HAS_HTTP_SERVER = False
-
 sys.path.append('..')
-
-VERSION = "1.0.3"
-VERSION_NOTE = "取流后实测挑活链（403/超时自动换客户端与格式）；多客户端并行取流提速；明文直链优先、省去播放器 JS 解密；DASH 全挂时降级单文件 mp4 本地直传；本地流服务加回环自检；取消单客户端快速返回"
 
 # ---------- 日志路径 ----------
 DEBUG_LOG = '/storage/emulated/0/源码/ytb_debug.log'
@@ -50,268 +39,6 @@ def debug_log(message, data=None):
             f.write(line + '\n')
     except Exception:
         pass
-
-# ==================== 插件自带本地流服务（OK影视 壳不透传 Range） ====================
-# 背景：壳的 /proxy?do=py 实测会丢掉 Range，媒体只能拿到首段，表现为黑屏报错、
-# 长时间转圈或播几十秒后卡死。这里在插件进程内起一个支持 206/Content-Range 的
-# 127.0.0.1 流服务：MPD 与音视频段都走它，上游仍按 Range 取流；起不来时回落壳代理。
-_STREAM_ENTRIES = {}
-_STREAM_ENTRIES_LOCK = threading.Lock()
-_STREAM_SERVER = None
-_STREAM_SERVER_LOCK = threading.Lock()
-_STREAM_TTL = 6 * 3600
-
-
-def _stream_cleanup(now=None):
-    now = now or time.time()
-    with _STREAM_ENTRIES_LOCK:
-        expired = [k for k, v in list(_STREAM_ENTRIES.items()) if (v.get('expires') or 0) < now]
-        for key in expired:
-            _STREAM_ENTRIES.pop(key, None)
-
-
-def _build_mpd_text(entry, video_base, audio_base):
-    """按缓存条目生成 DASH MPD；壳代理与本地流服务共用同一份文本。"""
-    try:
-        duration_s = int(float(entry.get('duration') or 0))
-    except (TypeError, ValueError):
-        duration_s = 0
-    if duration_s < 0:
-        duration_s = 0
-    video_item = entry.get('video_item') or {}
-    audio_item = entry.get('audio_item') or {}
-    video_mime = (video_item.get('mimeType') or 'video/webm').split(';')[0]
-    audio_mime = (audio_item.get('mimeType') or 'audio/mp4').split(';')[0]
-    video_init = video_item.get('initRange') or {}
-    video_index = video_item.get('indexRange') or {}
-    audio_init = audio_item.get('initRange') or {}
-    audio_index = audio_item.get('indexRange') or {}
-    mpd = f'''<?xml version="1.0" encoding="UTF-8"?>
-<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{duration_s}S" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
-  <Period id="1" start="PT0S">
-    <AdaptationSet mimeType="{html.escape(video_mime)}" startWithSAP="1" segmentAlignment="true" scanType="progressive">
-      <Representation id="v{video_item.get('itag', 1)}" bandwidth="{video_item.get('bitrate', 1000000)}" codecs="{html.escape(video_item.get('codecs') or '')}" height="{video_item.get('height', 0)}" width="{video_item.get('width', 0)}">
-        <BaseURL>{html.escape(video_base)}</BaseURL>
-        <SegmentBase indexRange="{video_index.get('start', '0')}-{video_index.get('end', '0')}"><Initialization range="{video_init.get('start', '0')}-{video_init.get('end', '0')}"/></SegmentBase>
-      </Representation>
-    </AdaptationSet>
-'''
-    if entry.get('audio_url'):
-        mpd += f'''    <AdaptationSet mimeType="{html.escape(audio_mime)}" startWithSAP="1" segmentAlignment="true" lang="und">
-      <Representation id="a{audio_item.get('itag', 1)}" bandwidth="{audio_item.get('bitrate', 128000)}" codecs="{html.escape(audio_item.get('codecs') or '')}" audioSamplingRate="44100">
-        <BaseURL>{html.escape(audio_base)}</BaseURL>
-        <SegmentBase indexRange="{audio_index.get('start', '0')}-{audio_index.get('end', '0')}"><Initialization range="{audio_init.get('start', '0')}-{audio_init.get('end', '0')}"/></SegmentBase>
-      </Representation>
-    </AdaptationSet>
-'''
-    mpd += '  </Period>\n</MPD>'
-    return mpd
-
-
-def _stream_start():
-    global _STREAM_SERVER
-    if not _HAS_HTTP_SERVER:
-        return 0
-    with _STREAM_SERVER_LOCK:
-        if _STREAM_SERVER is not None:
-            try:
-                return int(_STREAM_SERVER.server_address[1])
-            except Exception:
-                return 0
-        try:
-            srv = ThreadingHTTPServer(('127.0.0.1', 0), _YtStreamHandler)
-            srv.daemon_threads = True
-            threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
-        except Exception as e:
-            debug_log('stream server start failed', repr(e))
-            return 0
-        _STREAM_SERVER = srv
-        debug_log('stream server started', {'port': srv.server_address[1]})
-        return int(srv.server_address[1])
-
-
-def _stream_register_entry(entry):
-    """登记一次播放会话，返回 (port, token)；本地服务不可用时返回 (0, '')。"""
-    port = _stream_start()
-    if not port:
-        return 0, ''
-    token = uuid.uuid4().hex
-    _stream_cleanup()
-    entry = dict(entry)
-    entry['expires'] = time.time() + _STREAM_TTL
-    entry['port'] = port
-    with _STREAM_ENTRIES_LOCK:
-        _STREAM_ENTRIES[token] = entry
-    return port, token
-
-
-def _stream_selfcheck(url):
-    """回环自检：确认本进程起的服务真能出内容，否则宁可回落壳代理。"""
-    try:
-        session = requests.Session()
-        session.trust_env = False
-        resp = session.get(url, timeout=(2, 3))
-        ok = resp.status_code == 200 and b'<MPD' in resp.content[:512]
-        resp.close()
-        session.close()
-        return ok
-    except Exception as e:
-        debug_log('stream selfcheck failed', repr(e))
-        return False
-
-
-def _stream_register(entry):
-    """登记一次 MPD 播放会话，返回本地 MPD 地址；自检不过或不可用返回空串。"""
-    port, token = _stream_register_entry(entry)
-    if not port:
-        return ''
-    url = 'http://127.0.0.1:%d/mpd/%s.mpd' % (port, token)
-    if _stream_selfcheck(url):
-        return url
-    with _STREAM_ENTRIES_LOCK:
-        _STREAM_ENTRIES.pop(token, None)
-    return ''
-
-
-def _stream_register_media(entry):
-    """登记单文件（渐进式 mp4）直传会话，返回可直接交给播放器的媒体地址。"""
-    port, token = _stream_register_entry(entry)
-    if not port:
-        return ''
-    return 'http://127.0.0.1:%d/media/%s/video' % (port, token)
-
-
-class _YtStreamHandler(BaseHTTPRequestHandler):
-    """127.0.0.1 流服务：/mpd/<token> 出清单，/media/<token>/<video|audio> 支持 Range。"""
-    protocol_version = 'HTTP/1.1'
-    server_version = 'ytstream/1.0'
-
-    def log_message(self, fmt, *args):
-        pass
-
-    def do_HEAD(self):
-        self._serve(head=True)
-
-    def do_GET(self):
-        self._serve(head=False)
-
-    def _plain(self, status, text):
-        body = (text or '').encode('utf-8')
-        try:
-            self.send_response(status)
-            self.send_header('Content-Type', 'text/plain; charset=utf-8')
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Connection', 'close')
-            self.close_connection = True
-            self.end_headers()
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def _lookup(self):
-        path = (self.path or '').split('?', 1)[0]
-        segs = [x for x in path.split('/') if x]
-        if len(segs) < 2:
-            return None, None, segs
-        token = segs[1]
-        if token.endswith('.mpd'):
-            token = token[:-4]
-        now = time.time()
-        with _STREAM_ENTRIES_LOCK:
-            entry = _STREAM_ENTRIES.get(token)
-            if not entry or (entry.get('expires') or 0) < now:
-                return None, token, segs
-            entry['expires'] = now + _STREAM_TTL
-        return entry, token, segs
-
-    def _serve(self, head=False):
-        try:
-            entry, token, segs = self._lookup()
-            if not entry:
-                self._plain(404, 'expired')
-                return
-            kind = segs[0]
-            if kind == 'mpd':
-                port = entry.get('port') or 0
-                video_base = 'http://127.0.0.1:%d/media/%s/video' % (port, token)
-                audio_base = 'http://127.0.0.1:%d/media/%s/audio' % (port, token)
-                body = _build_mpd_text(entry, video_base, audio_base).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/dash+xml')
-                self.send_header('Content-Length', str(len(body)))
-                self.send_header('Cache-Control', 'no-store')
-                self.end_headers()
-                if not head:
-                    self.wfile.write(body)
-                return
-            if kind == 'media' and len(segs) > 2 and segs[2] in ('video', 'audio'):
-                self._media(entry, segs[2], head)
-                return
-            self._plain(404, 'not found')
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as e:
-            debug_log('stream handler error', repr(e))
-            self._plain(500, 'server error')
-
-    def _media(self, entry, track, head=False):
-        url = entry.get('video_url') if track == 'video' else entry.get('audio_url')
-        if not url:
-            self._plain(404, 'no stream')
-            return
-        headers = dict(entry.get(track + '_headers') or {})
-        rng = self.headers.get('Range') or ''
-        # googlevideo 无 Range 会 403：客户端没带就补开区间，再把整包按 200 回给播放器
-        headers['Range'] = rng or 'bytes=0-'
-        headers['Accept-Encoding'] = 'identity'
-        upstream = None
-        try:
-            upstream = requests.get(url, headers=headers, proxies=entry.get('proxies') or None,
-                                    stream=True, timeout=(10, 60))
-            status = upstream.status_code
-            if status not in (200, 206):
-                upstream.close()
-                debug_log('stream upstream bad status', {'track': track, 'status': status})
-                self._plain(502 if status >= 400 else status, 'upstream %d' % status)
-                return
-            ctype = upstream.headers.get('content-type') or ('video/webm' if track == 'video' else 'audio/mp4')
-            content_range = upstream.headers.get('content-range') or ''
-            content_length = upstream.headers.get('content-length') or ''
-            send_status = 206 if rng else 200
-            if send_status == 206 and not content_range:
-                # 上游没按 Range 回，不能谎报 206
-                send_status = 200
-            if not rng:
-                content_range = ''
-            self.send_response(send_status)
-            self.send_header('Content-Type', ctype)
-            self.send_header('Accept-Ranges', 'bytes')
-            if content_range:
-                self.send_header('Content-Range', content_range)
-            if content_length:
-                self.send_header('Content-Length', content_length)
-            self.send_header('Connection', 'close')
-            self.close_connection = True
-            self.end_headers()
-            if head:
-                upstream.close()
-                return
-            for chunk in upstream.iter_content(chunk_size=65536):
-                if chunk:
-                    self.wfile.write(chunk)
-            upstream.close()
-        except (BrokenPipeError, ConnectionResetError):
-            try:
-                upstream.close()
-            except Exception:
-                pass
-        except Exception as e:
-            debug_log('stream relay error', {'track': track, 'error': repr(e)[:160]})
-            try:
-                upstream.close()
-            except Exception:
-                pass
-
 
 # ==================== 从 youtube.json 加载分类和过滤器 ====================
 YOUTUBE_CLASSES = [
@@ -1643,24 +1370,13 @@ class YouTubeLite:
         debug_log('raw formats', {'sources': source_counts, 'total': len(raw_formats), 'sample_keys': sorted(list(raw_formats[0].keys())) if raw_formats else []})
         formats = []
         cipher_count = 0
-        pending_cipher = []
         for raw in raw_formats:
             if raw.get('signatureCipher') or raw.get('cipher'):
                 cipher_count += 1
-                if not raw.get('url'):
-                    # 解 cipher 要拉播放器 JS（慢且易失败）：多客户端已有明文直链时先不用，
-                    # 一条明文都没有时才回头解 cipher。
-                    pending_cipher.append(raw)
-                    continue
             item = self._normalize_format(raw, player_url)
             if item and item.get('url'):
                 formats.append(item)
-        if not formats and pending_cipher:
-            for raw in pending_cipher:
-                item = self._normalize_format(raw, player_url)
-                if item and item.get('url'):
-                    formats.append(item)
-        debug_log('normalized formats', {'count': len(formats), 'cipher_count': cipher_count, 'cipher_pending': len(pending_cipher), 'progressive': len([x for x in formats if x.get('vcodec') != 'none' and x.get('acodec') != 'none'])})
+        debug_log('normalized formats', {'count': len(formats), 'cipher_count': cipher_count, 'progressive': len([x for x in formats if x.get('vcodec') != 'none' and x.get('acodec') != 'none'])})
         if not formats:
             raise Exception('未获取到可用播放地址')
         data = {
@@ -1781,6 +1497,40 @@ class YouTubeLite:
         })
         return selected
 
+    def choose_video_tracks(self, formats, quality=None):
+        """返回 SDR 和 HDR 各一个最高分辨率的轨道（0712 原逻辑）"""
+        videos = [x for x in formats if x.get('vcodec') != 'none' and x.get('acodec') == 'none']
+        cap = 2160 if quality in ('best', '4k') else 1440 if quality == '2k' else 1080
+        videos = [x for x in videos if int(x.get('height') or 0) <= cap] or videos
+        vp9 = [x for x in videos if self._video_codec_priority(x) >= 3]
+        if vp9:
+            videos = vp9
+        sdr = [x for x in videos if not self._is_hdr_video(x)]
+        hdr = [x for x in videos if self._is_hdr_video(x)]
+        sort_key = lambda x: (int(x.get('height') or 0), int(x.get('bitrate') or 0))
+        sdr.sort(key=sort_key, reverse=True)
+        hdr.sort(key=sort_key, reverse=True)
+        tracks = []
+        if sdr:
+            item = sdr[0].copy()
+            item['track_name'] = 'SDR'
+            item['is_hdr'] = False
+            tracks.append(item)
+        if hdr:
+            item = hdr[0].copy()
+            item['track_name'] = 'HDR'
+            item['is_hdr'] = True
+            tracks.append(item)
+        if not tracks:
+            item = self.choose_playable(formats, quality)
+            if item:
+                item = item.copy()
+                item['track_name'] = 'HDR' if self._is_hdr_video(item) else 'SDR'
+                item['is_hdr'] = self._is_hdr_video(item)
+                tracks.append(item)
+        debug_log('video tracks selected', [{'name': x.get('track_name'), 'itag': x.get('itag'), 'height': x.get('height'), 'codecs': x.get('codecs')} for x in tracks])
+        return tracks
+
     def choose_audio(self, formats):
         candidates = [x for x in formats if x.get('acodec') != 'none' and x.get('vcodec') == 'none']
         if not candidates:
@@ -1794,89 +1544,6 @@ class YouTubeLite:
             'probe_skipped': True,
         })
         return selected
-
-    def playable_candidates(self, formats, quality=None):
-        """与 choose_playable 同规则，但返回排好序的整列，供逐条实测挑活链。"""
-        all_videos = [x for x in formats if x.get('vcodec') != 'none' and x.get('acodec') == 'none']
-        candidates = all_videos[:]
-        if quality == '4k':
-            candidates = [x for x in candidates if int(x.get('height') or 0) >= 2160]
-        elif quality == '2k':
-            candidates = [x for x in candidates if 1440 <= int(x.get('height') or 0) < 2160]
-        elif quality == '1080p':
-            candidates = [x for x in candidates if 1000 <= int(x.get('height') or 0) < 1440]
-        elif quality == 'best':
-            safe = [x for x in candidates if not self._is_risky_best_video(x)]
-            if safe:
-                candidates = safe
-        else:
-            candidates = [x for x in candidates if int(x.get('height') or 0) >= 1080]
-        if not candidates and quality == 'best':
-            candidates = all_videos
-        candidates.sort(key=lambda x: (
-            self._video_codec_priority(x),
-            int(x.get('height') or 0),
-            int(x.get('bitrate') or 0)
-        ), reverse=True)
-        return candidates
-
-    def video_candidates(self, formats, target_height, hdr_type):
-        """按高度+HDR 类型筛出的候选列（与 _play_video_by_height_and_type 同规则）。"""
-        videos = [f for f in formats if f.get('vcodec') != 'none' and f.get('acodec') == 'none']
-        typed = [f for f in videos if self._is_hdr_video(f) == (hdr_type == 'hdr')] or videos
-        cands = [f for f in typed if int(f.get('height', 0)) >= target_height]
-        if cands:
-            min_h = min(int(f.get('height', 0)) for f in cands)
-            cands = [f for f in cands if int(f.get('height', 0)) == min_h]
-        else:
-            max_h = max(int(f.get('height', 0)) for f in typed)
-            cands = [f for f in typed if int(f.get('height', 0)) == max_h]
-        cands.sort(key=lambda x: (self._video_codec_priority(x), int(x.get('bitrate') or 0)), reverse=True)
-        return cands
-
-    def audio_candidates(self, formats):
-        audios = [x for x in formats if x.get('acodec') != 'none' and x.get('vcodec') == 'none']
-        audios.sort(key=lambda x: (1 if x.get('ext') == 'mp4' else 0, int(x.get('bitrate') or 0)), reverse=True)
-        return audios
-
-    def probe_item(self, item, timeout=(3, 5), cache_ttl=120):
-        """实测一条直链能否出流（只读首个 16KB）。403/超时/空包都算失败。"""
-        url = (item or {}).get('url') or ''
-        if not url:
-            return False, 'no url'
-        cache = getattr(self, 'probe_cache', None)
-        if cache is None:
-            cache = self.probe_cache = {}
-        now = time.time()
-        cached = cache.get(url)
-        if cached and cached[1] > now:
-            return cached[0]
-        headers = dict(item.get('headers') or {})
-        headers['Range'] = 'bytes=0-16383'
-        headers['Accept-Encoding'] = 'identity'
-        result = (False, '')
-        resp = None
-        try:
-            resp = self.session.get(url, headers=headers, timeout=timeout, stream=True)
-            body = b''
-            for chunk in resp.iter_content(chunk_size=16384):
-                if chunk:
-                    body += chunk
-                    break
-            result = (resp.status_code in (200, 206) and len(body) > 0,
-                      'status=%s got=%d' % (resp.status_code, len(body)))
-        except Exception as e:
-            result = (False, repr(e)[:120])
-        finally:
-            try:
-                if resp is not None:
-                    resp.close()
-            except Exception:
-                pass
-        cache[url] = (result, now + cache_ttl)
-        debug_log('probe item', {'itag': item.get('itag'), 'client': item.get('client'),
-                                 'ok': result[0], 'detail': result[1]})
-        return result
 
     # 保留旧方法以防调用
     def _probe_format(self, item):
@@ -1920,32 +1587,28 @@ class YouTubeLite:
         r.raise_for_status()
         return r
 
-    def _post_json(self, url, payload, headers=None, session=None):
+    def _post_json(self, url, payload, headers=None):
         h = self.headers.copy()
         h.update({'Content-Type': 'application/json', 'Origin': 'https://www.youtube.com'})
         if headers:
             h.update({k: v for k, v in headers.items() if v})
-        sess = session or self.session
-        r = sess.post(url, json=payload, headers=h, timeout=15)
+        r = self.session.post(url, json=payload, headers=h, timeout=15)
         r.raise_for_status()
         return r.json()
 
-    # ---------- 取流客户端：IOS / ANDROID_VR / ANDROID / 页面上下文 / MWEB 并行取，格式全收 ----------
+    # ---------- 0712 优化：ANDROID_VR 快速返回 ----------
     def _call_player_api(self, video_id, api_key, context, referer, visitor_data=None, sts=None):
         clients = [
-            {'client': {'clientName': 'IOS', 'clientVersion': '21.02.3', 'deviceMake': 'Apple', 'deviceModel': 'iPhone16,2', 'userAgent': 'com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)', 'osName': 'iPhone', 'osVersion': '18.3.2.22D82', 'hl': 'en', 'gl': 'US'}},
             {'client': {'clientName': 'ANDROID_VR', 'clientVersion': '1.65.10', 'deviceMake': 'Oculus', 'deviceModel': 'Quest 3', 'androidSdkVersion': 32, 'userAgent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip', 'osName': 'Android', 'osVersion': '12L', 'hl': 'en', 'gl': 'US'}},
             {'client': {'clientName': 'ANDROID', 'clientVersion': '21.02.35', 'androidSdkVersion': 30, 'userAgent': 'com.google.android.youtube/21.02.35 (Linux; U; Android 11) gzip', 'osName': 'Android', 'osVersion': '11', 'hl': 'en', 'gl': 'US'}},
+            {'client': {'clientName': 'IOS', 'clientVersion': '21.02.3', 'deviceMake': 'Apple', 'deviceModel': 'iPhone16,2', 'userAgent': 'com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)', 'osName': 'iPhone', 'osVersion': '18.3.2.22D82', 'hl': 'en', 'gl': 'US'}},
             context,
             {'client': {'clientName': 'MWEB', 'clientVersion': '2.20260115.01.00', 'userAgent': 'Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1,gzip(gfe)', 'hl': 'en', 'gl': 'US'}},
         ]
         results = []
-        done = {}
-        lock = threading.Lock()
-
-        def _one(index, ctx):
+        fallback = None
+        for ctx in clients:
             client_name = (ctx.get('client') or {}).get('clientName')
-            session = None
             try:
                 url = f'https://www.youtube.com/youtubei/v1/player?key={api_key}&prettyPrint=false'
                 payload = {
@@ -1966,11 +1629,7 @@ class YouTubeLite:
                 client_ua = client.get('userAgent')
                 if client_ua:
                     headers['User-Agent'] = client_ua
-                session = requests.Session()
-                session.proxies = dict(self.session.proxies or {})
-                session.headers.update(self.headers)
-                session.cookies.update(self.session.cookies)
-                data = self._post_json(url, payload, headers=headers, session=session)
+                data = self._post_json(url, payload, headers=headers)
                 status = (data.get('playabilityStatus') or {}).get('status')
                 streaming = data.get('streamingData') or {}
                 formats = streaming.get('formats') or []
@@ -1982,35 +1641,19 @@ class YouTubeLite:
                 if has_streaming:
                     data['_client_name'] = client_name
                     data['_client_ua'] = client_ua
-                with lock:
-                    done[index] = data
+                    results.append(data)
+                    # 0712 快速返回：ANDROID_VR 有 direct_video 即返回
+                    if client_name == 'ANDROID_VR' and direct_video:
+                        debug_log('player api fast return', {'client': client_name, 'direct_video': len(direct_video)})
+                        return results
+                if has_streaming and fallback is None:
+                    fallback = data
+                elif fallback is None:
+                    fallback = data
             except Exception as e:
                 debug_log('player api client error', {'client': client_name, 'error': repr(e)})
-            finally:
-                if session is not None:
-                    try:
-                        session.close()
-                    except Exception:
-                        pass
-
-        threads = []
-        for index, ctx in enumerate(clients):
-            thread = threading.Thread(target=_one, args=(index, ctx), daemon=True)
-            threads.append(thread)
-            thread.start()
-        deadline = time.time() + 7
-        for thread in threads:
-            thread.join(timeout=max(0.0, deadline - time.time()))
-        ordered = [done.get(i) for i in range(len(clients)) if done.get(i)]
-        if not [d for d in ordered if d.get('streamingData')]:
-            # 首轮 7 秒内一家都没出流，再给慢客户端补等一轮（总等待同样按截止时间封顶）
-            deadline = time.time() + 8
-            for thread in threads:
-                thread.join(timeout=max(0.0, deadline - time.time()))
-            ordered = [done.get(i) for i in range(len(clients)) if done.get(i)]
-        results = [d for d in ordered if d.get('streamingData')]
-        # 全客户端都没有流时，把最后一份响应交回去，让上层拿到 playabilityStatus 的原因
-        return results or (ordered[-1:] if ordered else [])
+                continue
+        return results or ([fallback] if fallback else [])
 
     def _normalize_format(self, fmt, player_url):
         media_url = fmt.get('url')
@@ -2856,128 +2499,30 @@ class Spider(Spider):
                 quality = quality_or_type if quality_or_type in ('best', '4k', '2k', '1080p') else 'best'
                 return self._play_video(video_id, quality)
 
-    def _stream_play_url(self, data, vid, quality):
-        """优先插件自带本地流服务（真 206），不可用或配置 stream=proxy 时回落壳代理。"""
-        if str(self.extendDict.get('stream') or 'local').lower() != 'proxy':
-            try:
-                video_item = data.get('video_item') or {}
-                audio_item = data.get('audio_item') or {}
-                entry = {
-                    'video_url': data.get('video_url'),
-                    'audio_url': data.get('audio_url'),
-                    'video_item': video_item,
-                    'audio_item': audio_item,
-                    'video_headers': video_item.get('headers') or {},
-                    'audio_headers': audio_item.get('headers') or {},
-                    'duration': data.get('duration') or 0,
-                    'proxies': dict(self.session.proxies or {}),
-                }
-                url = _stream_register(entry)
-                if url:
-                    return url
-            except Exception as e:
-                debug_log('stream play url error', repr(e))
-        return f'http://127.0.0.1:9978/proxy?do=py&type=mpd&vid={vid}&quality={quality}'
-
-    def _headers_for(self, item):
-        headers = self.header.copy()
-        headers.update((item or {}).get('headers') or {})
-        return headers
-
-    def _select_verified(self, formats, target_height, hdr_type, max_video=3, max_audio=2, budget=12):
-        """实测挑活链：视频候选逐条试读 16KB，验过再验音频；预算内全失败返回 None。"""
-        started = time.time()
-        videos = self.yt_video.video_candidates(formats, target_height, hdr_type)
-        audios = self.yt_video.audio_candidates(formats)
-        for video in videos[:max_video]:
-            if time.time() - started > budget:
-                break
-            ok, detail = self.yt_video.probe_item(video)
-            if not ok:
-                debug_log('_select_verified video dead', {'itag': video.get('itag'), 'client': video.get('client'), 'detail': detail})
-                continue
-            if not audios:
-                debug_log('_select_verified picked', {'itag': video.get('itag'), 'client': video.get('client'), 'audio': None})
-                return video, None
-            for audio in audios[:max_audio]:
-                ok_a, detail_a = self.yt_video.probe_item(audio)
-                if ok_a:
-                    debug_log('_select_verified picked', {'itag': video.get('itag'), 'client': video.get('client'),
-                                                          'audio': audio.get('itag'), 'audio_client': audio.get('client')})
-                    return video, audio
-                debug_log('_select_verified audio dead', {'itag': audio.get('itag'), 'client': audio.get('client'), 'detail': detail_a})
-        return None
-
-    def _select_verified_quality(self, formats, quality, max_video=3, budget=12):
-        started = time.time()
-        videos = self.yt_video.playable_candidates(formats, quality)
-        audios = self.yt_video.audio_candidates(formats)
-        for video in videos[:max_video]:
-            if time.time() - started > budget:
-                break
-            ok, detail = self.yt_video.probe_item(video)
-            if not ok:
-                debug_log('_select_verified_quality video dead', {'itag': video.get('itag'), 'client': video.get('client'), 'detail': detail})
-                continue
-            for audio in audios[:2]:
-                ok_a, _ = self.yt_video.probe_item(audio)
-                if ok_a:
-                    debug_log('_select_verified_quality picked', {'itag': video.get('itag'), 'client': video.get('client'),
-                                                                  'audio': audio.get('itag'), 'quality': quality})
-                    return video, audio
-            debug_log('_select_verified_quality picked', {'itag': video.get('itag'), 'client': video.get('client'),
-                                                          'audio': None, 'quality': quality})
-            return video, None
-        return None
-
-    def _progressive_result(self, video_id, data, budget=8):
-        """DASH 全挂时的最终兜底：单文件 mp4（H.264+AAC）走本地直传，兼容一切播放器。"""
-        formats = data.get('formats') or []
-        progs = [f for f in formats if f.get('vcodec') != 'none' and f.get('acodec') != 'none']
-        progs.sort(key=lambda x: (int(x.get('height') or 0), int(x.get('bitrate') or 0)), reverse=True)
-        started = time.time()
-        for item in progs[:3]:
-            if time.time() - started > budget:
-                debug_log('_progressive budget exhausted', {'video_id': video_id})
-                break
-            ok, detail = self.yt_video.probe_item(item)
-            if not ok:
-                debug_log('_progressive dead', {'itag': item.get('itag'), 'client': item.get('client'), 'detail': detail})
-                continue
-            entry = {
-                'video_url': item.get('url'),
-                'audio_url': '',
-                'video_item': item,
-                'audio_item': {},
-                'video_headers': item.get('headers') or {},
-                'duration': data.get('duration') or 0,
-                'proxies': dict(self.session.proxies or {}),
-            }
-            local_url = _stream_register_media(entry)
-            debug_log('_progressive result', {'itag': item.get('itag'), 'client': item.get('client'),
-                                              'height': item.get('height'), 'local': bool(local_url)})
-            if local_url:
-                return {'parse': 0, 'jx': 0, 'url': local_url, 'header': self._headers_for(item)}
-            return {'parse': 0, 'jx': 0, 'url': item.get('url'), 'header': self._headers_for(item)}
-        return None
-
     # ---------- 按高度和 SDR/HDR 类型播放点播 ----------
     def _play_video_by_height_and_type(self, video_id, target_height, hdr_type):
         try:
             data = self.yt_video.extract(video_id)
-            picked = self._select_verified(data.get('formats') or [], target_height, hdr_type)
-            if not picked:
-                debug_log('_play_video_by_height_and_type no verified stream',
-                          {'video_id': video_id, 'height': target_height, 'type': hdr_type})
-                fallback = self._progressive_result(video_id, data)
-                if fallback:
-                    return fallback
-                raise Exception('没有实测可用的视频流')
-            selected_video, audio = picked
-            tag = f'{target_height}_{hdr_type}'
+            formats = data.get('formats', [])
+            video_streams = [f for f in formats if f.get('vcodec') != 'none' and f.get('acodec') == 'none']
+            # 按高度筛选（>= target_height 中取最小，若无则取最大）
+            candidates = [f for f in video_streams if int(f.get('height', 0)) >= target_height]
+            if not candidates:
+                candidates = video_streams
+            # 再按 HDR 类型筛选
+            is_hdr_wanted = (hdr_type == 'hdr')
+            candidates = [f for f in candidates if self.yt_video._is_hdr_video(f) == is_hdr_wanted]
+            if not candidates:
+                # 若无匹配，则取该类型中任意一个（或回退到无类型）
+                candidates = [f for f in video_streams if self.yt_video._is_hdr_video(f) == is_hdr_wanted]
+            if not candidates:
+                candidates = video_streams  # 最终回退
+            # 选码率最高的
+            selected_video = max(candidates, key=lambda x: int(x.get('bitrate') or 0))
+            audio = self.yt_video.choose_audio(formats)
             if audio:
-                cache_key = f'yt_{video_id}_{tag}'
-                cache_data = {
+                cache_key = f'yt_{video_id}_{target_height}_{hdr_type}'
+                self.setCache(cache_key, {
                     'video_tracks': [selected_video],
                     'video_url': selected_video['url'],
                     'audio_url': audio['url'],
@@ -2985,15 +2530,17 @@ class Spider(Spider):
                     'audio_item': audio,
                     'duration': data.get('duration') or 0,
                     'expires': time.time() + 300,
-                }
-                self.setCache(cache_key, cache_data)
+                })
                 return {
                     'parse': 0,
                     'jx': 0,
-                    'url': self._stream_play_url(cache_data, video_id, tag),
+                    'url': f'http://127.0.0.1:9978/proxy?do=py&type=mpd&vid={video_id}&quality={target_height}_{hdr_type}',
                     'format': 'application/dash+xml'
                 }
-            return {'parse': 0, 'jx': 0, 'url': selected_video['url'], 'header': self._headers_for(selected_video)}
+            else:
+                headers = self.header.copy()
+                headers.update(selected_video.get('headers') or {})
+                return {'parse': 0, 'jx': 0, 'url': selected_video['url'], 'header': headers}
         except Exception as e:
             debug_log('_play_video_by_height_and_type error', {'video_id': video_id, 'height': target_height, 'type': hdr_type, 'error': repr(e)})
             return {'parse': 1, 'url': f'https://www.youtube.com/embed/{video_id}?autoplay=1', 'header': json.dumps(self.header)}
@@ -3297,30 +2844,27 @@ class Spider(Spider):
     def _play_video(self, video_id, quality):
         try:
             data = self.yt_video.extract(video_id)
-            picked = self._select_verified_quality(data.get('formats') or [], quality)
-            if not picked:
-                debug_log('_play_video no verified stream', {'video_id': video_id, 'quality': quality})
-                fallback = self._progressive_result(video_id, data)
-                if fallback:
-                    return fallback
-                raise Exception(f'没有实测可用的 {quality} 视频流格式')
-            playable, audio = picked
-            debug_log('selected playable', {'itag': playable.get('itag'), 'client': playable.get('client'),
-                                            'mime': playable.get('mimeType'), 'height': playable.get('height'),
-                                            'url_len': len(playable.get('url', ''))})
-            if audio:
-                cache_key = f'yt_{video_id}_{quality}'
-                cache_data = {
-                    'video_url': playable['url'],
-                    'audio_url': audio['url'],
-                    'video_item': playable,
-                    'audio_item': audio,
-                    'duration': data.get('duration') or 0,
-                    'expires': time.time() + 300,
-                }
-                self.setCache(cache_key, cache_data)
-                return {'parse': 0, 'jx': 0, 'url': self._stream_play_url(cache_data, video_id, quality), 'format': 'application/dash+xml'}
-            return {'parse': 0, 'jx': 0, 'url': playable['url'], 'header': self._headers_for(playable)}
+            playable = self.yt_video.choose_playable(data['formats'], quality)
+            if playable:
+                audio = self.yt_video.choose_audio(data['formats'])
+                debug_log('selected playable', {'itag': playable.get('itag'), 'client': playable.get('client'), 'mime': playable.get('mimeType'), 'height': playable.get('height'), 'has_n': 'n=' in playable.get('url', ''), 'redirected': bool(playable.get('redirected')), 'ua': (playable.get('headers') or {}).get('User-Agent', '')[:60], 'url_len': len(playable.get('url', ''))})
+                debug_log('selected audio', {'itag': audio.get('itag') if audio else None, 'client': audio.get('client') if audio else None, 'mime': audio.get('mimeType') if audio else None, 'bitrate': audio.get('bitrate') if audio else None})
+                if audio:
+                    cache_key = f'yt_{video_id}_{quality}'
+                    self.setCache(cache_key, {
+                        'video_url': playable['url'],
+                        'audio_url': audio['url'],
+                        'video_item': playable,
+                        'audio_item': audio,
+                        'duration': data.get('duration') or 0,
+                        'expires': time.time() + 300,
+                    })
+                    return {'parse': 0, 'jx': 0, 'url': f'http://127.0.0.1:9978/proxy?do=py&type=mpd&vid={video_id}&quality={quality}', 'format': 'application/dash+xml'}
+                debug_log('return direct url', self.yt_video._url_summary(playable.get('url')))
+                headers = self.header.copy()
+                headers.update(playable.get('headers') or {})
+                return {'parse': 0, 'jx': 0, 'url': playable['url'], 'header': headers}
+            raise Exception(f'没有可直接播放的 {quality} 视频流格式')
         except Exception as e:
             debug_log('_play_video error', repr(e))
             return {'parse': 1, 'url': f'https://www.youtube.com/embed/{video_id}?autoplay=1', 'header': json.dumps(self.header)}
@@ -3456,6 +3000,8 @@ class Spider(Spider):
             return self._proxy_mpd(params)
         if typ == 'media':
             return self._proxy_media(params)
+        if typ == 'single':
+            return self._proxy_single(params)
         if typ == 'image':
             return self._proxy_image(params)
         if typ == 'hls':
@@ -3478,22 +3024,73 @@ class Spider(Spider):
         except Exception as e:
             return [500, 'text/plain', f'代理图片失败: {str(e)}']
 
+    def _proxy_single(self, params):
+        vid = params.get('vid')
+        data = self.getCache(f'yt_single_{vid}') if vid else None
+        if not data:
+            return [404, 'text/plain', '播放缓存已过期或不存在']
+        target_url = data.get('url')
+        if not target_url:
+            return [404, 'text/plain', '播放地址不存在']
+        headers = (data.get('headers') or self.header).copy()
+        range_header = params.get('range') or params.get('Range')
+        if range_header:
+            headers['Range'] = range_header
+        try:
+            r = self.session.get(target_url, headers=headers, stream=True, timeout=30)
+            content_type = r.headers.get('content-type', 'video/mp4')
+            resp_headers = {
+                'Content-Type': content_type,
+                'Accept-Ranges': 'bytes',
+                'Cache-Control': 'no-cache',
+            }
+            if r.headers.get('content-range'):
+                resp_headers['Content-Range'] = r.headers.get('content-range')
+            if r.headers.get('content-length'):
+                resp_headers['Content-Length'] = r.headers.get('content-length')
+            return [r.status_code, content_type, r.content, resp_headers]
+        except Exception as e:
+            return [500, 'text/plain', f'代理播放失败: {str(e)}']
+
     def _proxy_mpd(self, params):
         vid = params.get('vid')
         quality = params.get('quality') or '1080p'
         data = self.getCache(f'yt_{vid}_{quality}') if vid else None
         if not data:
             return [404, 'text/plain', '视频缓存已过期或不存在']
+        video_url = data.get('video_url')
+        audio_url = data.get('audio_url')
+        duration = data.get('duration') or 'PT0S'
+        video_item = data.get('video_item') or {}
+        audio_item = data.get('audio_item') or {}
         media_base = f'http://127.0.0.1:9978/proxy?do=py&type=media&vid={vid}&quality={quality}'
-        if self.direct_segments:
-            # seg=direct：BaseURL 直连原始 URL，Range 由播放器直接发给上游
-            video_base = data.get('video_url') or ''
-            audio_base = data.get('audio_url') or ''
-        else:
-            video_base = media_base + '&track=video'
-            audio_base = media_base + '&track=audio'
-        mpd = _build_mpd_text(data, video_base, audio_base)
-        return [200, 'application/dash+xml', mpd, {'Content-Length': str(len(mpd.encode('utf-8')))}]
+        duration_pt = f"PT{int(duration or 0)}S"
+        video_mime = (video_item.get('mimeType') or 'video/webm').split(';')[0]
+        audio_mime = (audio_item.get('mimeType') or 'audio/mp4').split(';')[0]
+        video_init = video_item.get('initRange') or {}
+        video_index = video_item.get('indexRange') or {}
+        audio_init = audio_item.get('initRange') or {}
+        audio_index = audio_item.get('indexRange') or {}
+        mpd = f'''<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="{duration_pt}" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period id="1" start="PT0S">
+    <AdaptationSet mimeType="{html.escape(video_mime)}" startWithSAP="1" segmentAlignment="true" scanType="progressive">
+      <Representation id="v{video_item.get('itag', 1)}" bandwidth="{video_item.get('bitrate', 1000000)}" codecs="{html.escape(video_item.get('codecs') or '')}" height="{video_item.get('height', 0)}" width="{video_item.get('width', 0)}">
+        <BaseURL>{html.escape(media_base + '&track=video')}</BaseURL>
+        <SegmentBase indexRange="{video_index.get('start', '0')}-{video_index.get('end', '0')}"><Initialization range="{video_init.get('start', '0')}-{video_init.get('end', '0')}"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+'''
+        if audio_url:
+            mpd += f'''    <AdaptationSet mimeType="{html.escape(audio_mime)}" startWithSAP="1" segmentAlignment="true" lang="und">
+      <Representation id="a{audio_item.get('itag', 1)}" bandwidth="{audio_item.get('bitrate', 128000)}" codecs="{html.escape(audio_item.get('codecs') or '')}" audioSamplingRate="44100">
+        <BaseURL>{html.escape(media_base + '&track=audio')}</BaseURL>
+        <SegmentBase indexRange="{audio_index.get('start', '0')}-{audio_index.get('end', '0')}"><Initialization range="{audio_init.get('start', '0')}-{audio_init.get('end', '0')}"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+'''
+        mpd += '  </Period>\n</MPD>'
+        return [200, 'application/dash+xml', mpd]
 
     def _proxy_media(self, params):
         vid = params.get('vid')
@@ -3511,10 +3108,6 @@ class Spider(Spider):
         range_header = params.get('range') or params.get('Range')
         if range_header:
             headers['Range'] = range_header
-        else:
-            # 壳未透传 Range：googlevideo 无 Range 会 403，主动取前 2MB（init 段在头部），防整包
-            headers['Range'] = 'bytes=0-2097151'
-            debug_log('proxy media missing range, fallback first 2MB', {'vid': vid, 'quality': quality, 'track': track})
         try:
             r = self.session.get(target_url, headers=headers, stream=True, timeout=30)
             content_type = r.headers.get('content-type', 'application/octet-stream')
@@ -3523,26 +3116,7 @@ class Spider(Spider):
                 resp_headers['Content-Range'] = r.headers.get('content-range')
             if r.headers.get('content-length'):
                 resp_headers['Content-Length'] = r.headers.get('content-length')
-            if r.status_code == 206:
-                # Range 生效：body 即所请求片段，体积有界
-                body = r.content
-                return [r.status_code, content_type, body, resp_headers]
-            # 上游回整包（壳未透传 Range 或上游忽略 Range）：截前 2MB 兜底，禁止整包读入
-            total = int(r.headers.get('content-length') or 0)
-            body = b''
-            for chunk in r.iter_content(chunk_size=65536):
-                if not chunk:
-                    break
-                body += chunk
-                if len(body) >= 2 * 1024 * 1024:
-                    break
-            r.close()
-            debug_log('proxy media no-range truncated', {'vid': vid, 'quality': quality, 'track': track, 'total': total, 'served': len(body)})
-            if total > len(body):
-                resp_headers['Content-Range'] = f'bytes 0-{len(body) - 1}/{total}'
-                resp_headers['Content-Length'] = str(len(body))
-                return [206, content_type, body, resp_headers]
-            return [r.status_code, content_type, body, resp_headers]
+            return [r.status_code, content_type, r.content, resp_headers]
         except Exception as e:
             return [500, 'text/plain', f'代理媒体失败: {str(e)}']
 
