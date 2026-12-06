@@ -1500,40 +1500,6 @@ class YouTubeLite:
         })
         return selected
 
-    def choose_video_tracks(self, formats, quality=None):
-        """返回 SDR 和 HDR 各一个最高分辨率的轨道（0712 原逻辑）"""
-        videos = [x for x in formats if x.get('vcodec') != 'none' and x.get('acodec') == 'none']
-        cap = 2160 if quality in ('best', '4k') else 1440 if quality == '2k' else 1080
-        videos = [x for x in videos if int(x.get('height') or 0) <= cap] or videos
-        vp9 = [x for x in videos if self._video_codec_priority(x) >= 3]
-        if vp9:
-            videos = vp9
-        sdr = [x for x in videos if not self._is_hdr_video(x)]
-        hdr = [x for x in videos if self._is_hdr_video(x)]
-        sort_key = lambda x: (int(x.get('height') or 0), int(x.get('bitrate') or 0))
-        sdr.sort(key=sort_key, reverse=True)
-        hdr.sort(key=sort_key, reverse=True)
-        tracks = []
-        if sdr:
-            item = sdr[0].copy()
-            item['track_name'] = 'SDR'
-            item['is_hdr'] = False
-            tracks.append(item)
-        if hdr:
-            item = hdr[0].copy()
-            item['track_name'] = 'HDR'
-            item['is_hdr'] = True
-            tracks.append(item)
-        if not tracks:
-            item = self.choose_playable(formats, quality)
-            if item:
-                item = item.copy()
-                item['track_name'] = 'HDR' if self._is_hdr_video(item) else 'SDR'
-                item['is_hdr'] = self._is_hdr_video(item)
-                tracks.append(item)
-        debug_log('video tracks selected', [{'name': x.get('track_name'), 'itag': x.get('itag'), 'height': x.get('height'), 'codecs': x.get('codecs')} for x in tracks])
-        return tracks
-
     def choose_audio(self, formats):
         candidates = [x for x in formats if x.get('acodec') != 'none' and x.get('vcodec') == 'none']
         if not candidates:
@@ -3008,8 +2974,6 @@ class Spider(Spider):
             return self._proxy_mpd(params)
         if typ == 'media':
             return self._proxy_media(params)
-        if typ == 'single':
-            return self._proxy_single(params)
         if typ == 'image':
             return self._proxy_image(params)
         if typ == 'hls':
@@ -3031,34 +2995,6 @@ class Spider(Spider):
                 return [404, 'text/plain', f'图片不存在 ({r.status_code})']
         except Exception as e:
             return [500, 'text/plain', f'代理图片失败: {str(e)}']
-
-    def _proxy_single(self, params):
-        vid = params.get('vid')
-        data = self.getCache(f'yt_single_{vid}') if vid else None
-        if not data:
-            return [404, 'text/plain', '播放缓存已过期或不存在']
-        target_url = data.get('url')
-        if not target_url:
-            return [404, 'text/plain', '播放地址不存在']
-        headers = (data.get('headers') or self.header).copy()
-        range_header = params.get('range') or params.get('Range')
-        if range_header:
-            headers['Range'] = range_header
-        try:
-            r = self.session.get(target_url, headers=headers, stream=True, timeout=30)
-            content_type = r.headers.get('content-type', 'video/mp4')
-            resp_headers = {
-                'Content-Type': content_type,
-                'Accept-Ranges': 'bytes',
-                'Cache-Control': 'no-cache',
-            }
-            if r.headers.get('content-range'):
-                resp_headers['Content-Range'] = r.headers.get('content-range')
-            if r.headers.get('content-length'):
-                resp_headers['Content-Length'] = r.headers.get('content-length')
-            return [r.status_code, content_type, r.content, resp_headers]
-        except Exception as e:
-            return [500, 'text/plain', f'代理播放失败: {str(e)}']
 
     def _proxy_mpd(self, params):
         vid = params.get('vid')
