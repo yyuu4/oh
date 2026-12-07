@@ -272,7 +272,7 @@
       "changeable": 0,
       "ext": {
         "commonConfig": "./json/peizhi.json",
-        "siteUrl": "http://127.0.0.1:9966/api/proxy/https://www.xn--vcsx1ip8b8w4i.com/",
+        "siteUrl": "https://www.xn--vcsx1ip8b8w4i.com/",
         "username": "rrme",
         "password": "kisser123",
         "cookie":""
