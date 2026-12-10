@@ -1983,11 +1983,26 @@ class Pan115Spider:
         if vid.startswith(OFF_PREFIX_115):
             b64 = vid[len(OFF_PREFIX_115):].strip()
             try:
-                magnet = base64.b64decode(b64.encode("ascii")).decode("utf-8")
+                raw = base64.b64decode(b64.encode("ascii")).decode("utf-8")
             except Exception:
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "磁力解码失败"}
-            return self._submit_offline_115(magnet)
+            magnet, title, label, number = raw, "", "", ""
+            raw = raw.strip()
+            if raw.startswith("{"):
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    data = {}
+                if isinstance(data, dict):
+                    magnet = _to_text(data.get("m") or "")
+                    title = _to_text(data.get("t") or "")
+                    label = _to_text(data.get("l") or "")
+                    number = _to_text(data.get("n") or "")
+            if not magnet:
+                return {"parse": 0, "jx": 0, "url": "", "header": {},
+                        "msg": "磁力解码失败"}
+            return self._submit_offline_115(magnet, title, label, number)
         if vid.startswith("115off:"):
             return self._submit_offline_115(vid[7:].strip())
         if vid.startswith(PAN115_FILE_PREFIX):
@@ -3274,7 +3289,97 @@ class Pan115Spider:
             return "", "网盘中未找到视频文件"
         return "", "任务未返回文件信息"
 
-    def _submit_offline_115(self, magnet):
+    @staticmethod
+    def _115_safe_name(name):
+        n = re.sub(r"\s+", " ", _to_text(name))
+        n = re.sub(r'[\\/:*?"<>|\r\n\t]', "", n)
+        return n.strip()[:120].strip(" .")
+
+    @classmethod
+    def _115_new_name(cls, title, orig, label="", number=""):
+        """对齐 javdbui._offline_new_name：title_label + 番号前置。"""
+        title = cls._115_safe_name(title)
+        orig = cls._115_safe_name(orig)
+        label = cls._115_safe_name(label)
+        number = cls._115_safe_name(number)
+        if not title:
+            name = orig
+        elif label:
+            ext = os.path.splitext(orig)[1]
+            tail = label if (not ext or label.lower().endswith(ext.lower())) \
+                else label + ext
+            if tail == title:
+                name = orig
+            else:
+                name = "%s_%s" % (title, tail)
+                if len(name) > 140:
+                    room = max(8, 140 - len(tail) - 1)
+                    name = "%s_%s" % (title[:room], tail)
+                if name == orig:
+                    name = orig
+        elif orig == title or orig.startswith(title + "_"):
+            name = orig
+        else:
+            name = "%s_%s" % (title, orig)
+        # 番号前置（ABF-390_xxx）；已带该番号则不重复加
+        if number and name and not name.startswith(number):
+            name = "%s_%s" % (number, name)
+        return name
+
+    def _115_rename(self, fid, new_name):
+        if not fid or not new_name:
+            return False
+        try:
+            self._115_require()
+            r = self.session.post(
+                "https://webapi.115.com/files/edit",
+                data={"fid": fid, "file_name": new_name},
+                headers=self._115_headers({
+                    "Referer": "https://115.com/",
+                    "Origin": "https://115.com",
+                    "Content-Type":
+                        "application/x-www-form-urlencoded; charset=UTF-8",
+                }),
+                timeout=15)
+            d = _115_json(r.text, {})
+            return bool(d.get("state"))
+        except Exception:
+            return False
+
+    def _115_tidy_pc(self, pickcode, title="", label="", number=""):
+        """拿到 pickcode 后按 javdbui 规则重命名（番号前置）。失败不影响播放。"""
+        if not pickcode or not (number or title):
+            return
+        try:
+            fid = _to_text(self._115_search_fid.get(pickcode) or "")
+            orig = ""
+            if not fid:
+                fid, orig = self._115_fid_of_pc(pickcode)
+            if not fid:
+                return
+            if not orig:
+                for cid in self._115_offline_cids():
+                    for it in self._115_list_dir(cid):
+                        if not isinstance(it, dict):
+                            continue
+                        if _to_text(it.get("pc")) == pickcode:
+                            orig = _to_text(it.get("n") or it.get("name"))
+                            fid = _to_text(it.get("fid") or it.get("cid"))
+                            break
+                    if orig:
+                        break
+            if not orig:
+                return
+            new = self._115_new_name(title, orig, label, number)
+            if new and new != orig:
+                self._115_rename(fid, new)
+        except Exception:
+            pass
+
+    def _submit_offline_115(self, magnet, title="", label="", number=""):
+        title = _to_text(title)
+        label = _to_text(label)
+        number = _to_text(number)
         if not self.cookie:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "未配置115 Cookie，无法提交离线"}
@@ -3290,21 +3395,54 @@ class Pan115Spider:
         if cached_pc:
             res = self._115_play_pickcode(cached_pc, info_hash)
             if res.get("url"):
+                self._115_tidy_pc(cached_pc, title, label, number)
                 return res
             self._cache_115_file.pop(info_hash, None)
 
         hit_url = self._115_disk_get_url(info_hash)
         if hit_url:
-            self._note_115_played(info_hash,
-                                  self._115_disk_get_pc(info_hash))
+            pc0 = self._115_disk_get_pc(info_hash)
+            self._note_115_played(info_hash, pc0)
+            if pc0:
+                self._115_tidy_pc(pc0, title, label, number)
             return self._115_result(hit_url.get("url") or "",
                                     hit_url.get("ck") or "")
         disk_pc = self._115_disk_get_pc(info_hash)
         if disk_pc:
             res = self._115_play_pickcode(disk_pc, info_hash)
             if res.get("url"):
+                self._115_tidy_pc(disk_pc, title, label, number)
                 return res
             self._115_disk_drop_pc(info_hash)
+
+        # 对齐 javdbui：有 title/label/number 时先搜网盘（不看离线任务状态）
+        if title or label or number:
+            try:
+                hints = []
+                for kw in (number, title, label,
+                           self._115_magnet_name(magnet)):
+                    kw = _to_text(kw)
+                    if kw and kw not in hints:
+                        hints.append(kw)
+                for kw in hints:
+                    pc_s, err_s = self._115_pick_from_search(kw)
+                    if not pc_s:
+                        continue
+                    sf = _to_text(self._115_search_fid.get(pc_s) or "")
+                    if sf:
+                        self._115_last_fid[info_hash] = sf
+                        self._115_disk_put(info_hash, fid=sf, name=kw)
+                    self._115_last_name[info_hash] = kw
+                    self._cache_115_file[info_hash] = pc_s
+                    self._cache_115_task[info_hash] = {
+                        "ts": time.time(), "state": "done"}
+                    self._115_tidy_pc(pc_s, title, label, number)
+                    res = self._115_play_pickcode(pc_s, info_hash)
+                    if res.get("url"):
+                        return res
+                    break
+            except Exception:
+                pass
 
         t = self._cache_115_task.get(info_hash)
         if isinstance(t, dict) and t.get("state") == "failed" \
@@ -4200,10 +4338,7 @@ def _normalize_param(param):
     return param
 
 class Spider:
-    _P6_SEARCH_WAIT = 2.0
-
     def __init__(self):
-        self.p6 = Pan6Spider()
         self.p115 = Pan115Spider()
         self.ua = UA
         self.timeout = 20
@@ -4233,10 +4368,6 @@ class Spider:
         _apply_net_proxy(_ext_cfg.get("proxy") or _ext_cfg.get("httpProxy")
             or _ext_cfg.get("proxyUrl") or _ext_cfg.get("proxyServer"),
             media=_ext_cfg.get("proxyMedia") or _ext_cfg.get("mediaProxy") or False)
-        try:
-            self.p6.init(extend)
-        except Exception:
-            pass
         try:
             self.p115.init(extend)
         except Exception:
@@ -4283,7 +4414,6 @@ class Spider:
     def homeContent(self, filter=None):
         classes = [{"type_id": str(c["type_id"]), "type_name": c["type_name"]}
             for c in CATE]
-        classes.append({"type_id": "root", "type_name": "6盘"})
         try:
             threading.Thread(target=warmup_all, daemon=True).start()
         except Exception:
@@ -4294,10 +4424,6 @@ class Spider:
         return {"list": []}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
-        head = str(tid).split("@")[0]
-        if head == "root" or head.startswith(PAN6_BROWSE_PREFIX) \
-                or head.startswith(PAN6_FILE_PREFIX):
-            return self.p6.categoryContent(tid, pg, filter, extend)
         try:
             page = int(pg)
         except (TypeError, ValueError):
@@ -4314,11 +4440,6 @@ class Spider:
             vid = str(ids[0]) if ids else ""
         else:
             vid = str(ids or "")
-        if vid.startswith(PAN6_FILE_PREFIX) or vid.startswith(PAN6_BROWSE_PREFIX):
-            try:
-                return self.p6.detailContent(ids)
-            except Exception:
-                return {"list": []}
         try:
             arr = detail_data(vid)
             if arr:
@@ -4345,23 +4466,12 @@ class Spider:
         if not items:
             return
         lines = []
-        p6 = getattr(self, "p6", None)
-        if (p6 is not None
-                and getattr(p6, "enable_offline_pan6", False)
-                and (getattr(p6, "pan6_user", "")
-                    or getattr(p6, "access_token", ""))):
-            try:
-                eps = self._p6_eps(items)
-            except Exception:
-                eps = []
-            if eps:
-                lines.append(("6盘", eps))
         p115 = getattr(self, "p115", None)
         if (p115 is not None
                 and getattr(p115, "enable_offline_115", False)
                 and getattr(p115, "cookie", "")):
             try:
-                eps = self._p115_eps(items)
+                eps = self._p115_eps(items, vod)
             except Exception:
                 eps = []
             if eps:
@@ -4370,17 +4480,12 @@ class Spider:
             return
         froms = [x for x in (vod.get("vod_play_from") or "").split("$$$") if x]
         urls = [x for x in (vod.get("vod_play_url") or "").split("$$$") if x]
-        names = [n for n, _ in lines]
+        names = [x for x, _ in lines]
         vod["vod_play_from"] = "$$$".join(names + froms)
         vod["vod_play_url"] = "$$$".join(
             ["#".join(eps) for _, eps in lines] + urls)
-        if "6盘" in names:
-            self._p6_prewarm_async(items)
         if "115盘" in names:
             self._p115_prewarm_async(items)
-
-    def _attach_p6(self, vod):
-        self._attach_pans(vod)
 
     def searchContent(self, key, quick=False, pg="1"):
         key = str(key or "").strip()
@@ -4403,33 +4508,8 @@ class Spider:
                         result.append(v)
             except Exception:
                 pass
-            self._append_p6_search(result, seen, key)
         return {"list": result, "page": 1, "pagecount": 1,
             "limit": len(result) or 24, "total": len(result)}
-
-    def _append_p6_search(self, result, seen, key):
-        box = []
-
-        def run():
-            try:
-                box.append(self.p6.searchContent(key, False, 1))
-            except Exception:
-                box.append(None)
-
-        try:
-            th = threading.Thread(target=run, daemon=True)
-            th.start()
-            th.join(self._P6_SEARCH_WAIT)
-        except Exception:
-            return
-        r = box[0] if box else None
-        if not isinstance(r, dict):
-            return
-        for v in (r.get('list') or []):
-            vid = v.get('vod_id') or ''
-            if vid and vid not in seen:
-                seen.add(vid)
-                result.append(v)
 
     def playerContent(self, flag, ids, vipFlags=None):
         header = {'User-Agent': self.ua, 'Referer': self.site_referer}
@@ -4438,11 +4518,6 @@ class Spider:
         else:
             pid = str(ids or '')
         try:
-            if (pid.startswith(PAN6_FILE_PREFIX)
-                or pid.startswith(OFF_PREFIX_6PAN)
-                or pid.startswith('pan6off:')):
-                return self.p6.playerContent(flag, ids, vipFlags)
-
             if (pid.startswith(PAN115_FILE_PREFIX)
                 or pid.startswith(OFF_PREFIX_115)
                 or pid.startswith('115off:')):
@@ -4455,17 +4530,11 @@ class Spider:
             if pid.startswith('http'):
                 # 关键：播放器常把脚本上次返回的网盘 CDN 直链缓存下来，
                 # 下次点播直接拿这条 http 地址，绕过 playerContent 的网盘分支，
-                # 删除链一次都不触发。这里识别 115/光鸭 直链并补上"记本集/删上一部"。
+                # 删除链一次都不触发。这里识别 115 直链并补上"记本集/删上一部"。
                 try:
                     p115 = getattr(self, 'p115', None)
                     if p115 is not None and '115cdn.net' in pid:
                         p115.note_from_cdn_url(pid)
-                except Exception:
-                    pass
-                try:
-                    pgy = getattr(self, 'pgy', None)
-                    if pgy is not None and 'guangyacdn.com' in pid:
-                        pgy.note_from_cdn_url(pid)
                 except Exception:
                     pass
                 r = {'parse': 0, 'jx': 0, 'playUrl': '',
@@ -4563,10 +4632,6 @@ class Spider:
         self._home_videos_cache = None
         _api_cache.clear()
         try:
-            self.p6.destroy()
-        except Exception:
-            pass
-        try:
             self.p115.destroy()
         except Exception:
             pass
@@ -4610,28 +4675,15 @@ class Spider:
                 return cand2
             n += 1
 
-    def _p6_eps(self, items):
-        if not items:
-            return []
-        file_cache = getattr(self.p6, '_cache_pan6_file', None) or {}
-        eps = []
-        used = set()
-        for it in items:
-            label = self._p6_eps_label(it, used)
-            fp = file_cache.get(str(it.get('hash') or '').lower())
-            if fp:
-                eps.append('%s$%s|%s' % (label, PAN6_FILE_PREFIX, fp))
-            else:
-                b64 = base64.b64encode(
-                    str(it.get('magnet') or '').encode('utf-8')
-                ).decode('ascii')
-                eps.append('%s$%s%s' % (label, OFF_PREFIX_6PAN, b64))
-        return eps
-
-    def _p115_eps(self, items):
+    def _p115_eps(self, items, vod=None):
         if not items:
             return []
         file_cache = getattr(self.p115, '_cache_115_file', None) or {}
+        title = _to_text((vod or {}).get('vod_name') or '')
+        number = ''
+        nm = re.match(r'^\[?([A-Za-z]{2,10}[-_ ]?\d{2,5})\]?', title)
+        if nm:
+            number = nm.group(1).replace('_', '-')
         eps = []
         used = set()
         for it in items:
@@ -4654,60 +4706,19 @@ class Spider:
                 else:
                     eps.append('%s$%s%s' % (label, PAN115_FILE_PREFIX, pc))
             else:
+                # 对齐 javdbui：id 内嵌 title/label/number，播放时先搜网盘再转存
+                payload = {"m": str(it.get('magnet') or '')}
+                if title:
+                    payload["t"] = title
+                if label:
+                    payload["l"] = label
+                if number:
+                    payload["n"] = number
                 b64 = base64.b64encode(
-                    str(it.get('magnet') or '').encode('utf-8')
+                    json.dumps(payload, ensure_ascii=False).encode('utf-8')
                 ).decode('ascii')
                 eps.append('%s$%s%s' % (label, OFF_PREFIX_115, b64))
         return eps
-
-    def _p6_prewarm_async(self, items):
-        try:
-            p6 = getattr(self, 'p6', None)
-            if p6 is None or not p6.enable_offline_pan6:
-                return
-            if not getattr(p6, 'enable_offline_prewarm', False):
-                return
-            try:
-                count = int(getattr(p6, 'pan6_prewarm_count', 1) or 0)
-            except Exception:
-                count = 1
-            if count <= 0:
-                return
-            task_cache = getattr(p6, '_cache_pan6_task', {}) or {}
-            active = 0
-            for t in task_cache.values():
-                if isinstance(t, dict) and t.get('state') in (
-                    'submitted', 'downloading', 'resolving'):
-                    active += 1
-            if active >= PAN6_MAX_TRACKED:
-                return
-            now = time.time()
-            url_cache = getattr(p6, '_cache_pan6_url', {}) or {}
-            file_cache = getattr(p6, '_cache_pan6_file', {}) or {}
-            last_submit = getattr(p6, '_p6_last_submit', {}) or {}
-            for it in (items or [])[:count]:
-                h = str(it.get('hash') or '')
-                hl = h.lower()
-                if not hl:
-                    continue
-                if url_cache.get(hl) or file_cache.get(hl):
-                    continue
-                t = task_cache.get(hl)
-                if isinstance(t, dict) and t.get('state') in (
-                    'submitted', 'downloading', 'resolving',
-                    'done', 'failed'):
-                    continue
-                if now - last_submit.get(hl, 0) < PAN6_SUBMIT_COOLDOWN:
-                    continue
-                magnet = 'magnet:?xt=urn:btih:' + h
-                try:
-                    threading.Thread(target=p6._p6_prewarm,
-                        args=(magnet,), daemon=True).start()
-                except Exception:
-                    return
-                break
-        except Exception:
-            pass
 
     def _p115_prewarm_async(self, items):
         try:
@@ -5727,126 +5738,3 @@ class PanGuangyaSpider(object):
         self._last_submit.clear()
         self._pending.clear()
         self._cache_dir = ("", 0.0)
-
-try:
-    _Spider = Spider
-
-    _orig_init = _Spider.__init__
-    def _gy_init(self, *a, **k):
-        _orig_init(self, *a, **k)
-        try:
-            self.pgy = PanGuangyaSpider()
-        except Exception:
-            self.pgy = None
-    _Spider.__init__ = _gy_init
-
-    _orig_spinit = _Spider.init
-    def _gy_spinit(self, extend="", *a, **k):
-        try:
-            r = _orig_spinit(self, extend, *a, **k)
-        except Exception:
-            r = None
-        try:
-            if getattr(self, "pgy", None) is not None:
-                self.pgy.init(extend)
-        except Exception:
-            pass
-        return r
-    _Spider.init = _gy_spinit
-
-    _orig_attach = _Spider._attach_pans
-    def _gy_attach(self, vod):
-        try:
-            _orig_attach(self, vod)
-        except Exception:
-            pass
-        pgy = getattr(self, "pgy", None)
-        if pgy is None or not getattr(pgy, "enable_offline_gy", False):
-            return
-        play_url = vod.get("vod_play_url") or ""
-        magnets = pick_magnets(str(play_url).replace("$$$", "\n"))
-        items, seen = [], set()
-        for mg in magnets:
-            h = _gy_magnet_hash(mg)
-            if not h or h in seen:
-                continue
-            seen.add(h)
-            items.append({"label": "磁力[%s]" % h[:8], "hash": h, "magnet": mg})
-        if not items:
-            return
-        try:
-            eps = self._pgy_eps(items)
-        except Exception:
-            eps = []
-        if not eps:
-            return
-        froms = [x for x in (vod.get("vod_play_from") or "").split("$$$") if x]
-        urls = [x for x in (vod.get("vod_play_url") or "").split("$$$") if x]
-        pos = len(froms)
-        for i, x in enumerate(froms):
-            if "115" in x:
-                pos = i + 1
-                break
-        froms.insert(pos, "光鸭盘")
-        urls.insert(pos, "#".join(eps))
-        vod["vod_play_from"] = "$$$".join(froms)
-        vod["vod_play_url"] = "$$$".join(urls)
-
-    _Spider._attach_pans = _gy_attach
-
-    def _pgy_eps(self, items):
-        pgy = getattr(self, "pgy", None)
-        if pgy is None or not items:
-            return []
-        eps, used = [], set()
-        for it in items:
-            h = str(it.get("hash") or "")
-            label = "磁力[%s]" % h[:8]
-            n = 2
-            while label in used:
-                label = "磁力[%s](%d)" % (h[:8], n)
-                n += 1
-            used.add(label)
-            b64 = base64.b64encode(
-                str(it.get("magnet") or "").encode("utf-8")).decode("ascii")
-            eps.append("%s$%s%s" % (label, OFF_PREFIX_GY, b64))
-        return eps
-    _Spider._pgy_eps = _pgy_eps
-
-    _orig_player = _Spider.playerContent
-    def _gy_player(self, flag, ids, vipFlags=None):
-        pid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
-        if pid.startswith(OFF_PREFIX_GY):
-            b64 = pid[len(OFF_PREFIX_GY):].strip()
-            try:
-                magnet = base64.b64decode(b64.encode("ascii")).decode("utf-8")
-            except Exception:
-                return {"parse": 0, "jx": 0, "url": "", "msg": "光鸭磁力解码失败"}
-            pgy = getattr(self, "pgy", None)
-            if pgy is None:
-                return {"parse": 0, "jx": 0, "url": "", "msg": "光鸭未初始化"}
-            return pgy.submit_and_play(magnet)
-        if pid.startswith(GY_FILE_PREFIX):
-            fid = pid[len(GY_FILE_PREFIX):].strip()
-            pgy = getattr(self, "pgy", None)
-            if pgy is None:
-                return {"parse": 0, "jx": 0, "url": "", "msg": "光鸭未初始化"}
-            return pgy.play_file(fid)
-        return _orig_player(self, flag, ids, vipFlags)
-    _Spider.playerContent = _gy_player
-
-    _orig_destroy = _Spider.destroy
-    def _gy_destroy(self, *a, **k):
-        try:
-            pgy = getattr(self, "pgy", None)
-            if pgy is not None:
-                pgy.destroy()
-        except Exception:
-            pass
-        try:
-            return _orig_destroy(self, *a, **k)
-        except Exception:
-            return None
-    _Spider.destroy = _gy_destroy
-except Exception as e:
-    _gy_log("主Spider挂载失败", str(e)[:160])
