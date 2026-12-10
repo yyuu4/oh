@@ -32,7 +32,9 @@ PAN6_TOKEN = ""
 PAN6_REFRESH = ""
 
 PAN115_COOKIE = (
-    ""
+    "UID=7090991_R1_1785487771; CID=3c1a3ab03cfc92b0b7c80db6efa950c6; "
+                      "SEID=81ec0f1ad4aa99de925b609465a91c20d8894da910834a59f27cb239ebc5eb70412b456e8e91fff5654dc089a9d0c153f5fcec844b4cf7fa1b8aac84; "
+                      "KID=bc573815d056010f1b8373db03247c3b"
 )
 
 P115_SAFE_CODE = ""
