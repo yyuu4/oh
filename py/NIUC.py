@@ -3442,6 +3442,23 @@ class Pan115Spider:
                 self._cache_115_file[h] = pick_code
                 self._cache_115_task[h] = {"ts": now, "state": "done",
                                            "pct": 100, "msg": "完成"}
+                # 离线完成即记成功：详情首开（播放前）简介就能显示，
+                # 不必等第二次点开或先播一次。
+                self._115_offline_ok[h] = True
+                # 命名并移出 BT 任务夹 → 云下载根，使命名单独可见
+                # （原先只有播放路径才 tidy，后台下完会一直留在任务文件夹）
+                try:
+                    tname = _to_text(task.get("name") or "")
+                    tnum = ""
+                    nm_t = re.match(
+                        r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?',
+                        tname)
+                    if nm_t:
+                        tnum = nm_t.group(1).replace("_", "-")
+                    if tname or tnum:
+                        self._115_tidy_async(pick_code, tname, "", tnum)
+                except Exception:
+                    pass
                 try:
                     # 后台监控/预热下载完成只预热直链，不参与"删上一部"：
                     # 否则下一集在后台下完，正在看的那集就被删了。
@@ -4244,18 +4261,36 @@ class Spider:
             if arr:
                 self._attach_pans(arr[0])
                 # 离线成功只写简介（vod_blurb/content），不进播放 msg。
-                # 判定双通道：本会话 offline_ok，或 play_url 已挂 pan115f
-                # （_attach_pans 命中磁盘 pc，重启/先前已离线也应显示）。
+                # 判定多通道（首开播放前就要显示）：
+                # ① play_url 已挂 pan115f（_attach_pans 命中磁盘/任务 pc）
+                # ② offline_ok（monitor 完成 / 任务 done / 播放成功时写入）
+                # ③ 磁盘 file_cache/disk pc、任务 state=done 兜底
+                #    （ttl 缓存过期或 offline_ok 尚未回写时仍能识别）
                 p115 = getattr(self, "p115", None)
                 if p115 is not None and getattr(
                         p115, "enable_offline_115", False):
                     play_url = _to_text(arr[0].get("vod_play_url") or "")
                     ok_map = getattr(p115, "_115_offline_ok", None) or {}
-                    hit = ("pan115f:" in play_url) or any(
-                        m.group(1).lower() in ok_map
+                    hit = "pan115f:" in play_url
+                    if not hit:
                         for m in re.finditer(
-                            r"btih:([A-Za-z0-9]+)", play_url, re.I)
-                    )
+                                r"btih:([A-Za-z0-9]+)", play_url, re.I):
+                            hh = m.group(1).lower()
+                            if hh in ok_map:
+                                hit = True
+                                break
+                            try:
+                                if (p115._cache_115_file.get(hh)
+                                        or p115._115_disk_get_pc(hh)):
+                                    hit = True
+                                    break
+                                ent = p115._cache_115_task.get(hh)
+                                if (isinstance(ent, dict)
+                                        and ent.get("state") == "done"):
+                                    hit = True
+                                    break
+                            except Exception:
+                                continue
                     if hit:
                         succ = "115已离线成功"
                         c2 = _to_text(arr[0].get("vod_content") or "")
@@ -4542,13 +4577,42 @@ class Spider:
         # 列表/列目录（盒子端这一步就要十几秒，正是"第一次转圈"的主因）。
         task_pc = {}
         try:
-            for t in (self.p115._115_cached_task_list(ttl=60) or []):
+            # 首开正确性：详情挂源时强制刷新任务列表，避免 ttl 缓存
+            # 拿到「还在下载」的旧列表，导致刚离线完的 pc 取不到、
+            # 简介要等第二次点开才显示「115已离线成功」。
+            try:
+                self.p115._115_invalidate_task_list()
+            except Exception:
+                pass
+            for t in (self.p115._115_cached_task_list(ttl=0) or []):
                 try:
                     done, failed, pct, msg, pc_t = self.p115._115_task_detail(t)
                     if done and pc_t:
                         hh = _to_text(t.get('info_hash')).lower()
                         if hh:
                             task_pc[hh] = pc_t
+                            # 任务已完成即记成功：播放前首开简介就能显示
+                            try:
+                                self.p115._115_offline_ok[hh] = True
+                            except Exception:
+                                pass
+                            # 后台下完但尚未 tidy：详情首开补一次，
+                            # 把命名文件移出任务夹 → 云下载根单独可见
+                            try:
+                                tname = _to_text(t.get('name') or '')
+                                tnum = number
+                                if not tnum and tname:
+                                    nm_t = re.match(
+                                        r'^\[?([A-Za][A-Za0-9]{1,15}'
+                                        r'[-_ ]?\d{2,8})\]?', tname)
+                                    if nm_t:
+                                        tnum = nm_t.group(1).replace(
+                                            '_', '-')
+                                if tname or tnum:
+                                    self.p115._115_tidy_async(
+                                        pc_t, tname, '', tnum)
+                            except Exception:
+                                pass
                 except Exception:
                     continue
         except Exception:
@@ -4563,6 +4627,18 @@ class Spider:
                     pc = ''
             if not pc and hl:
                 pc = task_pc.get(hl) or ''
+            if pc and hl:
+                # 命中可播 pc 即记成功（与 monitor/播放路径对齐）
+                try:
+                    self.p115._115_offline_ok[hl] = True
+                except Exception:
+                    pass
+                # file_cache/disk 命中但任务列表没走到时，同样补 tidy，
+                # 保证命名文件移出任务夹 → 云下载根单独可见
+                try:
+                    self.p115._115_tidy_async(pc, title, '', number)
+                except Exception:
+                    pass
             # 已命名文件：label 改用磁盘真实文件名，单独显示
             # （磁盘 n 按 hash；_115_pc_name 按 pickcode 兜底）
             fname = ''
