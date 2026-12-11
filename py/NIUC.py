@@ -1453,13 +1453,24 @@ class Pan115Spider:
             self._115_disk_put(info_hash, pc=pickcode, url=url, ck=ck)
         # 照光鸭 _note_cdn_link：生成直链时落盘记录 pickcode -> 本部文件夹 fid/hash，
         # 供播放器缓存直链回来、跨进程、目录被风控时反查触发删除链。
-        try:
-            _folder = _to_text(self._115_pc_fid.get(pickcode))
-            if not _folder:
-                _folder, _ = self._115_fid_of_pc(pickcode)
-            self._note_115_cdn_link(url, pickcode, _folder, info_hash)
-        except Exception:
-            pass
+        # 注意：_115_fid_of_pc 要列网盘目录（好几次网络往返），播放本身用不到，
+        # 只服务删除链记账。首点热路径（remember=False）一律丢后台，先把直链
+        # 返回给播放器，记账随后补，省掉首点 0.5~3s 的纯等待。
+        def _book_cdn():
+            try:
+                _folder = _to_text(self._115_pc_fid.get(pickcode))
+                if not _folder:
+                    _folder, _ = self._115_fid_of_pc(pickcode)
+                self._note_115_cdn_link(url, pickcode, _folder, info_hash)
+            except Exception:
+                pass
+        if remember:
+            _book_cdn()
+        else:
+            try:
+                threading.Thread(target=_book_cdn, daemon=True).start()
+            except Exception:
+                pass
         if remember:
             self._note_115_played(info_hash, pickcode)
         if info_hash:
@@ -1974,6 +1985,76 @@ class Pan115Spider:
             headers["Range"] = range_header
         return self.session.get(url, headers=headers, stream=True,
                                 timeout=60)
+
+    def _115_prewarm_urls(self, pairs):
+        """详情页构建时后台预热已离线集的直链：只做取链+落缓存，不记账。
+        这样首点直接命中 _cache_115_file/_115_file_url_cache，连 downurl 那
+        ~0.4s 也省掉。数量受 pan115_prewarm_count 限制，避免过多请求触发风控；
+        已在缓存/磁盘里的跳过，重复打开详情也不会重复请求。"""
+        if not pairs:
+            return
+        try:
+            cap = int(getattr(self, "pan115_prewarm_count", 3) or 0)
+        except Exception:
+            cap = 3
+        if cap <= 0:
+            return
+        todo = []
+        seen = set()
+        for item in pairs:
+            try:
+                h, pc = item[0], item[1]
+            except Exception:
+                continue
+            h = _to_text(h).lower()
+            pc = _to_text(pc)
+            if not h or not pc or h in seen:
+                continue
+            seen.add(h)
+            if self._cache_115_file.get(h):
+                continue
+            if self._115_disk_get_url(h):
+                continue
+            mem = self._cache_115_url.get(h)
+            if isinstance(mem, dict) and mem.get("url") \
+                    and time.time() < mem.get("expire", 0):
+                continue
+            todo.append((h, pc))
+            if len(todo) >= cap:
+                break
+        if not todo:
+            return
+
+        def _job():
+            for h, pc in todo:
+                try:
+                    # 详情页带来的 pc 常是“任务级” pickcode，downurl 取不到链；
+                    # 播放时真正的文件级 pc 要经 _115_resolve_task_file 解析。
+                    # 预热照同样逻辑先在后台把文件级 pc 解析出来并取链落缓存，
+                    # 首点就能直接命中，省掉这次目录解析 + downurl。
+                    file_pc = pc
+                    url, ck, err = self._115_resolve_url(file_pc)
+                    if not url:
+                        task = self._115_find_task_safe(h)
+                        if task:
+                            file_pc, _e = self._115_resolve_task_file(task)
+                            if file_pc and file_pc != pc:
+                                url, ck, err = self._115_resolve_url(file_pc)
+                    if not url:
+                        continue
+                    # 只种 _cache_115_file（不种 _cache_115_url）：让首点仍走
+                    # _115_play_pickcode 分支，从而正常触发删除链记账。
+                    self._cache_115_file[h] = file_pc
+                    self._cache_115_task[h] = {"ts": time.time(),
+                                               "state": "done"}
+                    self._115_disk_put(h, pc=file_pc, url=url, ck=ck)
+                except Exception:
+                    continue
+
+        try:
+            threading.Thread(target=_job, daemon=True).start()
+        except Exception:
+            pass
 
     def _115_bridge_serve(self, param):
         """本地桥接：do=niuc115。每跳 ≤~6s，就绪 302→CDN 直链；
@@ -4468,6 +4549,7 @@ class Spider:
             title = title[nm.end():].lstrip(' \t]】)）') or title
         eps = []
         used = set()
+        warm = []
         # 详情页一次性把已离线任务的 pickcode 取出来（任务列表已有缓存），
         # 让播放地址直接带 pickcode：首点只需一次取链，避免播放时才扫任务
         # 列表/列目录（盒子端这一步就要十几秒，正是"第一次转圈"的主因）。
@@ -4510,6 +4592,9 @@ class Spider:
                                % (label, PAN115_FILE_PREFIX, pc, hl))
                 else:
                     eps.append('%s$%s%s' % (label, PAN115_FILE_PREFIX, pc))
+                if hl:
+                    # 已离线集：交给后台预热直链，首点直接命中缓存
+                    warm.append((hl, pc))
             else:
                 # 对齐 javdbui：id 内嵌 title/label/number，播放时先搜网盘再转存
                 payload = {"m": str(it.get('magnet') or '')}
@@ -4523,6 +4608,11 @@ class Spider:
                     json.dumps(payload, ensure_ascii=False).encode('utf-8')
                 ).decode('ascii')
                 eps.append('%s$%s%s' % (label, OFF_PREFIX_115, b64))
+        if warm:
+            try:
+                self.p115._115_prewarm_urls(warm)
+            except Exception:
+                pass
         return eps
 
     def _p115_prewarm_async(self, items):
