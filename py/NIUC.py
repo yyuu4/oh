@@ -2929,8 +2929,9 @@ def build_detail(post):
     vod["vod_lang"] = ""
 
     # 番号（对齐 javdbui info_lines 的番号行）
+    # 允许字母数字混合前缀 + 更长数字：FC2PPV-5019245 等
     number = ""
-    nm = re.match(r'^\[?([A-Za-z]{2,10}[-_ ]?\d{2,5})\]?', title)
+    nm = re.match(r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?', title)
     if nm:
         number = nm.group(1)
 
@@ -3267,7 +3268,16 @@ class Spider:
         return {"class": classes, "filters": {}}
 
     def homeVideoContent(self):
-        return {"list": []}
+        # 首页推荐：接线 home_list()，此前硬编码空导致电视版首页空白
+        if self._home_videos_cache:
+            return {"list": self._home_videos_cache}
+        try:
+            lst = home_list()
+        except Exception:
+            lst = []
+        if lst:
+            self._home_videos_cache = lst
+        return {"list": lst}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         try:
@@ -3300,6 +3310,12 @@ class Spider:
                         arr[0]["vod_content"] = (
                             (content + "\n" + hint).strip())[:1200]
                         arr[0]["vod_desc"] = arr[0]["vod_content"]
+                    # OK影视/FongMi 标题下方简介多读 vod_blurb，提示需同步写入
+                    blurb = _to_text(arr[0].get("vod_blurb") or "")
+                    if hint not in blurb:
+                        arr[0]["vod_blurb"] = (
+                            (blurb + " | " + hint).strip()
+                            if blurb else hint)
             return {"list": arr}
         except Exception:
             return {"list": []}
@@ -3537,7 +3553,8 @@ class Spider:
         file_cache = getattr(self.p115, '_cache_115_file', None) or {}
         title = _to_text((vod or {}).get('vod_name') or '')
         number = ''
-        nm = re.match(r'^\[?([A-Za-z]{2,10}[-_ ]?\d{2,5})\]?', title)
+        # 与 build_detail 同一正则：FC2PPV-5019245 等混合前缀/长数字可提取
+        nm = re.match(r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?', title)
         if nm:
             number = nm.group(1).replace('_', '-')
             # 剥离 title 中已抽出的番号前缀（含 [ABP-123] 形式），
