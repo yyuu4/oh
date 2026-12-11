@@ -158,7 +158,7 @@ PAN115_BRIDGE_PORT = 9978
 PAN115_BRIDGE_HOP_WAIT = 1.2
 PAN115_BRIDGE_MAX_HOPS = 18
 PAN115_FAST_BUDGET = 2.0
-PAN115_FIRST_WAIT = 25.0
+PAN115_FIRST_WAIT = 60.0
 P115_DELAY_DELETE = 0
 P115_KEEP_PREV = 0
 
@@ -464,6 +464,7 @@ class Pan115Spider:
         self.pan115_prewarm_count = 3
         self.pan115_timeout = PAN115_POLL_TIMEOUT
         self.pan115_play_wait = PAN115_PLAY_WAIT
+        self.pan115_first_wait = PAN115_FIRST_WAIT
         self.pan115_find_pages = PAN115_FIND_PAGES
         self.pan115_file_url_ttl = PAN115_FILE_URL_TTL
         self.pan115_file_url_fail_ttl = PAN115_FILE_URL_FAIL_TTL
@@ -551,8 +552,9 @@ class Pan115Spider:
         for _key in ("pan115PlayWait", "pan115FirstWait"):
             if extend.get(_key) is not None:
                 try:
-                    self.pan115_play_wait = max(
-                        0, min(120, int(extend[_key])))
+                    _w = max(0, min(180, int(extend[_key])))
+                    self.pan115_play_wait = _w
+                    self.pan115_first_wait = _w
                 except Exception:
                     pass
                 break
@@ -696,8 +698,9 @@ class Pan115Spider:
                     self._115_pc_hash[pickcode] = info_hash
                 except Exception:
                     pass
-            res = self._115_play_pickcode(pickcode, info_hash)
+            res = self._115_play_pickcode(pickcode, info_hash, remember=False)
             if res.get("url"):
+                self._115_book_async(info_hash, pickcode)
                 return res
             # 直链瞬未就绪：在 App 容忍时间内重试，绝不返回播放器无法跟随的桥接地址
             if info_hash:
@@ -705,8 +708,10 @@ class Pan115Spider:
             deadline = time.time() + PAN115_FIRST_WAIT
             while time.time() < deadline:
                 time.sleep(0.8)
-                res = self._115_play_pickcode(pickcode, info_hash)
+                res = self._115_play_pickcode(pickcode, info_hash,
+                                              remember=False)
                 if res.get("url"):
+                    self._115_book_async(info_hash, pickcode)
                     return res
             return res
         return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -1496,7 +1501,7 @@ class Pan115Spider:
                                      "Referer": "https://115.com/"}}
             if time.time() >= deadline:
                 break
-            time.sleep(0.7)
+            time.sleep(1.0)
         t = self._cache_115_task.get(h)
         if isinstance(t, dict) and t.get("state") == "failed":
             return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -4248,10 +4253,33 @@ class Spider:
             title = title[nm.end():].lstrip(' \t]】)）') or title
         eps = []
         used = set()
+        # 详情页一次性把已离线任务的 pickcode 取出来（任务列表已有缓存），
+        # 让播放地址直接带 pickcode：首点只需一次取链，避免播放时才扫任务
+        # 列表/列目录（盒子端这一步就要十几秒，正是"第一次转圈"的主因）。
+        task_pc = {}
+        try:
+            for t in (self.p115._115_cached_task_list(ttl=60) or []):
+                try:
+                    done, failed, pct, msg, pc_t = self.p115._115_task_detail(t)
+                    if done and pc_t:
+                        hh = _to_text(t.get('info_hash')).lower()
+                        if hh:
+                            task_pc[hh] = pc_t
+                except Exception:
+                    continue
+        except Exception:
+            task_pc = {}
         for it in items:
             label = self._p6_eps_label(it, used)
             hl = str(it.get('hash') or '').lower()
             pc = file_cache.get(hl)
+            if not pc and hl:
+                try:
+                    pc = self.p115._115_disk_get_pc(hl)
+                except Exception:
+                    pc = ''
+            if not pc and hl:
+                pc = task_pc.get(hl) or ''
             if pc:
                 # 把 pickcode -> hash 记下来，播放时才能找回 fid 触发删除
                 try:
