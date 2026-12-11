@@ -1989,15 +1989,73 @@ class Pan115Spider:
         except Exception:
             return False
 
+    def _115_move(self, pid, fid):
+        """把 fid 移动到 pid 目录（对齐 javdbui._offline_move /files/move）。"""
+        if not fid or not pid:
+            return False
+        try:
+            self._115_require()
+            r = self.session.post(
+                "https://webapi.115.com/files/move",
+                data={"pid": pid, "fid[0]": fid},
+                headers=self._115_headers({
+                    "Referer": "https://115.com/",
+                    "Origin": "https://115.com",
+                }),
+                timeout=15)
+            d = _115_json(r.text, {})
+            return bool(d.get("state"))
+        except Exception:
+            return False
+
+    def _115_find_file_loc(self, pickcode):
+        """定位 pickcode 文件当前位置。
+        返回 (fid, name, parent_cid, offline_root_cid)：
+        parent_cid=文件所在文件夹；offline_root_cid=云下载等离线根。
+        已在根目录时 parent_cid==offline_root_cid；找不到返回 ("","","","")。"""
+        pc = _to_text(pickcode)
+        if not pc:
+            return "", "", "", ""
+        try:
+            for root_cid in self._115_offline_cids():
+                items = [x for x in self._115_list_dir(root_cid)
+                         if isinstance(x, dict)]
+                for it in items:
+                    if _to_text(it.get("pc")) == pc:
+                        fid = _to_text(it.get("fid") or it.get("cid"))
+                        name = _to_text(it.get("n") or it.get("name"))
+                        if fid:
+                            return fid, name, root_cid, root_cid
+                for it in items:
+                    if _safe_int(it.get("fc"), -1) != 0:
+                        continue
+                    folder_fid = _to_text(it.get("fid") or it.get("cid"))
+                    if not folder_fid:
+                        continue
+                    for sub in self._115_list_dir(folder_fid):
+                        if not isinstance(sub, dict):
+                            continue
+                        if _to_text(sub.get("pc")) == pc:
+                            fid = _to_text(sub.get("fid") or sub.get("cid"))
+                            name = _to_text(sub.get("n") or sub.get("name"))
+                            if fid:
+                                return fid, name, folder_fid, root_cid
+        except Exception:
+            pass
+        return "", "", "", ""
+
     def _115_tidy_pc(self, pickcode, title="", label="", number=""):
-        """拿到 pickcode 后按 javdbui 规则重命名（番号前置）。失败不影响播放。"""
+        """拿到 pickcode 后按 javdbui 规则重命名（番号前置），
+        并把文件从 BT 任务文件夹移到云下载根目录（对齐 _pull_out_of_task_folder）。
+        失败不影响播放。"""
         if not pickcode or not (number or title):
             return
         try:
-            fid = _to_text(self._115_search_fid.get(pickcode) or "")
-            orig = ""
+            fid, orig, parent_cid, root_cid = self._115_find_file_loc(pickcode)
             if not fid:
-                fid, orig = self._115_fid_of_pc(pickcode)
+                fid = _to_text(self._115_search_fid.get(pickcode) or "")
+                if not fid:
+                    fid, orig = self._115_fid_of_pc(pickcode)
             if not fid:
                 return
             if not orig:
@@ -2008,6 +2066,7 @@ class Pan115Spider:
                         if _to_text(it.get("pc")) == pickcode:
                             orig = _to_text(it.get("n") or it.get("name"))
                             fid = _to_text(it.get("fid") or it.get("cid"))
+                            parent_cid = root_cid = cid
                             break
                     if orig:
                         break
@@ -2016,6 +2075,16 @@ class Pan115Spider:
             new = self._115_new_name(title, orig, label, number)
             if new and new != orig:
                 self._115_rename(fid, new)
+            # 移出 BT 任务文件夹 → 云下载根，使命名单独可见
+            if parent_cid and root_cid and parent_cid != root_cid:
+                if self._115_move(root_cid, fid):
+                    try:
+                        kids = [x for x in self._115_list_dir(parent_cid)
+                                if isinstance(x, dict)]
+                        if not kids:
+                            self._delete_115_file(parent_cid)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -2736,6 +2805,45 @@ def pick_magnets(text):
             out.append(m.rstrip("&"))
     return out
 
+def _p115_magnet_label(idx, vod, magnet=""):
+    """磁力条目显示名，对齐 javdbui._magnet_label：画质/字幕/大小，回退磁力N。
+    NIUC 磁力为裸 btih（无 dn/size 元数据），从标题/简介/备注抽关键词。"""
+    text = " ".join(x for x in (
+        _to_text((vod or {}).get("vod_name") or ""),
+        _to_text((vod or {}).get("vod_content") or ""),
+        _to_text((vod or {}).get("vod_remarks") or ""),
+        _to_text(magnet),
+    ) if x)
+    parts = []
+    # 画质（javdbui 用 hd 标志；NIUC 从文案抽）
+    if re.search(r"2160\s*p|4k|uhd", text, re.I):
+        parts.append("4K")
+    elif re.search(r"1080\s*p|full[\s-]?hd|\bhd\b|高清|蓝光|blu-?ray",
+                   text, re.I):
+        parts.append("高清")
+    elif re.search(r"720\s*p", text, re.I):
+        parts.append("720P")
+    # 中字（javdbui cnsub）
+    if re.search(r"中字|中文|字幕|c-?cn|chinese[\s-]?sub", text, re.I):
+        parts.append("字幕")
+    # 大小：标题常见【24V39.2G】，或 39.2G / 39.2GB 独立出现
+    m = re.search(
+        r"[【\[](?:\d+\s*[Vv]\s*)?(\d+(?:\.\d+)?)\s*([GgMm])(?:[Bb])?[】\]]",
+        text)
+    if not m:
+        m = re.search(r"\b(\d+(?:\.\d+)?)\s*(GB|GiB|MB|MiB)\b", text, re.I)
+    if not m:
+        m = re.search(
+            r"(\d+(?:\.\d+)?)\s*([GgMm])(?:[Bb])?(?![A-Za-z0-9])", text)
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2).upper().replace("IB", "B")
+        if unit.startswith("G"):
+            parts.append("%.2fGB" % val)
+        else:
+            parts.append("%.0fMB" % val)
+    return " ".join(parts) or ("磁力%d" % (idx + 1))
+
 def post_to_vod(post):
     title = clean_text((post.get("title") or {}).get("rendered", ""))
     return {
@@ -2750,16 +2858,49 @@ def build_detail(post):
     body = (post.get("content") or {}).get("rendered", "")
     text = clean_text(body)
     vod = post_to_vod(post)
-    vod["vod_year"] = (post.get("date") or "")[:4]
+    title = _to_text(vod.get("vod_name") or "")
+    date = (post.get("date") or "")
+    vod["vod_year"] = date[:4]
     vod["vod_area"] = "磁力"
     vod["vod_actor"] = ""
     vod["vod_director"] = ""
-    vod["vod_content"] = text[:1200] or vod["vod_name"]
     vod["vod_lang"] = ""
 
-    froms, urls = [], []
+    # 番号（对齐 javdbui info_lines 的番号行）
+    number = ""
+    nm = re.match(r'^\[?([A-Za-z]{2,10}[-_ ]?\d{2,5})\]?', title)
+    if nm:
+        number = nm.group(1)
 
+    size = pick_remarks(post)
+    # pick_remarks 无容量时回退日期/"磁力"，仅容量样式进 info_lines
+    has_size = bool(re.search(r"\d\s*[VvGgTt]", size))
     mags = pick_magnets(body)
+
+    # 结构化简介（对齐 javdbui：info_lines → vod_content / vod_desc）
+    info_lines = []
+    if number:
+        info_lines.append("番号: %s" % number)
+    if date:
+        info_lines.append("发行: %s" % date[:10])
+    if has_size:
+        info_lines.append("大小: %s" % size)
+    if mags:
+        info_lines.append("磁力: %d条" % len(mags))
+    if info_lines:
+        vod["vod_content"] = "\n".join(info_lines)[:1200]
+    else:
+        vod["vod_content"] = text[:1200] or title
+    vod["vod_desc"] = vod["vod_content"]
+
+    # 一行摘要（OK影视标题下方简介多读 vod_blurb，对齐 javdbui）
+    vod["vod_blurb"] = " | ".join([b for b in (
+        number, date[:10],
+        size if has_size else "",
+        ("%d条磁力" % len(mags)) if mags else "",
+    ) if b]) or title
+
+    froms, urls = [], []
     if mags:
         items = ["磁力%d$%s" % (i + 1, m) for i, m in enumerate(mags)]
         froms.append("磁力")
@@ -3104,8 +3245,8 @@ class Spider:
             if not h or h.lower() in seen:
                 continue
             seen.add(h.lower())
-            items.append({"label": "磁力[%s]" % h[:8], "hash": h,
-                "magnet": mg})
+            items.append({"label": _p115_magnet_label(len(items), vod, mg),
+                "hash": h, "magnet": mg})
         if not items:
             return
         lines = []
@@ -3327,6 +3468,10 @@ class Spider:
         nm = re.match(r'^\[?([A-Za-z]{2,10}[-_ ]?\d{2,5})\]?', title)
         if nm:
             number = nm.group(1).replace('_', '-')
+            # 剥离 title 中已抽出的番号前缀（含 [ABP-123] 形式），
+            # 避免 _115_new_name 番号前置时双写（javdbui 的 number 来自
+            # API 字段与 title 独立，无此问题；NIUC 从 title 抽取需自剥）。
+            title = title[nm.end():].lstrip(' \t]】)）') or title
         eps = []
         used = set()
         for it in items:
