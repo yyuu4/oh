@@ -381,14 +381,18 @@ def _115_scan_url(text):
         text = str(text or "")
     except Exception:
         return ""
-    best = ""
+    # 只认视频直链：错误页/HTML 里的 png/css/js 等绝不能当播放地址
+    # （405 阿里云错误页背景图曾被当成直链返回 → 播放器播图片）
+    bad_host = ("errors.aliyun.com", "g.alicdn.com", "alicdn.com",
+                ".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".js",
+                ".woff", ".ico", "error")
     for u in re.findall(r"https?://[^\s\"'<>\\)]+", text):
         low = u.lower()
         if low.endswith(VIDEO_EXTS) or ".m3u8" in low:
+            if any(b in low for b in bad_host):
+                continue
             return u
-        if not best:
-            best = u
-    return best
+    return ""
 
 def _115_set_cookie_text(set_cookie):
     if not set_cookie:
@@ -1413,6 +1417,17 @@ class Pan115Spider:
             "Origin": "https://115.com",
         }
         r = self.session.post(url, data=body, headers=headers, timeout=20)
+        # 405/HTML 错误页（阿里云风控）不能当成功：先看状态与类型
+        ctype = _to_text(r.headers.get("Content-Type") or "").lower()
+        status = getattr(r, "status_code", 0) or 0
+        if status != 200 or "json" not in ctype:
+            if status == 405 or "html" in ctype:
+                return "", self.cookie, (
+                    "115接口被拦截(HTTP %s)，请稍后重试" % status)
+            # 非 JSON 也别把正文里的杂链接当直链
+            if "json" not in ctype and not _to_text(r.text or "").lstrip()[:1] in ("{", "["):
+                return "", self.cookie, (
+                    "115取链响应异常(HTTP %s, %s)" % (status, ctype[:40]))
         decoded = None
         try:
             decoded = _115_decode_downurl_response(r.text)
