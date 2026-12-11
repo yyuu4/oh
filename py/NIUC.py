@@ -1286,16 +1286,28 @@ class Pan115Spider:
         res = self._115_play_pickcode(pick_code, info_hash)
         if res.get("url"):
             return res
+        msg0 = _to_text(res.get("msg"))
+        # 离线刚完成时 downurl 可能未就绪：同一次点击内短重试，
+        # 否则首点必败、第二次才播（典型二次点击根因）。
+        dead = any(k in msg0 for k in ("失效", "不存在",
+                                       "已删除", "未找到"))
+        if not dead:
+            for _ in range(3):
+                time.sleep(1)
+                res = self._115_play_pickcode(pick_code, info_hash)
+                if res.get("url"):
+                    return res
+            msg0 = _to_text(res.get("msg"))
+            dead = any(k in msg0 for k in ("失效", "不存在",
+                                           "已删除", "未找到"))
         # 取链瞬败：先试盘上其它可播文件，避免直接删任务重提
         alt = self._115_recover_playable(
             info_hash, magnet, title, label, number,
             exclude_pc=pick_code)
         if alt:
             return alt
-        msg = _to_text(res.get("msg"))
         # 「提取码」多为瞬时 API 错误，不触发删任务
-        if not any(k in msg for k in ("失效", "不存在",
-                                      "已删除", "未找到")):
+        if not dead:
             return res
         return self._115_redo_offline(info_hash, magnet)
 
@@ -2204,6 +2216,13 @@ class Pan115Spider:
                         continue
                     self._115_tidy_pc(pc_s, title, label, number)
                     res = self._115_play_pickcode(pc_s, info_hash)
+                    if not res.get("url"):
+                        # 搜到文件但取链瞬败：同点击短重试，避免首点白搜
+                        for _ in range(2):
+                            time.sleep(1)
+                            res = self._115_play_pickcode(pc_s, info_hash)
+                            if res.get("url"):
+                                break
                     if res.get("url"):
                         # 成功才写缓存：失败不污染 _cache_115_file/task，
                         # 并继续试下一个关键词（原 break 导致首点失败）
@@ -2216,6 +2235,8 @@ class Pan115Spider:
                         self._cache_115_task[info_hash] = {
                             "ts": time.time(), "state": "done"}
                         return res
+                    # 取链持续失败：记下 last_name，后续任务/磁盘兜底仍可用
+                    self._115_last_name[info_hash] = kw
             except Exception:
                 pass
 
@@ -2235,6 +2256,18 @@ class Pan115Spider:
                     "msg": "115离线任务失败: %s" % msg}
         if task and not failed:
             pick_code, err = self._115_resolve_task_file(task)
+            if not pick_code and done:
+                # 任务已完成但文件未入库：短等重试 resolve/搜盘，
+                # 避免误 redo 删任务导致首点失败
+                for _ in range(3):
+                    time.sleep(1)
+                    pick_code, err = self._115_resolve_task_file(task)
+                    if pick_code:
+                        break
+                    alt0 = self._115_recover_playable(
+                        info_hash, magnet, title, label, number)
+                    if alt0:
+                        return alt0
             if pick_code:
                 self._cache_115_file[info_hash] = pick_code
                 self._cache_115_task[info_hash] = {
@@ -2243,7 +2276,12 @@ class Pan115Spider:
                     pick_code, info_hash, magnet, title, label, number)
                 if res.get("url"):
                     self._115_offline_ok[info_hash] = True
-                return res
+                    return res
+                # 取链仍失败：不直接首点判死，继续走等待/提交兜底
+                if not done:
+                    pass
+                else:
+                    return res
             if done:
                 # 磁盘可能仍有可播文件，先兜底搜盘，避免误删任务重提
                 alt = self._115_recover_playable(
