@@ -614,8 +614,8 @@ class Pan115Spider:
         if vid.startswith(PAN115_FILE_PREFIX):
             return {"list": [{
                 "vod_id": vid, "vod_name": "115文件", "vod_pic": VIDEO_PIC,
-                "vod_content": "115盘文件",
-                "vod_play_from": "115盘",
+                "vod_content": "115网盘文件",
+                "vod_play_from": "115网盘",
                 "vod_play_url": "115文件$%s" % vid,
             }]}
         return {"list": []}
@@ -2140,19 +2140,20 @@ class Pan115Spider:
                     pc_s, err_s = self._115_pick_from_search(kw)
                     if not pc_s:
                         continue
-                    sf = _to_text(self._115_search_fid.get(pc_s) or "")
-                    if sf:
-                        self._115_last_fid[info_hash] = sf
-                        self._115_disk_put(info_hash, fid=sf, name=kw)
-                    self._115_last_name[info_hash] = kw
-                    self._cache_115_file[info_hash] = pc_s
-                    self._cache_115_task[info_hash] = {
-                        "ts": time.time(), "state": "done"}
                     self._115_tidy_pc(pc_s, title, label, number)
                     res = self._115_play_pickcode(pc_s, info_hash)
                     if res.get("url"):
+                        # 成功才写缓存：失败不污染 _cache_115_file/task，
+                        # 并继续试下一个关键词（原 break 导致首点失败）
+                        sf = _to_text(self._115_search_fid.get(pc_s) or "")
+                        if sf:
+                            self._115_last_fid[info_hash] = sf
+                            self._115_disk_put(info_hash, fid=sf, name=kw)
+                        self._115_last_name[info_hash] = kw
+                        self._cache_115_file[info_hash] = pc_s
+                        self._cache_115_task[info_hash] = {
+                            "ts": time.time(), "state": "done"}
                         return res
-                    break
             except Exception:
                 pass
 
@@ -2861,7 +2862,7 @@ def build_detail(post):
     title = _to_text(vod.get("vod_name") or "")
     date = (post.get("date") or "")
     vod["vod_year"] = date[:4]
-    vod["vod_area"] = "磁力"
+    vod["vod_area"] = ""
     vod["vod_actor"] = ""
     vod["vod_director"] = ""
     vod["vod_lang"] = ""
@@ -3228,6 +3229,16 @@ class Spider:
             arr = detail_data(vid)
             if arr:
                 self._attach_pans(arr[0])
+                # 对齐 javdbui info_lines：开启 115 离线时简介追加提示
+                p115 = getattr(self, "p115", None)
+                if p115 is not None and getattr(
+                        p115, "enable_offline_115", False):
+                    hint = "115离线：提交到115云端，完成后自动直连播放"
+                    content = _to_text(arr[0].get("vod_content") or "")
+                    if hint not in content:
+                        arr[0]["vod_content"] = (
+                            (content + "\n" + hint).strip())[:1200]
+                        arr[0]["vod_desc"] = arr[0]["vod_content"]
             return {"list": arr}
         except Exception:
             return {"list": []}
@@ -3259,7 +3270,7 @@ class Spider:
             except Exception:
                 eps = []
             if eps:
-                lines.append(("115盘", eps))
+                lines.append(("115网盘", eps))
         if not lines:
             return
         froms = [x for x in (vod.get("vod_play_from") or "").split("$$$") if x]
@@ -3268,7 +3279,7 @@ class Spider:
         vod["vod_play_from"] = "$$$".join(names + froms)
         vod["vod_play_url"] = "$$$".join(
             ["#".join(eps) for _, eps in lines] + urls)
-        if "115盘" in names:
+        if "115网盘" in names:
             self._p115_prewarm_async(items)
 
     def searchContent(self, key, quick=False, pg="1"):
