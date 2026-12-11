@@ -2287,15 +2287,123 @@ class Pan115Spider:
         lst = data.get("data") if isinstance(data.get("data"), list) else []
         return {"list": lst, "count": _safe_int(data.get("count"), len(lst))}
 
+    def _115_pick_from_disk(self, key):
+        """搜盘 911/空结果时的目录遍历兜底：按番号找已命名视频。"""
+        key = _to_text(key or "").strip()
+        if not key:
+            return "", "任务名称为空"
+        key_low = key.lower()
+        is_code = bool(re.match(
+            r"^[A-Za-z]{2,12}[-_]?\d{2,8}$", key))
+
+        def _match(name):
+            n = _to_text(name or "")
+            if not n:
+                return False
+            nl = n.lower()
+            if is_code:
+                return bool(re.match(
+                    r"^%s(?:[-_\s]|$)" % re.escape(key_low), nl)) \
+                    or key_low in nl
+            return key_low in nl
+
+        found = []
+
+        def _walk(cid, depth):
+            if depth > 4 or not cid or len(found) >= 8:
+                return
+            try:
+                items = self._115_list_dir(cid)
+            except Exception:
+                return
+            if not isinstance(items, list):
+                return
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    fc = _safe_int(it.get("fc"), -1)
+                    fid = _to_text(
+                        it.get("fid") or it.get("cid") or "")
+                    name = _to_text(
+                        it.get("n") or it.get("name") or "")
+                    pc = _to_text(
+                        it.get("pc") or it.get("pick_code") or "")
+                    if fc == 0:
+                        if name and name not in (
+                                "云下载", "最近接收",
+                                "alist-tvbox-offline",
+                                "alist-tvbox-temp"):
+                            _walk(fid, depth + 1)
+                        continue
+                    if (fc == 1 and fid and pc and _match(name)
+                            and self.isVideoFormat(name)):
+                        if not any(k in name.lower()
+                                   for k in PAN115_SKIP_KEYWORDS):
+                            found.append({
+                                "name": name, "pc": pc, "fid": fid,
+                                "size": _safe_int(
+                                    it.get("s") or it.get("size"))})
+                except Exception:
+                    continue
+
+        roots = []
+        try:
+            cr = self._115_cloud_root()
+            if cr:
+                roots.append(cr)
+        except Exception:
+            pass
+        try:
+            roots.extend(self._115_offline_cids())
+        except Exception:
+            pass
+        # noname/look 挂 root 下、不在 offline_cids，须扫 root 子目录
+        try:
+            for it in self._115_list_dir("0"):
+                if not isinstance(it, dict):
+                    continue
+                if _safe_int(it.get("fc"), -1) != 0:
+                    continue
+                cid = _to_text(it.get("fid") or it.get("cid") or "")
+                name = _to_text(it.get("n") or it.get("name") or "")
+                if cid and name not in (
+                        "云下载", "最近接收",
+                        "alist-tvbox-offline", "alist-tvbox-temp"):
+                    roots.append(cid)
+        except Exception:
+            pass
+
+        seen = set()
+        for cid in roots:
+            if cid and cid not in seen:
+                seen.add(cid)
+                _walk(cid, 0)
+
+        if not found:
+            return "", "网盘中未找到视频文件"
+        exact = [c for c in found if key_low in c["name"].lower()]
+        if exact:
+            found = exact
+        found.sort(key=lambda c: c.get("size") or 0, reverse=True)
+        try:
+            if found[0].get("fid"):
+                self._115_search_fid[found[0]["pc"]] = found[0]["fid"]
+        except Exception:
+            pass
+        return found[0]["pc"], ""
+
     def _115_pick_from_search(self, keyword):
         key = _to_text(keyword)
         if not key:
             return "", "任务名称为空"
+        rows = []
+        search_err = ""
         try:
             data = self._115_search(key)
+            rows = data.get("list") or []
         except Exception as e:
-            return "", "搜索失败: %s" % e
-        rows = data.get("list") or []
+            search_err = "搜索失败: %s" % e
         vids = []
         for it in rows:
             try:
@@ -2314,7 +2422,14 @@ class Pan115Spider:
             except Exception:
                 continue
         if not vids:
-            return "", "网盘中未找到视频文件"
+            # search 911/空：目录遍历兜底（/files 比 /files/search 更稳）
+            try:
+                pc_d, err_d = self._115_pick_from_disk(key)
+                if pc_d:
+                    return pc_d, ""
+            except Exception:
+                pass
+            return "", search_err or "网盘中未找到视频文件"
         filtered = [c for c in vids
                     if not any(k in c["name"].lower()
                                for k in PAN115_SKIP_KEYWORDS)]
@@ -2993,6 +3108,9 @@ class Pan115Spider:
                     name = orig
         elif orig == title or orig.startswith(title + "_"):
             name = orig
+        elif number and _to_text(orig).startswith(number):
+            # 盘上已按「番号_…」命名，禁止再拼 title 造成双前缀
+            name = orig
         else:
             name = "%s_%s" % (title, orig)
         # 番号前置（ABF-390_xxx）；已带该番号则不重复加
@@ -3110,48 +3228,153 @@ class Pan115Spider:
     def _115_tidy_pc(self, pickcode, title="", label="", number=""):
         """拿到 pickcode 后按 javdbui 规则重命名（番号前置），
         并把文件从 BT 任务文件夹移到云下载根目录（对齐 _pull_out_of_task_folder）。
-        失败不影响播放。"""
-        if not pickcode or not (number or title):
+        失败不影响播放。无论 find/ren 是否成功，最后都强制按番号 sweep。"""
+        if not (number or title):
             return
         try:
-            fid, orig, parent_cid, root_cid = self._115_find_file_loc(pickcode)
-            if not fid:
-                fid = _to_text(self._115_search_fid.get(pickcode) or "")
+            if pickcode:
+                fid, orig, parent_cid, root_cid = self._115_find_file_loc(
+                    pickcode)
                 if not fid:
-                    fid, orig = self._115_fid_of_pc(pickcode)
-            if not fid:
-                return
-            if not orig:
-                for cid in self._115_offline_cids():
-                    for it in self._115_list_dir(cid):
-                        if not isinstance(it, dict):
-                            continue
-                        if _to_text(it.get("pc")) == pickcode:
-                            orig = _to_text(it.get("n") or it.get("name"))
-                            fid = _to_text(it.get("fid") or it.get("cid"))
-                            parent_cid = root_cid = cid
+                    fid = _to_text(self._115_search_fid.get(pickcode) or "")
+                    if not fid:
+                        fid, orig = self._115_fid_of_pc(pickcode)
+                if fid and not orig:
+                    for cid in self._115_offline_cids():
+                        for it in self._115_list_dir(cid):
+                            if not isinstance(it, dict):
+                                continue
+                            if _to_text(it.get("pc")) == pickcode:
+                                orig = _to_text(
+                                    it.get("n") or it.get("name"))
+                                fid = _to_text(
+                                    it.get("fid") or it.get("cid"))
+                                parent_cid = root_cid = cid
+                                break
+                        if orig:
                             break
-                    if orig:
-                        break
-            if not orig:
-                return
-            new = self._115_new_name(title, orig, label, number)
-            if new and new != orig:
-                self._115_rename(fid, new)
-            # 移出 BT 任务文件夹 → 云下载根，使命名单独可见
-            # 目标恒为云下载根（不是 find 返回的任意 root）
-            cloud = self._115_cloud_root()
-            if parent_cid and parent_cid != cloud:
-                if self._115_move(cloud, fid):
-                    try:
-                        kids = [x for x in self._115_list_dir(parent_cid)
-                                if isinstance(x, dict)]
-                        if not kids:
-                            self._delete_115_file(parent_cid)
-                    except Exception:
-                        pass
+                if fid and orig:
+                    new = self._115_new_name(title, orig, label, number)
+                    if new and new != orig:
+                        self._115_rename(fid, new)
+                    # 移出 BT 任务文件夹 → 云下载根，使命名单独可见
+                    # 目标恒为云下载根（不是 find 返回的任意 root）
+                    cloud = self._115_cloud_root()
+                    if parent_cid and parent_cid != cloud:
+                        if self._115_move(cloud, fid):
+                            try:
+                                kids = [
+                                    x for x in self._115_list_dir(parent_cid)
+                                    if isinstance(x, dict)]
+                                if not kids:
+                                    self._delete_115_file(parent_cid)
+                            except Exception:
+                                pass
         except Exception:
             pass
+        # 按番号清扫：find/fid 失败也要搬；任务列表清空后 monitor 不会再补
+        try:
+            self._115_tidy_sweep(number or title, "")
+        except Exception:
+            pass
+
+    def _115_tidy_sweep(self, key, cloud=""):
+        """把 key（番号/标题）命中的、仍不在云下载根的视频文件移过去。"""
+        key = _to_text(key or "").strip()
+        if not key:
+            return
+        cloud = _to_text(cloud or "") or self._115_cloud_root()
+        if not cloud:
+            return
+        key_low = key.lower()
+        # 番号形态用「前缀匹配」，避免 ABF-376 误伤 ABF-3760
+        is_code = bool(re.match(
+            r"^[A-Za-z]{2,12}[-_]?\d{2,8}$", key))
+
+        def _match(name):
+            n = _to_text(name or "")
+            if not n:
+                return False
+            nl = n.lower()
+            if is_code:
+                return bool(re.match(
+                    r"^%s(?:[-_\s]|$)" % re.escape(key_low), nl)) \
+                    or key_low in nl
+            return key_low in nl
+
+        seen = set()
+
+        def _walk(cid, depth):
+            if depth > 4 or not cid or cid in seen:
+                return
+            seen.add(cid)
+            try:
+                items = self._115_list_dir(cid)
+            except Exception:
+                return
+            if not isinstance(items, list):
+                return
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                try:
+                    fc = _safe_int(it.get("fc"), -1)
+                    fid = _to_text(it.get("fid") or it.get("cid") or "")
+                    name = _to_text(it.get("n") or it.get("name") or "")
+                    if fc == 0:
+                        # 任务夹/子目录继续下钻（look/noname 这类）
+                        # 云下载本身不再下钻（目标目录）
+                        if fid == cloud:
+                            continue
+                        if name and name not in (
+                                "云下载", "最近接收", "alist-tvbox-offline",
+                                "alist-tvbox-temp"):
+                            _walk(fid, depth + 1)
+                        continue
+                    if fc != 1 or not fid or not _match(name):
+                        continue
+                    if not self.isVideoFormat(name):
+                        continue
+                    if not self._115_move(cloud, fid):
+                        continue
+                    # 源目录空了则删掉任务夹
+                    try:
+                        kids = [x for x in self._115_list_dir(cid)
+                                if isinstance(x, dict)]
+                        if not kids and cid != cloud:
+                            self._delete_115_file(cid)
+                    except Exception:
+                        pass
+                except Exception:
+                    continue
+
+        # ① 搜盘：全局按 key 找视频 fid（不依赖目录树，最稳）
+        try:
+            data = self._115_search(key)
+            for it in (data.get("list") or []):
+                if not isinstance(it, dict):
+                    continue
+                if _safe_int(it.get("fc"), 0) != 1:
+                    continue
+                name = _to_text(it.get("n") or it.get("name") or "")
+                fid = _to_text(it.get("fid") or it.get("cid") or "")
+                if not fid or not _match(name):
+                    continue
+                if not self.isVideoFormat(name):
+                    continue
+                try:
+                    self._115_move(cloud, fid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # ② 根目录 "0" 下钻：noname/look 等直接挂在根下的任务夹
+        #    （不在 _115_offline_cids() 里，只走离线根会漏）
+        _walk("0", 0)
+        # ③ 离线根本身
+        for root in self._115_offline_cids():
+            if root and root != cloud:
+                _walk(root, 0)
 
     def _submit_offline_115(self, magnet, title="", label="", number=""):
         title = _to_text(title)
@@ -3964,6 +4187,26 @@ def post_to_vod(post):
         "vod_time": (post.get("date") or "").replace("T", " "),
     }
 
+def extract_vod_number(text):
+    """从标题提取番号：开头 / 【】（） / 全文词边界，避免仅锚定开头漏提。"""
+    text = _to_text(text or "")
+    if not text:
+        return ""
+    m = re.match(r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?', text)
+    if m:
+        return m.group(1).replace("_", "-")
+    m = re.search(
+        r'[【\[（(]\s*([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\s*[】\]）)]',
+        text)
+    if m:
+        return m.group(1).replace("_", "-")
+    m = re.search(
+        r'(?<![A-Za-z0-9])([A-Za-z]{2,15}[-_]?\d{2,8})(?![A-Za-z0-9])',
+        text)
+    if m:
+        return m.group(1).replace("_", "-")
+    return ""
+
 def build_detail(post):
     body = (post.get("content") or {}).get("rendered", "")
     text = clean_text(body)
@@ -3978,10 +4221,7 @@ def build_detail(post):
 
     # 番号（对齐 javdbui info_lines 的番号行）
     # 允许字母数字混合前缀 + 更长数字：FC2PPV-5019245 等
-    number = ""
-    nm = re.match(r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?', title)
-    if nm:
-        number = nm.group(1)
+    number = extract_vod_number(title)
 
     size = pick_remarks(post)
     # pick_remarks 无容量时回退日期/"磁力"，仅容量样式进 info_lines
@@ -4391,11 +4631,7 @@ class Spider:
                         try:
                             vod_name = _to_text(
                                 arr[0].get("vod_name") or "")
-                            nm2 = re.match(
-                                r'^\[?([A-Za-z][A-Za-z0-9]{1,15}'
-                                r'[-_ ]?\d{2,8})\]?', vod_name)
-                            kw = (nm2.group(1).replace("_", "-")
-                                  if nm2 else vod_name)
+                            kw = extract_vod_number(vod_name) or vod_name
                             if kw:
                                 pc_s, _e2 = p115._115_pick_from_search(kw)
                                 if pc_s:
@@ -4410,21 +4646,39 @@ class Spider:
                                                 pc=pc_s, ok=True)
                                         except Exception:
                                             pass
+                                    # 搜到已命名文件：首开即补 tidy，
+                                    # 移出任务夹 → 云下载根单独可见
+                                    # （任务列表已清空时 monitor/_115_eps
+                                    #  都不会触发 tidy，只能在搜盘命中处补）
+                                    try:
+                                        p115._115_tidy_async(
+                                            pc_s, vod_name, "", kw)
+                                    except Exception:
+                                        pass
                         except Exception:
                             pass
                     if hit:
                         succ = "115已离线成功"
+                        # 成功句置顶：vod_content 常被 [:1200] 截断，
+                        # 追加在尾部会被砍掉；remarks 是 OK影视标题下
+                        # 小字实际展示字段，必须一并写入。
                         c2 = _to_text(arr[0].get("vod_content") or "")
                         if succ not in c2:
                             arr[0]["vod_content"] = (
-                                (c2 + "\n" + succ).strip()
+                                (succ + "\n" + c2).strip()
                             )[:1200]
                             arr[0]["vod_desc"] = arr[0]["vod_content"]
                         b2 = _to_text(arr[0].get("vod_blurb") or "")
                         if succ not in b2:
                             arr[0]["vod_blurb"] = (
-                                (b2 + " | " + succ).strip()
+                                (succ + " | " + b2).strip()
                                 if b2 else succ
+                            )
+                        r2 = _to_text(arr[0].get("vod_remarks") or "")
+                        if succ not in r2:
+                            arr[0]["vod_remarks"] = (
+                                (succ + " | " + r2).strip()
+                                if r2 else succ
                             )
             return {"list": arr}
         except Exception:
@@ -4681,15 +4935,15 @@ class Spider:
             return []
         file_cache = getattr(self.p115, '_cache_115_file', None) or {}
         title = _to_text((vod or {}).get('vod_name') or '')
-        number = ''
-        # 与 build_detail 同一正则：FC2PPV-5019245 等混合前缀/长数字可提取
-        nm = re.match(r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?', title)
-        if nm:
-            number = nm.group(1).replace('_', '-')
-            # 剥离 title 中已抽出的番号前缀（含 [ABP-123] 形式），
+        # 与 build_detail/detailContent 同一提取：【ABF-376】/正文中的番号也能提
+        number = extract_vod_number(title)
+        if number:
+            # 剥离 title 中已抽出的番号前缀（含 [ABP-123] / 【ABF-376】形式），
             # 避免 _115_new_name 番号前置时双写（javdbui 的 number 来自
             # API 字段与 title 独立，无此问题；NIUC 从 title 抽取需自剥）。
-            title = title[nm.end():].lstrip(' \t]】)）') or title
+            title = re.sub(
+                r'^[\[【(（]?\s*%s\s*[\]】)）]?' % re.escape(number),
+                '', title, count=1, flags=re.I).strip(' \t-–—|_') or title
         eps = []
         used = set()
         warm = []
@@ -4723,12 +4977,7 @@ class Spider:
                                 tname = _to_text(t.get('name') or '')
                                 tnum = number
                                 if not tnum and tname:
-                                    nm_t = re.match(
-                                        r'^\[?([A-Za][A-Za0-9]{1,15}'
-                                        r'[-_ ]?\d{2,8})\]?', tname)
-                                    if nm_t:
-                                        tnum = nm_t.group(1).replace(
-                                            '_', '-')
+                                    tnum = extract_vod_number(tname)
                                 if tname or tnum:
                                     self.p115._115_tidy_async(
                                         pc_t, tname, '', tnum)
@@ -4738,6 +4987,35 @@ class Spider:
                     continue
         except Exception:
             task_pc = {}
+        # 搜盘兜底：任务列表已清空、内存/磁盘无 hash→pc 时，
+        # 按番号在网盘找已命名视频 → 补 tidy 移到云下载根；
+        # 单集时直接挂 pan115f，首开简介也能靠 pan115f 命中。
+        search_pc = ''
+        if number and not any(
+                (file_cache.get(str(it.get('hash') or '').lower())
+                 or (self.p115._115_disk_get_pc(
+                     str(it.get('hash') or '').lower())
+                     if it.get('hash') else '')
+                 or task_pc.get(str(it.get('hash') or '').lower()))
+                for it in items):
+            try:
+                search_pc, _se = self.p115._115_pick_from_search(number)
+            except Exception:
+                search_pc = ''
+        if search_pc:
+            try:
+                self.p115._115_tidy_async(search_pc, title, '', number)
+            except Exception:
+                pass
+            if len(items) == 1:
+                try:
+                    hh0 = str(items[0].get('hash') or '').lower()
+                    if hh0:
+                        self.p115._115_offline_ok[hh0] = True
+                        self.p115._115_disk_put(
+                            hh0, pc=search_pc, ok=True)
+                except Exception:
+                    pass
         for it in items:
             hl = str(it.get('hash') or '').lower()
             pc = file_cache.get(hl)
@@ -4748,6 +5026,8 @@ class Spider:
                     pc = ''
             if not pc and hl:
                 pc = task_pc.get(hl) or ''
+            if not pc and search_pc and len(items) == 1:
+                pc = search_pc
             if pc and hl:
                 # 命中可播 pc 即记成功（与 monitor/播放路径对齐）
                 try:
