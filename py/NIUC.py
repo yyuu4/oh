@@ -4243,46 +4243,33 @@ class Spider:
             arr = detail_data(vid)
             if arr:
                 self._attach_pans(arr[0])
-                # 对齐 javdbui info_lines：开启 115 离线时简介追加提示
+                # 离线成功只写简介（vod_blurb/content），不进播放 msg。
+                # 判定双通道：本会话 offline_ok，或 play_url 已挂 pan115f
+                # （_attach_pans 命中磁盘 pc，重启/先前已离线也应显示）。
                 p115 = getattr(self, "p115", None)
                 if p115 is not None and getattr(
                         p115, "enable_offline_115", False):
-                    hint = "115离线：提交到115云端，完成后自动直连播放"
-                    content = _to_text(arr[0].get("vod_content") or "")
-                    if hint not in content:
-                        arr[0]["vod_content"] = (
-                            (content + "\n" + hint).strip())[:1200]
-                        arr[0]["vod_desc"] = arr[0]["vod_content"]
-                    # OK影视/FongMi 标题下方简介多读 vod_blurb，提示需同步写入
-                    blurb = _to_text(arr[0].get("vod_blurb") or "")
-                    if hint not in blurb:
-                        arr[0]["vod_blurb"] = (
-                            (blurb + " | " + hint).strip()
-                            if blurb else hint)
-                    # 离线成功只写简介（vod_blurb/content），不进播放 msg
+                    play_url = _to_text(arr[0].get("vod_play_url") or "")
                     ok_map = getattr(p115, "_115_offline_ok", None) or {}
-                    if ok_map:
-                        play_url = _to_text(arr[0].get("vod_play_url") or "")
-                        hit = any(
-                            m.group(1).lower() in ok_map
-                            for m in re.finditer(
-                                r"btih:([A-Za-z0-9]+)", play_url, re.I)
-                        )
-                        if hit:
-                            succ = "115已离线成功"
-                            # 读当前字段，避免覆盖刚写入的离线提示
-                            c2 = _to_text(arr[0].get("vod_content") or "")
-                            if succ not in c2:
-                                arr[0]["vod_content"] = (
-                                    (c2 + "\n" + succ).strip()
-                                )[:1200]
-                                arr[0]["vod_desc"] = arr[0]["vod_content"]
-                            b2 = _to_text(arr[0].get("vod_blurb") or "")
-                            if succ not in b2:
-                                arr[0]["vod_blurb"] = (
-                                    (b2 + " | " + succ).strip()
-                                    if b2 else succ
-                                )
+                    hit = ("pan115f:" in play_url) or any(
+                        m.group(1).lower() in ok_map
+                        for m in re.finditer(
+                            r"btih:([A-Za-z0-9]+)", play_url, re.I)
+                    )
+                    if hit:
+                        succ = "115已离线成功"
+                        c2 = _to_text(arr[0].get("vod_content") or "")
+                        if succ not in c2:
+                            arr[0]["vod_content"] = (
+                                (c2 + "\n" + succ).strip()
+                            )[:1200]
+                            arr[0]["vod_desc"] = arr[0]["vod_content"]
+                        b2 = _to_text(arr[0].get("vod_blurb") or "")
+                        if succ not in b2:
+                            arr[0]["vod_blurb"] = (
+                                (b2 + " | " + succ).strip()
+                                if b2 else succ
+                            )
             return {"list": arr}
         except Exception:
             return {"list": []}
@@ -4567,7 +4554,6 @@ class Spider:
         except Exception:
             task_pc = {}
         for it in items:
-            label = self._p6_eps_label(it, used)
             hl = str(it.get('hash') or '').lower()
             pc = file_cache.get(hl)
             if not pc and hl:
@@ -4577,6 +4563,23 @@ class Spider:
                     pc = ''
             if not pc and hl:
                 pc = task_pc.get(hl) or ''
+            # 已命名文件：label 改用磁盘真实文件名，单独显示
+            # （磁盘 n 按 hash；_115_pc_name 按 pickcode 兜底）
+            fname = ''
+            if pc:
+                try:
+                    fname = _to_text(
+                        (self.p115._115_disk_data.get("n") or {}).get(hl))
+                    if not fname:
+                        fname = _to_text(
+                            self.p115._115_pc_name.get(str(pc)) or '')
+                except Exception:
+                    fname = ''
+            if pc and fname:
+                label = self._p6_eps_label(
+                    {"label": fname, "hash": hl}, used)
+            else:
+                label = self._p6_eps_label(it, used)
             if pc:
                 # 把 pickcode -> hash 记下来，播放时才能找回 fid 触发删除
                 try:
