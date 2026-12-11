@@ -960,7 +960,7 @@ class Pan115Spider:
                     "show_dir": 1, "limit": 200, "type": 0,
                     "format": "json",
                 },
-                headers=self._115_headers({"Referer": "https://115.com/"}),
+                headers=self._115_headers(dict(_PAN115_FILES_HEADERS)),
                 timeout=20)
             d = _115_json(r.text, {})
             arr = d.get("data") if isinstance(d.get("data"), list) else []
@@ -1229,12 +1229,65 @@ class Pan115Spider:
         return {"parse": 0, "jx": 0, "url": "", "header": {},
                 "msg": "115文件已失效，正在重新离线，请稍后再点一次播放"}
 
-    def _115_play_or_reoffline(self, pick_code, info_hash, magnet):
+    def _115_recover_playable(self, info_hash, magnet, title="",
+                              label="", number="", exclude_pc=""):
+        """redo 前兜底：按关键词搜盘/列目录找可播文件，避免误删任务重提。"""
+        hints = []
+        for kw in (number, title, label,
+                   self._115_last_name.get(info_hash),
+                   self._115_magnet_name(magnet)):
+            kw = _to_text(kw)
+            if kw and kw not in hints:
+                hints.append(kw)
+        for kw in hints:
+            try:
+                pc_s, _err = self._115_pick_from_search(kw)
+                if pc_s and pc_s != exclude_pc:
+                    self._115_tidy_pc(pc_s, title, label, number)
+                    res = self._115_play_pickcode(pc_s, info_hash)
+                    if res.get("url"):
+                        sf = _to_text(self._115_search_fid.get(pc_s) or "")
+                        if sf:
+                            self._115_last_fid[info_hash] = sf
+                            self._115_disk_put(info_hash, fid=sf, name=kw)
+                        self._115_last_name[info_hash] = kw
+                        self._cache_115_file[info_hash] = pc_s
+                        self._cache_115_task[info_hash] = {
+                            "ts": time.time(), "state": "done"}
+                        return res
+            except Exception:
+                pass
+            try:
+                for cid in self._115_offline_cids():
+                    for pc, dfid, dn in self._115_find_video_on_disk(kw, cid):
+                        if not pc or pc == exclude_pc:
+                            continue
+                        res = self._115_play_pickcode(pc, info_hash)
+                        if res.get("url"):
+                            self._115_last_fid[info_hash] = dfid
+                            self._115_last_name[info_hash] = dn or kw
+                            self._cache_115_file[info_hash] = pc
+                            self._cache_115_task[info_hash] = {
+                                "ts": time.time(), "state": "done"}
+                            return res
+            except Exception:
+                pass
+        return None
+
+    def _115_play_or_reoffline(self, pick_code, info_hash, magnet,
+                               title="", label="", number=""):
         res = self._115_play_pickcode(pick_code, info_hash)
         if res.get("url"):
             return res
+        # 取链瞬败：先试盘上其它可播文件，避免直接删任务重提
+        alt = self._115_recover_playable(
+            info_hash, magnet, title, label, number,
+            exclude_pc=pick_code)
+        if alt:
+            return alt
         msg = _to_text(res.get("msg"))
-        if not any(k in msg for k in ("提取码", "失效", "不存在",
+        # 「提取码」多为瞬时 API 错误，不触发删任务
+        if not any(k in msg for k in ("失效", "不存在",
                                       "已删除", "未找到")):
             return res
         return self._115_redo_offline(info_hash, magnet)
@@ -2127,11 +2180,13 @@ class Pan115Spider:
                 return res
             self._115_disk_drop_pc(info_hash)
 
-        # 对齐 javdbui：有 title/label/number 时先搜网盘（不看离线任务状态）
-        if title or label or number:
+        # 对齐 javdbui：有 title/label/number 时先搜网盘（不看离线任务状态）；
+        # 无 meta（115off/裸磁力）时用 last_name 兜底，避免跳过搜盘直接走任务/redo
+        last_kw = _to_text(self._115_last_name.get(info_hash) or "")
+        if title or label or number or last_kw:
             try:
                 hints = []
-                for kw in (number, title, label,
+                for kw in (number, title, label, last_kw,
                            self._115_magnet_name(magnet)):
                     kw = _to_text(kw)
                     if kw and kw not in hints:
@@ -2177,8 +2232,14 @@ class Pan115Spider:
                 self._cache_115_file[info_hash] = pick_code
                 self._cache_115_task[info_hash] = {
                     "ts": time.time(), "state": "done"}
-                return self._115_play_or_reoffline(pick_code, info_hash, magnet)
+                return self._115_play_or_reoffline(
+                    pick_code, info_hash, magnet, title, label, number)
             if done:
+                # 磁盘可能仍有可播文件，先兜底搜盘，避免误删任务重提
+                alt = self._115_recover_playable(
+                    info_hash, magnet, title, label, number)
+                if alt:
+                    return alt
                 return self._115_redo_offline(info_hash, magnet)
         if not task:
             disk_name = (self._115_last_name.get(info_hash)
