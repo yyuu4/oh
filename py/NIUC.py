@@ -157,9 +157,9 @@ PAN115_DISK_CACHE_MAX = 400
 # App 掐断、必须"第二次点击才能播"的问题。
 PAN115_BRIDGE = True
 PAN115_BRIDGE_PORT = 9978
-PAN115_BRIDGE_HOP_WAIT = 4.5
-PAN115_BRIDGE_MAX_HOPS = 40
-PAN115_FAST_BUDGET = 3.5
+PAN115_BRIDGE_HOP_WAIT = 1.2
+PAN115_BRIDGE_MAX_HOPS = 18
+PAN115_FAST_BUDGET = 4.0
 P115_DELAY_DELETE = 0
 P115_KEEP_PREV = 0
 
@@ -462,7 +462,7 @@ class Pan115Spider:
         self.enable_offline_115 = True
         self.enable_offline_monitor = True
         self.enable_offline_prewarm = True
-        self.pan115_prewarm_count = 1
+        self.pan115_prewarm_count = 3
         self.pan115_timeout = PAN115_POLL_TIMEOUT
         self.pan115_play_wait = PAN115_PLAY_WAIT
         self.pan115_find_pages = PAN115_FIND_PAGES
@@ -1445,6 +1445,11 @@ class Pan115Spider:
                 self._115_tidy_async(cached_pc, title, label, number)
                 return res
             self._cache_115_file.pop(h, None)
+        _mem = self._cache_115_url.get(h)
+        if isinstance(_mem, dict) and _mem.get("url") \
+                and time.time() < _mem.get("expire", 0):
+            return self._115_result(_mem.get("url") or "",
+                                    _mem.get("cookie") or "")
         hit_url = self._115_disk_get_url(h)
         if hit_url:
             pc0 = self._115_disk_get_pc(h)
@@ -1578,7 +1583,15 @@ class Pan115Spider:
 
     @staticmethod
     def _115_bridge_302(url):
-        return [302, "text/plain", b"", {"Location": _to_text(url)}]
+        """返回 302。注意：播放器（ExoPlayer/OkHttp DataSource）默认禁止
+        http→https 跨协议重定向，会导致首点一直转圈、第二次点直链才播。
+        115 CDN 实测同样支持 http 访问，故对 115 直链降级成 http 再跳转。"""
+        u = _to_text(url)
+        low = u.lower()
+        if low.startswith("https://") and ("115cdn.net" in low
+                                           or "115.com" in low):
+            u = "http://" + u[len("https://"):]
+        return [302, "text/plain", b"", {"Location": u}]
 
     def _115_bridge_probe(self, info_hash, pc_hint=""):
         """短探测（≤~3s）：新鲜直链缓存 → pickcode 取链 → 已完成任务解析。
@@ -1662,7 +1675,7 @@ class Pan115Spider:
                 self._115_submit_now(h, magnet)
             deadline = time.time() + PAN115_BRIDGE_HOP_WAIT
             while time.time() < deadline:
-                time.sleep(1.0)
+                time.sleep(0.5)
                 url, pc_hit = self._115_bridge_probe(h, "")
                 if url:
                     self._115_book_async(h, pc_hit)
@@ -1672,7 +1685,7 @@ class Pan115Spider:
                 getattr(self, "pan115_bridge_hops",
                         PAN115_BRIDGE_MAX_HOPS), PAN115_BRIDGE_MAX_HOPS)
             if hop >= max_hops:
-                waited = int(hop * (PAN115_BRIDGE_HOP_WAIT + 1.5))
+                waited = int(hop * 1.7)
                 return [503, "text/plain",
                         ("115离线仍未完成（已等待约%d秒），请稍后再试"
                          % waited).encode("utf-8"), {}]
@@ -4187,7 +4200,10 @@ class Spider:
             url_cache = getattr(p115, '_cache_115_url', {}) or {}
             file_cache = getattr(p115, '_cache_115_file', {}) or {}
             last_submit = getattr(p115, '_115_last_submit', {}) or {}
-            for it in (items or [])[:count]:
+            sent = 0
+            for it in (items or []):
+                if sent >= count:
+                    break
                 h = str(it.get('hash') or '')
                 hl = h.lower()
                 if not hl:
@@ -4201,13 +4217,15 @@ class Spider:
                     continue
                 if now - last_submit.get(hl, 0) < PAN115_SUBMIT_COOLDOWN:
                     continue
+                if active + sent >= PAN115_MAX_TRACKED:
+                    break
                 magnet = 'magnet:?xt=urn:btih:' + h
                 try:
                     threading.Thread(target=p115._115_prewarm,
                         args=(magnet,), daemon=True).start()
                 except Exception:
                     return
-                break
+                sent += 1
         except Exception:
             pass
 
