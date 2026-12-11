@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.1.8"
+VERSION = "1.2.0"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 播放排行(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.2.0 域名轮换：站点前端 fanza.fastcdn.dpdns.org ↔ www.sukebei.cv、数据 API fanza-api.fastcdn.dpdns.org ↔ api.sukebei.cv；首次使用探测择优，请求失败自动切到另一个可连域名（ext.host/ext.api 显式指定时不切换）。
 # v1.1.8 在线兼容修复：保留 EXT-X-BYTERANGE 的 206 路径；播放器忽略 byte-range、整段请求时识别并去除 PNG 包装，输出纯 MPEG-TS + video/mp2t，避免伪装图片头导致部分播放器无法起播。
 # v1.1.7 在线播放修复：本机 HLS 服务同时代理嵌套列表、分片和 URI 资源，由本机补 Range 后回传；不再依赖 OK 影视向 CDN 透传自定义 Range。
 # v1.1.6 播放兼容修复：预览改用简洁 Mozilla UA（完整 Chrome UA + 普通播放器 TLS 会被 fastcdn 403）；在线 HLS 请求补 Range: bytes=0-，修部分 CDN 普通 GET 403、Range 206 导致无法起播。
@@ -79,8 +80,13 @@ IMG_PROXY = ""
 #   }
 
 # FANZA 元数据索引：前端 SPA + 独立数据 API
-HOST = "https://fanza.fastcdn.dpdns.org"
-API_BASE = "https://fanza-api.fastcdn.dpdns.org"
+# v1.2.0 双域名镜像按顺序探测：哪个能连上用哪个，请求失败自动切下一个。
+HOSTS = ("https://fanza.fastcdn.dpdns.org",
+         "https://www.sukebei.cv")
+HOST = HOSTS[0]
+APIS = ("https://fanza-api.fastcdn.dpdns.org",
+        "https://api.sukebei.cv")
+API_BASE = APIS[0]
 # FANZA 私有登录配置（请勿分享包含凭据的文件）；ext.username/password 可覆盖
 DEFAULT_FANZA_USERNAME = "yeeyeet"
 DEFAULT_FANZA_PASSWORD = "niuniu5978"
@@ -1148,7 +1154,14 @@ class Spider:
         self.s = None          # FANZA API 会话（curl_cffi 优先）
         self.s115 = None       # 115 接口会话
         self.api = API_BASE
+        self.apis = list(APIS)
+        self._api_idx = 0
+        self._api_locked = False
+        self._api_probed = False
         self.host = HOST
+        self.hosts = list(HOSTS)
+        self._host_idx = 0
+        self._host_probed = False
         self.ua = WEB_UA
         self.timeout = 20
         self.page_size = PAGE_SIZE
@@ -1272,6 +1285,7 @@ class Spider:
             self._host_locked = True
         if extend.get("api"):
             self.api = str(extend["api"]).rstrip("/")
+            self._api_locked = True
         if extend.get("previewApi"):
             self.preview_api = str(extend["previewApi"]).strip()
         if extend.get("resolveApi"):
@@ -1700,9 +1714,76 @@ class Spider:
                 return data if isinstance(data, dict) else {}
         return {}
 
+    def _base_alive(self, base):
+        """域名连通性探测：拿到任意 <500 的 HTTP 响应即视为可连。"""
+        if self.s is None:
+            return False
+        try:
+            r = self.s.get(base + "/", timeout=min(8, self.timeout),
+                           verify=self.verify, allow_redirects=True)
+            code = _safe_int(getattr(r, "status_code", 0), 0)
+            return 0 < code < 500
+        except Exception:
+            return False
+
+    def _api_base(self):
+        """数据 API 域名：首次使用探测，优先当前可连的那个。"""
+        if not self._api_locked and not self._api_probed:
+            self._api_probed = True
+            for i in range(len(self.apis)):
+                j = (self._api_idx + i) % len(self.apis)
+                if self._base_alive(self.apis[j]):
+                    self._api_idx = j
+                    self.api = self.apis[j]
+                    break
+        return self.api
+
+    def _host_base(self):
+        """站点前端域名：首次使用探测，优先当前可连的那个。"""
+        if not self._host_locked and not self._host_probed:
+            self._host_probed = True
+            for i in range(len(self.hosts)):
+                j = (self._host_idx + i) % len(self.hosts)
+                if self._base_alive(self.hosts[j]):
+                    self._host_idx = j
+                    self.host = self.hosts[j]
+                    break
+        return self.host
+
+    def _base_failover(self, kind):
+        """当前域名请求失败：切到另一个可连域名；显式 ext 锁定或全失败返回 ""。"""
+        if kind == "api":
+            if self._api_locked:
+                return ""
+            bases, cur = self.apis, self.api
+        else:
+            if self._host_locked:
+                return ""
+            bases, cur = self.hosts, self.host
+        if len(bases) < 2:
+            return ""
+        start = bases.index(cur) if cur in bases else 0
+        for n in range(1, len(bases)):
+            base = bases[(start + n) % len(bases)]
+            if base != cur and self._base_alive(base):
+                if kind == "api":
+                    self._api_idx = bases.index(base)
+                    self.api = base
+                else:
+                    self._host_idx = bases.index(base)
+                    self.host = base
+                return base
+        return ""
+
     def _api_get(self, path, params=None, timeout=None):
-        """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）"""
-        data = self._http_get(self.api + path, params=params, timeout=timeout)
+        """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）。"""
+        data = self._http_get(self._api_base() + path, params=params,
+                              timeout=timeout)
+        if not data:
+            alt = self._base_failover("api")
+            if alt:
+                data = self._http_get(alt + path, params=params,
+                                      timeout=timeout)
         if not data:
             return {}
         # 兼容 {data:...} 包装与裸对象两种形态
@@ -1713,14 +1794,27 @@ class Spider:
         return data
 
     def _site_get(self, path, params=None, timeout=None):
-        """GET HOST + path（预览/resolve 等站点相对接口）"""
-        return self._http_get(self.host + path, params=params, timeout=timeout)
+        """GET HOST + path（预览/resolve 等站点相对接口）。"""
+        data = self._http_get(self._host_base() + path, params=params,
+                              timeout=timeout)
+        if not data:
+            alt = self._base_failover("host")
+            if alt:
+                data = self._http_get(alt + path, params=params,
+                                      timeout=timeout)
+        return data
 
     def _site_get_raw(self, path, params=None, timeout=None):
         """GET HOST + path → {status_code, text}（不解析 JSON）。
         供需要 HTTP 状态码判定的调用方（如 _dmm_candidates 负缓存）。"""
-        return self._http_get(self.host + path, params=params, timeout=timeout,
-                              as_json=False)
+        data = self._http_get(self._host_base() + path, params=params,
+                              timeout=timeout, as_json=False)
+        if not data:
+            alt = self._base_failover("host")
+            if alt:
+                data = self._http_get(alt + path, params=params,
+                                      timeout=timeout, as_json=False)
+        return data
 
     # ---------- work 对象 → vod item ----------
     @staticmethod
