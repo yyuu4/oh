@@ -466,6 +466,8 @@ class Pan115Spider:
         self._115_file_url_cache = {}
         self._115_file_url_fail = {}
         self._115_last_submit = {}
+        # 离线已成功可播的 info_hash；详情简介展示用，不进播放 msg
+        self._115_offline_ok = {}
         self._115_task_list_ts = 0.0
         self._115_task_list_tasks = []
         self._115_task_list1_ts = 0.0
@@ -1201,6 +1203,8 @@ class Pan115Spider:
             pass
         if remember:
             self._note_115_played(info_hash, pickcode)
+        if info_hash:
+            self._115_offline_ok[info_hash] = True
         return self._115_result(url, ck)
 
     def _115_redo_offline(self, info_hash, magnet):
@@ -1226,7 +1230,6 @@ class Pan115Spider:
                     if pc2:
                         r2 = self._115_play_pickcode(pc2, info_hash)
                         if r2.get("url"):
-                            r2["msg"] = "115已离线成功"
                             return r2
             except Exception:
                 pass
@@ -2239,7 +2242,7 @@ class Pan115Spider:
                 res = self._115_play_or_reoffline(
                     pick_code, info_hash, magnet, title, label, number)
                 if res.get("url"):
-                    res["msg"] = "115已离线成功"
+                    self._115_offline_ok[info_hash] = True
                 return res
             if done:
                 # 磁盘可能仍有可播文件，先兜底搜盘，避免误删任务重提
@@ -2282,7 +2285,7 @@ class Pan115Spider:
                         res = self._115_play_or_reoffline(
                             pick_code, info_hash, magnet)
                         if res.get("url"):
-                            res["msg"] = "115已离线成功"
+                            self._115_offline_ok[info_hash] = True
                         return res
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "请再次点击进入播放"}
@@ -2305,7 +2308,7 @@ class Pan115Spider:
                         res = self._115_play_or_reoffline(
                             pick_code, info_hash, magnet)
                         if res.get("url"):
-                            res["msg"] = "115已离线成功"
+                            self._115_offline_ok[info_hash] = True
                         return res
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "请再次点击进入播放"}
@@ -2330,7 +2333,7 @@ class Pan115Spider:
                         res = self._115_play_or_reoffline(
                             pick_code, info_hash, magnet)
                         if res.get("url"):
-                            res["msg"] = "115已离线成功"
+                            self._115_offline_ok[info_hash] = True
                         return res
             if self.pan115_play_wait > 0:
                 task2, wait_msg = self._115_wait_done_task(
@@ -2344,7 +2347,7 @@ class Pan115Spider:
                         res = self._115_play_or_reoffline(
                             pick_code, info_hash, magnet)
                         if res.get("url"):
-                            res["msg"] = "115已离线成功"
+                            self._115_offline_ok[info_hash] = True
                         return res
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "请再次点击进入播放"}
@@ -2381,7 +2384,7 @@ class Pan115Spider:
                         res = self._115_play_or_reoffline(
                             pick_code, info_hash, magnet)
                         if res.get("url"):
-                            res["msg"] = "115已离线成功"
+                            self._115_offline_ok[info_hash] = True
                         return res
                 with self._offline_lock:
                     self._offline_pending.discard(info_hash)
@@ -2407,7 +2410,7 @@ class Pan115Spider:
                         res = self._115_play_or_reoffline(
                             pick_code, info_hash, magnet)
                         if res.get("url"):
-                            res["msg"] = "115已离线成功"
+                            self._115_offline_ok[info_hash] = True
                         return res
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "请再次点击进入播放"}
@@ -3341,6 +3344,30 @@ class Spider:
                         arr[0]["vod_blurb"] = (
                             (blurb + " | " + hint).strip()
                             if blurb else hint)
+                    # 离线成功只写简介（vod_blurb/content），不进播放 msg
+                    ok_map = getattr(p115, "_115_offline_ok", None) or {}
+                    if ok_map:
+                        play_url = _to_text(arr[0].get("vod_play_url") or "")
+                        hit = any(
+                            m.group(1).lower() in ok_map
+                            for m in re.finditer(
+                                r"btih:([A-Za-z0-9]+)", play_url, re.I)
+                        )
+                        if hit:
+                            succ = "115已离线成功"
+                            # 读当前字段，避免覆盖刚写入的离线提示
+                            c2 = _to_text(arr[0].get("vod_content") or "")
+                            if succ not in c2:
+                                arr[0]["vod_content"] = (
+                                    (c2 + "\n" + succ).strip()
+                                )[:1200]
+                                arr[0]["vod_desc"] = arr[0]["vod_content"]
+                            b2 = _to_text(arr[0].get("vod_blurb") or "")
+                            if succ not in b2:
+                                arr[0]["vod_blurb"] = (
+                                    (b2 + " | " + succ).strip()
+                                    if b2 else succ
+                                )
             return {"list": arr}
         except Exception:
             return {"list": []}
