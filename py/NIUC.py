@@ -947,11 +947,15 @@ class Pan115Spider:
         file_id = _to_text(task.get("file_id"))
         msg = _to_text(task.get("status_text")) \
             or _to_text(task.get("display_status"))
-        if status == 2 or pct >= 100 or (file_id and pick_code):
+        # 仅真正完成才算 done：status=1 且 98% 时 115 常已带
+        # pick_code/file_id，若据此判 done，首点取链一失败就直接
+        # return、不再等下载收尾（SONE-689 类首点不播根因）。
+        # 下载中仍把 pick_code 透出，便于先试取链、失败再进等待。
+        if status == 2 or pct >= 100:
             return True, False, 100, name or "完成", pick_code
         if status < 0:
             return False, True, 0, msg or "115离线失败", ""
-        return False, False, pct, name or "下载中", ""
+        return False, False, pct, name or "下载中", pick_code
 
     def _115_list_dir(self, cid="0"):
         """列 115 网盘目录（不用 /files/search，绕开风控 911）。"""
@@ -1044,10 +1048,12 @@ class Pan115Spider:
             fkey = self._115_name_key(fn)
             fnums = self._115_name_numbers(fn)
             hit = bool(knums & fnums)
-            if not hit and (fkey == key or
-                            (len(key) >= 10 and len(fkey) >= 10 and
-                             (key in fkey or fkey in key))):
-                hit = True
+            if not hit and key and (key in fkey or fkey in key):
+                # 番号类短 key（含数字，如 sone689）允许子串命中；
+                # 过短纯字母 key 仍要求双方较长，避免误配。
+                if len(key) >= 10 or (
+                        any(c.isdigit() for c in key) and len(key) >= 4):
+                    hit = True
             if hit:
                 targets.append((it, fn, fid,
                                 _safe_int(it.get("fc"), -1) == 0))
