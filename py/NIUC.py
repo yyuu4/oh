@@ -2023,7 +2023,12 @@ class Pan115Spider:
         if file_id:
             pc = self._115_pick_in_dir(file_id)
             if pc:
-                return pc, ""
+                # pick_in_dir 可能返回无法取链的坏 pc（ABF-240 实测
+                # task.pc 取链「未发现下载链接」，可用文件在搜盘另一 pc）：
+                # 先验链，失败则继续走 pick_code / name 搜索，避免首点撞死。
+                url0, _ck0, _err0 = self._115_resolve_url(pc)
+                if url0:
+                    return pc, ""
             if pick_code:
                 url, _ck, _err = self._115_resolve_url(pick_code)
                 if url:
@@ -2033,7 +2038,9 @@ class Pan115Spider:
             if url:
                 return pick_code, ""
         if name:
-            pc = self._115_pick_from_search(name)
+            # pick_from_search 返回 (pc, err)，必须解包；
+            # 否则 pc 变成元组、后续取链必败（ABF-240 类首点根因之一）。
+            pc, _err_s = self._115_pick_from_search(name)
             if pc:
                 try:
                     sf = _to_text(self._115_search_fid.get(pc))
@@ -2313,12 +2320,13 @@ class Pan115Spider:
                     if alt0:
                         return alt0
             if pick_code:
-                self._cache_115_file[info_hash] = pick_code
-                self._cache_115_task[info_hash] = {
-                    "ts": time.time(), "state": "done"}
                 res = self._115_play_or_reoffline(
                     pick_code, info_hash, magnet, title, label, number)
                 if res.get("url"):
+                    # 成功才写缓存：避免坏 pc 污染首点（ABF-240 类）
+                    self._cache_115_file[info_hash] = pick_code
+                    self._cache_115_task[info_hash] = {
+                        "ts": time.time(), "state": "done"}
                     self._115_offline_ok[info_hash] = True
                     return res
                 # 取链仍失败：不直接首点判死，继续走等待/提交兜底
