@@ -151,6 +151,15 @@ PAN115_FILE_URL_TTL = 1500
 PAN115_FILE_URL_FAIL_TTL = 10
 PAN115_FILE_URL_CACHE_MAX = 200
 PAN115_DISK_CACHE_MAX = 400
+# 首点桥接：playerContent 只做 ≤FAST_BUDGET 的快速取链，未就绪立刻返回
+# 本地桥接地址（127.0.0.1:port/proxy?do=niuc115），由播放器在桥接连接内
+# 等待离线完成再 302 到 CDN 直链——避免首点在等待离线上阻塞十几秒被
+# App 掐断、必须"第二次点击才能播"的问题。
+PAN115_BRIDGE = True
+PAN115_BRIDGE_PORT = 9978
+PAN115_BRIDGE_HOP_WAIT = 4.5
+PAN115_BRIDGE_MAX_HOPS = 40
+PAN115_FAST_BUDGET = 3.5
 P115_DELAY_DELETE = 0
 P115_KEEP_PREV = 0
 
@@ -497,6 +506,9 @@ class Pan115Spider:
         self._115_search_fid = {}
         self._115_purge_off = False
         self._115_purge_miss = 0
+        self.pan115_bridge = PAN115_BRIDGE
+        self.pan115_bridge_port = PAN115_BRIDGE_PORT
+        self.pan115_bridge_hops = PAN115_BRIDGE_MAX_HOPS
 
     def getName(self):
         return "115盘"
@@ -587,6 +599,23 @@ class Pan115Spider:
                 setattr(self, _attr, max(_lo, min(_hi, int(_val))))
             except Exception:
                 pass
+        if "pan115Bridge" in extend or "pan115Bridge" in p115:
+            _bv = extend.get("pan115Bridge", p115.get("pan115Bridge"))
+            self.pan115_bridge = bool(_bv) and str(_bv).lower() not in (
+                "0", "off", "false", "no", "none", "关")
+        _bport = extend.get("pan115BridgePort", p115.get("pan115BridgePort"))
+        if _bport is not None:
+            _bport = _safe_int(_bport, PAN115_BRIDGE_PORT)
+            if _bport > 0:
+                self.pan115_bridge_port = _bport
+        _bwait = extend.get("pan115BridgeWait", p115.get("pan115BridgeWait"))
+        if _bwait is not None:
+            try:
+                _bwait = max(10, min(1800, int(_bwait)))
+                self.pan115_bridge_hops = max(
+                    2, int(_bwait / PAN115_BRIDGE_HOP_WAIT))
+            except Exception:
+                pass
         if requests and self.session is None:
             self.session = requests.Session()
             self.session.headers.update({
@@ -647,9 +676,9 @@ class Pan115Spider:
             if not magnet:
                 return {"parse": 0, "jx": 0, "url": "", "header": {},
                         "msg": "磁力解码失败"}
-            return self._submit_offline_115(magnet, title, label, number)
+            return self._115_play_entry(magnet, title, label, number)
         if vid.startswith("115off:"):
-            return self._submit_offline_115(vid[7:].strip())
+            return self._115_play_entry(vid[7:].strip())
         if vid.startswith(PAN115_FILE_PREFIX):
             # 地址形如 pan115f:<pickcode>@<info_hash>，hash 由 _p115_eps 内嵌，
             # 播放时不再依赖反查（反查对"刚离线完还没播过"的集数必然失败）。
@@ -668,7 +697,13 @@ class Pan115Spider:
                     self._115_pc_hash[pickcode] = info_hash
                 except Exception:
                     pass
-            return self._115_play_pickcode(pickcode, info_hash)
+            res = self._115_play_pickcode(pickcode, info_hash)
+            if res.get("url"):
+                return res
+            # 取链瞬败不再让首点直接报错：交给桥接短轮询重试
+            if self._115_bridge_ok():
+                return self._115_bridge_result(info_hash, "", pc=pickcode)
+            return res
         return {"parse": 0, "jx": 0, "url": "", "header": {},
                 "msg": "不支持的播放参数"}
 
@@ -1354,6 +1389,408 @@ class Pan115Spider:
             return res
         return self._115_redo_offline(info_hash, magnet,
                                       title, label, number)
+
+    # ==================== 首点快速路径 + 本地桥接 ====================
+
+    def _115_bridge_ok(self):
+        return bool(getattr(self, "pan115_bridge", True)) and \
+            bool(self.cookie)
+
+    def _115_play_entry(self, magnet, title="", label="", number=""):
+        """115 播放统一入口：≤3.5s 快速取链，拿不到就交本地桥接，
+        绝不在 playerContent 里干等离线（那正是"二次点击才能播"的根因）。"""
+        title = _to_text(title)
+        label = _to_text(label)
+        number = _to_text(number)
+        if not self.cookie:
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "未配置115 Cookie，无法播放"}
+        info_hash = self._115_magnet_hash(magnet)
+        if not info_hash:
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "无法从磁力中解析 info_hash"}
+        if self.enable_offline_monitor:
+            self._115_start_monitor()
+        res = self._115_play_fast(info_hash, magnet, title, label, number)
+        if isinstance(res, dict) and res.get("url"):
+            return res
+        msg0 = _to_text(res.get("msg")) if isinstance(res, dict) else ""
+        # 任务失败/参数问题没必要桥接，直接透出（与旧行为一致）
+        if "任务失败" in msg0 or "info_hash" in msg0 or "Cookie" in msg0:
+            return res
+        if self._115_bridge_ok():
+            try:
+                self._115_submit_now(info_hash, magnet)
+            except Exception:
+                pass
+            return self._115_bridge_result(info_hash, magnet,
+                                           title, label, number, "")
+        return self._submit_offline_115(magnet, title, label, number)
+
+    def _115_play_fast(self, info_hash, magnet, title="", label="", number=""):
+        """首点快速尝试（预算约 3.5s）：只扫缓存/盘上/已完成任务/番号搜盘，
+        不等待离线下载；拿不到直链返回 None（交给桥接轮询）。"""
+        h = _to_text(info_hash).lower()
+        if not h:
+            return None
+        t0 = time.time()
+
+        def _over():
+            return time.time() - t0 > PAN115_FAST_BUDGET
+
+        cached_pc = self._cache_115_file.get(h)
+        if cached_pc:
+            res = self._115_play_pickcode(cached_pc, h)
+            if res.get("url"):
+                self._115_tidy_async(cached_pc, title, label, number)
+                return res
+            self._cache_115_file.pop(h, None)
+        hit_url = self._115_disk_get_url(h)
+        if hit_url:
+            pc0 = self._115_disk_get_pc(h)
+            self._note_115_played(h, pc0)
+            if pc0:
+                self._115_tidy_async(pc0, title, label, number)
+            return self._115_result(hit_url.get("url") or "",
+                                    hit_url.get("ck") or "")
+        disk_pc = self._115_disk_get_pc(h)
+        if disk_pc:
+            res = self._115_play_pickcode(disk_pc, h)
+            if res.get("url"):
+                self._115_tidy_async(disk_pc, title, label, number)
+                return res
+            self._115_disk_drop_pc(h)
+        if _over():
+            return None
+        task = self._115_find_task_safe(h)
+        if task:
+            done, failed, pct, msg, pc = self._115_task_detail(task)
+            if failed:
+                return {"parse": 0, "jx": 0, "url": "", "header": {},
+                        "msg": "115离线任务失败: %s"
+                               % (msg or "离线下载失败")}
+            if done:
+                pick_code, err = self._115_resolve_task_file(task)
+                if pick_code:
+                    # 只做一次取链（内含一次重试），不再长等——慢路径归桥接
+                    res = self._115_play_pickcode(pick_code, h)
+                    if res.get("url"):
+                        self._115_tidy_async(pick_code, title, label, number)
+                        self._cache_115_file[h] = pick_code
+                        self._cache_115_task[h] = {"ts": time.time(),
+                                                   "state": "done"}
+                        self._115_offline_ok[h] = True
+                        return res
+        if _over():
+            return None
+        kw = number or title
+        if kw:
+            try:
+                pc_s, _err = self._115_pick_from_search(kw)
+                if pc_s:
+                    res = self._115_play_pickcode(pc_s, h)
+                    if res.get("url"):
+                        sf = _to_text(self._115_search_fid.get(pc_s) or "")
+                        if sf:
+                            self._115_last_fid[h] = sf
+                            self._115_disk_put(h, fid=sf, name=kw)
+                        self._115_last_name[h] = kw
+                        self._cache_115_file[h] = pc_s
+                        self._cache_115_task[h] = {"ts": time.time(),
+                                                   "state": "done"}
+                        self._115_offline_ok[h] = True
+                        return res
+            except Exception:
+                pass
+        return None
+
+    def _115_bridge_url(self, info_hash, payload=None, pc="", hop=0):
+        q = {"do": "niuc115", "h": _to_text(info_hash).lower(),
+             "r": str(max(0, int(hop)))}
+        if _to_text(pc):
+            q["pc"] = _to_text(pc)
+        if payload:
+            try:
+                raw = json.dumps(payload, ensure_ascii=False)
+                k = base64.urlsafe_b64encode(
+                    raw.encode("utf-8")).decode("ascii")
+                q["k"] = k.rstrip("=")
+            except Exception:
+                pass
+        port = _safe_int(getattr(self, "pan115_bridge_port",
+                                 PAN115_BRIDGE_PORT), PAN115_BRIDGE_PORT)
+        return "http://127.0.0.1:%s/proxy?%s" % (
+            port, urllib.parse.urlencode(q))
+
+    def _115_bridge_result(self, info_hash, magnet, title="", label="",
+                           number="", pc="", header_url=""):
+        """返回桥接播放结果：header 带 115 直链所需 UA/Cookie/Referer，
+        播放器 302 到 CDN 直链时原样携带，鉴权与直连一致。"""
+        if header_url:
+            url = _to_text(header_url)
+        else:
+            payload = None
+            if magnet:
+                payload = {"m": magnet, "t": _to_text(title),
+                           "l": _to_text(label), "n": _to_text(number)}
+            url = self._115_bridge_url(info_hash, payload, pc, 0)
+        return {"parse": 0, "jx": 0, "playUrl": "", "url": url,
+                "header": {"User-Agent": PAN115_WEB_UA,
+                           "Cookie": self.cookie,
+                           "Referer": "https://115.com/"}}
+
+    @staticmethod
+    def _115_bridge_params(param):
+        if isinstance(param, str):
+            try:
+                param = json.loads(param)
+            except Exception:
+                param = {}
+        if not isinstance(param, dict):
+            param = {}
+        d = {str(k): v for k, v in param.items() if isinstance(k, str)}
+        raw = _to_text(d.get("url") or d.get("q") or "")
+        if "niuc115" in raw or ("do=" in raw and "h=" in raw):
+            qs = raw.split("?", 1)[1] if "?" in raw else raw
+            for kv in qs.split("&"):
+                if "=" not in kv:
+                    continue
+                k2, v2 = kv.split("=", 1)
+                k2 = urllib.parse.unquote(k2)
+                v2 = urllib.parse.unquote(v2)
+                if k2 and k2 not in d:
+                    d[k2] = v2
+        return d
+
+    @staticmethod
+    def _115_bridge_payload(d):
+        k = _to_text((d or {}).get("k"))
+        if not k:
+            return {}
+        try:
+            k2 = k + "=" * (-len(k) % 4)
+            raw = base64.urlsafe_b64decode(
+                k2.encode("ascii")).decode("utf-8")
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _115_bridge_302(url):
+        return [302, "text/plain", b"", {"Location": _to_text(url)}]
+
+    def _115_bridge_probe(self, info_hash, pc_hint=""):
+        """短探测（≤~3s）：新鲜直链缓存 → pickcode 取链 → 已完成任务解析。
+        返回 (url, pc)；仍在下载时不打 API（省时保跳内预算）。"""
+        h = _to_text(info_hash).lower()
+        pc_hint = _to_text(pc_hint)
+        if not h and not pc_hint:
+            return "", ""
+        if h:
+            it = self._cache_115_url.get(h)
+            if isinstance(it, dict) and time.time() < it.get("expire", 0) \
+                    and it.get("url"):
+                return it["url"], _to_text(it.get("pickcode"))
+            hit = self._115_disk_get_url(h)
+            if hit and hit.get("url"):
+                return hit["url"], self._115_disk_get_pc(h)
+        t = self._cache_115_task.get(h) if h else None
+        downloading = isinstance(t, dict) and t.get("state") in (
+            "submitted", "downloading") and \
+            time.time() - float(t.get("ts") or 0) < 12
+        pc = pc_hint
+        if h and not pc:
+            pc = _to_text(self._cache_115_file.get(h))
+        if not pc:
+            pc = self._115_disk_get_pc(h) if h else ""
+        if pc:
+            res = self._115_play_pickcode(pc, h, remember=False)
+            if res.get("url"):
+                if h:
+                    self._cache_115_file[h] = pc
+                    self._cache_115_task[h] = {"ts": time.time(),
+                                               "state": "done"}
+                return res["url"], pc
+        if downloading or not h:
+            return "", ""
+        task = self._115_find_task_safe(h)
+        if task:
+            done, failed, pct, msg, tpc = self._115_task_detail(task)
+            if failed:
+                self._cache_115_task[h] = {"ts": time.time(),
+                                           "state": "failed", "msg": msg}
+                return "", ""
+            if done:
+                pick_code, err = self._115_resolve_task_file(task)
+                if pick_code:
+                    res = self._115_play_pickcode(pick_code, h,
+                                                  remember=False)
+                    if res.get("url"):
+                        self._cache_115_file[h] = pick_code
+                        self._cache_115_task[h] = {"ts": time.time(),
+                                                   "state": "done"}
+                        return res["url"], pick_code
+        return "", ""
+
+    def _115_bridge_serve(self, param):
+        """本地桥接：do=niuc115。每跳 ≤~6s，就绪 302→CDN 直链；
+        未就绪 302 自跳（r+1）让播放器继续等，替代"请再次点击"。"""
+        d = self._115_bridge_params(param)
+        h = _to_text(d.get("h")).lower()
+        pc0 = _to_text(d.get("pc") or "")
+        if not h and not pc0:
+            return [503, "text/plain", "115桥接参数缺失".encode("utf-8"), {}]
+        if not self.cookie:
+            return [503, "text/plain",
+                    "未配置115 Cookie".encode("utf-8"), {}]
+        payload = self._115_bridge_payload(d)
+        magnet = _to_text(payload.get("m") or "")
+        title = _to_text(payload.get("t") or "")
+        label = _to_text(payload.get("l") or "")
+        number = _to_text(payload.get("n") or "")
+        hop = _safe_int(d.get("r"), 0)
+        try:
+            if self.enable_offline_monitor:
+                self._115_start_monitor()
+            url, pc_hit = self._115_bridge_probe(h, pc0)
+            if url:
+                self._115_book_async(h, pc_hit)
+                self._115_tidy_async(pc_hit, title, label, number)
+                return self._115_bridge_302(url)
+            if magnet:
+                self._115_submit_now(h, magnet)
+            deadline = time.time() + PAN115_BRIDGE_HOP_WAIT
+            while time.time() < deadline:
+                time.sleep(1.0)
+                url, pc_hit = self._115_bridge_probe(h, "")
+                if url:
+                    self._115_book_async(h, pc_hit)
+                    self._115_tidy_async(pc_hit, title, label, number)
+                    return self._115_bridge_302(url)
+            max_hops = _safe_int(
+                getattr(self, "pan115_bridge_hops",
+                        PAN115_BRIDGE_MAX_HOPS), PAN115_BRIDGE_MAX_HOPS)
+            if hop >= max_hops:
+                waited = int(hop * (PAN115_BRIDGE_HOP_WAIT + 1.5))
+                return [503, "text/plain",
+                        ("115离线仍未完成（已等待约%d秒），请稍后再试"
+                         % waited).encode("utf-8"), {}]
+            if hop and hop % 6 == 0:
+                self._115_recover_async(h, magnet, title, label, number)
+            nxt = self._115_bridge_url(
+                h, payload if magnet else None, pc0, hop + 1)
+            return self._115_bridge_302(nxt)
+        except Exception as e:
+            return [503, "text/plain",
+                    ("115桥接异常: %s" % e).encode("utf-8"), {}]
+
+    def _115_book_async(self, info_hash, pickcode):
+        """桥接成功后的播放记账（删上一部/落盘），异步做避免拖长跳内时间。"""
+        h = _to_text(info_hash).lower()
+        pc = _to_text(pickcode)
+        if not h and not pc:
+            return
+
+        def _job():
+            try:
+                self._note_115_played(h, pc)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=_job, daemon=True).start()
+        except Exception:
+            pass
+
+    def _115_submit_now(self, h, magnet):
+        """异步提交离线（显式点击意图，破冷却；去重防重复提交）。"""
+        h = _to_text(h).lower()
+        if not h or not magnet:
+            return
+
+        def _job():
+            try:
+                if self._cache_115_url.get(h) \
+                        or self._cache_115_file.get(h) \
+                        or self._115_disk_get_pc(h) \
+                        or self._115_disk_get_url(h):
+                    return
+                t = self._cache_115_task.get(h)
+                if isinstance(t, dict) and t.get("state") in (
+                        "submitted", "downloading", "resolving", "done"):
+                    return
+                with self._offline_lock:
+                    if h in self._offline_pending:
+                        return
+                    self._offline_pending.add(h)
+                try:
+                    task = self._115_find_task_safe(h)
+                    if task:
+                        return
+                    self._115_last_submit[h] = 0
+                    ok, _e = self._115_offline_add(magnet)
+                    self._115_last_submit[h] = time.time()
+                    self._115_invalidate_task_list()
+                    if ok:
+                        self._cache_115_task[h] = {"ts": time.time(),
+                                                   "state": "submitted"}
+                finally:
+                    with self._offline_lock:
+                        self._offline_pending.discard(h)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=_job, daemon=True).start()
+        except Exception:
+            pass
+
+    def _115_recover_async(self, h, magnet, title="", label="", number=""):
+        """桥接期间每 6 跳兜底：搜盘重试，任务消失则重新提交离线。"""
+        h = _to_text(h).lower()
+
+        def _job():
+            try:
+                alt = self._115_recover_playable(h, magnet, title, label,
+                                                 number)
+                if isinstance(alt, dict) and alt.get("url"):
+                    return
+                if not magnet:
+                    return
+                task = self._115_find_task_safe(h)
+                if task:
+                    return
+                self._115_last_submit[h] = 0
+                ok, _e = self._115_offline_add(magnet)
+                self._115_last_submit[h] = time.time()
+                self._115_invalidate_task_list()
+                if ok:
+                    self._cache_115_task[h] = {"ts": time.time(),
+                                               "state": "submitted"}
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=_job, daemon=True).start()
+        except Exception:
+            pass
+
+    def _115_tidy_async(self, pickcode, title="", label="", number=""):
+        pc = _to_text(pickcode)
+        if not pc or not (number or title):
+            return
+
+        def _job():
+            try:
+                self._115_tidy_pc(pc, title, label, number)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=_job, daemon=True).start()
+        except Exception:
+            pass
 
     def _115_search(self, keyword, page=1):
         self._115_require()
@@ -3516,6 +3953,16 @@ class Spider:
                         p115.note_from_cdn_url(pid)
                 except Exception:
                     pass
+                # 播放器若把首点桥接地址原样传回，必须保留 115 直链头：
+                # 302 到 CDN 直链后播放器原样携带 UA/Cookie，缺了会 403
+                if '/proxy?' in pid and 'do=niuc115' in pid:
+                    try:
+                        p115 = getattr(self, 'p115', None)
+                        if p115 is not None:
+                            return p115._115_bridge_result(
+                                '', '', header_url=pid)
+                    except Exception:
+                        pass
                 r = {'parse': 0, 'jx': 0, 'playUrl': '',
                     'url': pid, 'header': header}
                 if '.m3u8' in pid:
@@ -3536,6 +3983,15 @@ class Spider:
                 param = {}
         if not isinstance(param, dict):
             param = {}
+        # 115 首点桥接：播放器请求 do=niuc115 时交给 p115 处理
+        _do = _to_text(param.get('do'))
+        _blob = _to_text(param.get('url') or '')
+        if _do == 'niuc115' or 'do=niuc115' in _blob:
+            try:
+                return self.p115._115_bridge_serve(param)
+            except Exception as e:
+                return [503, 'text/plain',
+                        ('115桥接异常: %s' % e).encode('utf-8'), {}]
         url = param.get('url') or ''
         if '@' in url:
             url = url.split('@', 1)[0]
