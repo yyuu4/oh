@@ -451,6 +451,178 @@ def _115_url_expire(url, ttl=PAN115_URL_TTL):
         pass
     return exp
 
+# ==================== 115 本地播放中转服务 ====================
+# 根因：OK影视 playerContent 阻塞时 App 一直转圈（超过 1 分钟也不杀），
+# 而 115 离线任务动辄 10~60s 才能取链，首点必然卡死。
+# 方案：启一个 127.0.0.1 随机端口的 ThreadingHTTPServer，playerContent
+# 立刻返回本地中转地址；播放器自己连上来，中转在后台等 115 就绪后以
+# 200/206 + Content-Range 直推 CDN 字节流。App 转圈秒停，改由播放器
+# 自身的 loading 态承接等待（msda.py HLS 本地服务同款，已验证可用）。
+_P115_RELAY_SRV = {"base": "", "tried": False, "spider": None}
+_P115_RELAY_LOCK = threading.Lock()
+_P115_RELAY_WAIT = 120.0
+
+
+def _p115_relay_base(spider):
+    """启动/复用 115 本地中转 HTTP 服务，返回 http://127.0.0.1:<port>。"""
+    if _P115_RELAY_SRV["base"]:
+        _P115_RELAY_SRV["spider"] = spider
+        return _P115_RELAY_SRV["base"]
+    if _P115_RELAY_SRV["tried"]:
+        return ""
+    with _P115_RELAY_LOCK:
+        if _P115_RELAY_SRV["base"]:
+            _P115_RELAY_SRV["spider"] = spider
+            return _P115_RELAY_SRV["base"]
+        if _P115_RELAY_SRV["tried"]:
+            return ""
+        _P115_RELAY_SRV["tried"] = True
+        try:
+            try:
+                from http.server import (BaseHTTPRequestHandler,
+                                         ThreadingHTTPServer)
+            except ImportError:   # Python 3.6 无 ThreadingHTTPServer
+                import socketserver
+                from http.server import BaseHTTPRequestHandler, HTTPServer
+
+                class ThreadingHTTPServer(socketserver.ThreadingMixIn,
+                                          HTTPServer):
+                    daemon_threads = True
+
+            class _P115RelayHandler(BaseHTTPRequestHandler):
+                server_version = "niuc-115"
+
+                def log_message(self, fmt, *args):
+                    pass                # 电视端 stdout 很贵，别刷日志
+
+                def do_GET(self):
+                    self._serve(True)
+
+                def do_HEAD(self):
+                    self._serve(False)
+
+                def _serve(self, with_body):
+                    path = (self.path or "").split("?", 1)[0]
+                    if not path.startswith("/niuc115/"):
+                        self.send_error(404)
+                        return
+                    info_hash = path[len("/niuc115/"):].split(
+                        "/", 1)[0].lower()
+                    spider = getattr(self.server, "p115_spider", None)
+                    if spider is None or not info_hash:
+                        self.send_error(503, "115 relay not ready")
+                        return
+                    if info_hash == "__probe__":
+                        # 自检专用：立刻 503，避免触发慢探测导致回环探活超时
+                        self.send_error(503, "probe ok")
+                        return
+                    deadline = time.time() + _P115_RELAY_WAIT
+                    cdn_url = ""
+                    ck = ""
+                    pc_hit = ""
+                    while time.time() < deadline:
+                        try:
+                            url, pc = spider._115_bridge_probe(info_hash, "")
+                        except Exception:
+                            url, pc = "", ""
+                        if url:
+                            cdn_url = url
+                            pc_hit = pc
+                            rec = spider._115_disk_get_url(info_hash) or {}
+                            ck = _to_text(rec.get("ck") or "")
+                            if not ck:
+                                mem = spider._cache_115_url.get(info_hash)
+                                if isinstance(mem, dict):
+                                    ck = _to_text(mem.get("cookie") or "")
+                            break
+                        time.sleep(0.5)
+                    if not cdn_url:
+                        self.send_error(503, "115 offline not ready")
+                        return
+                    if pc_hit:
+                        try:
+                            spider._115_book_async(info_hash, pc_hit)
+                        except Exception:
+                            pass
+                    client_range = self.headers.get("Range", "")
+                    resp = None
+                    responded = False
+                    try:
+                        resp = spider._115_relay_fetch(
+                            cdn_url, ck, client_range)
+                        status = resp.status_code
+                        ctype = resp.headers.get("Content-Type") \
+                            or "video/mp4"
+                        content_range = resp.headers.get(
+                            "Content-Range", "")
+                        accept_ranges = resp.headers.get(
+                            "Accept-Ranges", "bytes")
+                        length = resp.headers.get("Content-Length")
+                        self.send_response(status)
+                        responded = True
+                        self.send_header("Content-Type", ctype)
+                        if length is not None:
+                            self.send_header("Content-Length", str(length))
+                        if content_range:
+                            self.send_header("Content-Range",
+                                             content_range)
+                        if accept_ranges:
+                            self.send_header("Accept-Ranges",
+                                             accept_ranges)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header(
+                            "Access-Control-Allow-Origin", "*")
+                        self.end_headers()
+                        if with_body:
+                            for chunk in resp.iter_content(
+                                    chunk_size=65536):
+                                if chunk:
+                                    self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    except Exception:
+                        if not responded:
+                            try:
+                                self.send_error(502)
+                            except Exception:
+                                pass
+                    finally:
+                        if resp is not None:
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), _P115RelayHandler)
+            httpd.daemon_threads = True
+            httpd.p115_spider = spider
+            t = threading.Thread(target=httpd.serve_forever,
+                                 kwargs={"poll_interval": 0.2})
+            t.daemon = True
+            t.start()
+            base = "http://127.0.0.1:%d" % httpd.server_address[1]
+            # 回环自检：绕开 http_proxy
+            alive = False
+            try:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}))
+                opener.open(base + "/niuc115/__probe__", timeout=3)
+            except Exception as e:
+                alive = getattr(e, "code", None) in (503, 404)
+            if alive:
+                _P115_RELAY_SRV["base"] = base
+                _P115_RELAY_SRV["spider"] = spider
+            else:
+                try:
+                    httpd.shutdown()
+                except Exception:
+                    pass
+                _P115_RELAY_SRV["base"] = ""
+        except Exception:
+            _P115_RELAY_SRV["base"] = ""
+        return _P115_RELAY_SRV["base"]
+
+
 class Pan115Spider:
 
     def __init__(self):
@@ -702,8 +874,14 @@ class Pan115Spider:
             if res.get("url"):
                 self._115_book_async(info_hash, pickcode)
                 return res
-            # 直链瞬未就绪：在 App 容忍时间内重试，绝不返回播放器无法跟随的桥接地址
+            # 直链瞬未就绪：立刻返回本地中转地址，由播放器连中转等就绪推流。
+            # 绝不在 playerContent 里干等（App 会一直转圈）。
             if info_hash:
+                relay = self._115_relay_url(info_hash)
+                if relay:
+                    return {"parse": 0, "jx": 0, "playUrl": "",
+                            "url": relay,
+                            "header": {"User-Agent": PAN115_WEB_UA}}
                 return self._115_play_wait(info_hash, "", "", "", "")
             deadline = time.time() + PAN115_FIRST_WAIT
             while time.time() < deadline:
@@ -1465,7 +1643,17 @@ class Pan115Spider:
                 pass
             return self._115_bridge_result(info_hash, magnet,
                                            title, label, number, "")
-        # 首点短轮询：在 App 容忍时间内把直链拿到并直接返回
+        # 提交离线（破冷却、去重），然后立刻返回本地中转地址：
+        # App 转圈秒停，由播放器自己连中转等 115 就绪并推流。
+        try:
+            self._115_submit_now(info_hash, magnet)
+        except Exception:
+            pass
+        relay = self._115_relay_url(info_hash)
+        if relay:
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": relay,
+                    "header": {"User-Agent": PAN115_WEB_UA}}
+        # 中转起不来时兜底：在 playerContent 内短轮询直链（旧行为）
         return self._115_play_wait(info_hash, magnet, title, label, number)
 
     def _115_play_wait(self, info_hash, magnet, title="", label="", number="",
@@ -1759,6 +1947,33 @@ class Pan115Spider:
                                                    "state": "done"}
                         return res["url"], pick_code
         return "", ""
+
+    def _115_relay_url(self, info_hash):
+        """返回本地中转播放地址 http://127.0.0.1:<port>/niuc115/<hash>。
+        playerContent 立刻返回这个地址，App 转圈秒停；播放器自己连上后由
+        中转服务等 115 就绪并以 200/206 推流。"""
+        h = _to_text(info_hash).lower()
+        if not h:
+            return ""
+        base = _p115_relay_base(self)
+        if not base:
+            return ""
+        return "%s/niuc115/%s" % (base, h)
+
+    def _115_relay_fetch(self, url, cookie, range_header):
+        """中转拉流：带 cookie/UA/Range 请求 115 CDN，返回流式 response。"""
+        self._115_require()
+        headers = {
+            "User-Agent": PAN115_WEB_UA,
+            "Referer": "https://115.com/",
+            "Accept": "*/*",
+        }
+        if cookie:
+            headers["Cookie"] = cookie
+        if range_header:
+            headers["Range"] = range_header
+        return self.session.get(url, headers=headers, stream=True,
+                                timeout=60)
 
     def _115_bridge_serve(self, param):
         """本地桥接：do=niuc115。每跳 ≤~6s，就绪 302→CDN 直链；
