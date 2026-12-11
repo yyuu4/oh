@@ -1207,7 +1207,8 @@ class Pan115Spider:
             self._115_offline_ok[info_hash] = True
         return self._115_result(url, ck)
 
-    def _115_redo_offline(self, info_hash, magnet):
+    def _115_redo_offline(self, info_hash, magnet, title="",
+                          label="", number=""):
         self._115_forget(info_hash)
         self._cache_115_task.pop(info_hash, None)
         try:
@@ -1228,9 +1229,15 @@ class Pan115Spider:
                 if task2:
                     pc2, e2 = self._115_resolve_task_file(task2)
                     if pc2:
-                        r2 = self._115_play_pickcode(pc2, info_hash)
+                        r2 = self._115_play_or_reoffline(
+                            pc2, info_hash, magnet, title, label, number)
                         if r2.get("url"):
                             return r2
+                # 等待超时/取链失败：超时前文件可能已入库，再搜一次
+                alt = self._115_recover_playable(
+                    info_hash, magnet, title, label, number)
+                if alt:
+                    return alt
             except Exception:
                 pass
         return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -1281,6 +1288,36 @@ class Pan115Spider:
                 pass
         return None
 
+    def _115_wait_play_or_recover(self, info_hash, magnet, title="",
+                                  label="", number="", timeout=None):
+        """等待离线完成→取链；超时/取链失败再搜盘兜底（首点不白等）。"""
+        budget = self.pan115_play_wait if timeout is None else timeout
+        try:
+            if budget and budget > 0:
+                task2, _wm = self._115_wait_done_task(
+                    info_hash, timeout=budget)
+                if task2:
+                    pick_code, _err = self._115_resolve_task_file(task2)
+                    if pick_code:
+                        self._cache_115_file[info_hash] = pick_code
+                        self._cache_115_task[info_hash] = {
+                            "ts": time.time(), "state": "done"}
+                        res = self._115_play_or_reoffline(
+                            pick_code, info_hash, magnet,
+                            title, label, number)
+                        if res.get("url"):
+                            self._115_offline_ok[info_hash] = True
+                            return res
+            # 超时或取链失败：等待期间文件可能已入库
+            alt = self._115_recover_playable(
+                info_hash, magnet, title, label, number)
+            if alt:
+                return alt
+        except Exception:
+            pass
+        return {"parse": 0, "jx": 0, "url": "", "header": {},
+                "msg": "请再次点击进入播放"}
+
     def _115_play_or_reoffline(self, pick_code, info_hash, magnet,
                                title="", label="", number=""):
         res = self._115_play_pickcode(pick_code, info_hash)
@@ -1309,7 +1346,8 @@ class Pan115Spider:
         # 「提取码」多为瞬时 API 错误，不触发删任务
         if not dead:
             return res
-        return self._115_redo_offline(info_hash, magnet)
+        return self._115_redo_offline(info_hash, magnet,
+                                      title, label, number)
 
     def _115_search(self, keyword, page=1):
         self._115_require()
@@ -2288,7 +2326,8 @@ class Pan115Spider:
                     info_hash, magnet, title, label, number)
                 if alt:
                     return alt
-                return self._115_redo_offline(info_hash, magnet)
+                return self._115_redo_offline(info_hash, magnet,
+                                              title, label, number)
         if not task:
             disk_name = (self._115_last_name.get(info_hash)
                          or self._115_magnet_name(magnet))
@@ -2312,46 +2351,22 @@ class Pan115Spider:
                                                "state": "downloading",
                                                "pct": pct, "msg": msg}
             if self.pan115_play_wait > 0:
-                task2, wait_msg = self._115_wait_done_task(
-                    info_hash, timeout=self.pan115_play_wait)
-                if task2:
-                    pick_code, err = self._115_resolve_task_file(task2)
-                    if pick_code:
-                        self._cache_115_file[info_hash] = pick_code
-                        self._cache_115_task[info_hash] = {
-                            "ts": time.time(), "state": "done"}
-                        res = self._115_play_or_reoffline(
-                            pick_code, info_hash, magnet)
-                        if res.get("url"):
-                            self._115_offline_ok[info_hash] = True
-                        return res
-                return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": "请再次点击进入播放"}
+                return self._115_wait_play_or_recover(
+                    info_hash, magnet, title, label, number)
+            # 不等待时：超时前文件可能已在盘上，仍搜一次
+            alt = self._115_recover_playable(
+                info_hash, magnet, title, label, number)
+            if alt:
+                return alt
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "请再次点击进入播放"}
 
         now = time.time()
         if now - self._115_last_submit.get(info_hash, 0) < \
                 PAN115_SUBMIT_COOLDOWN:
-
-            if self.pan115_play_wait > 0:
-                task2, wait_msg = self._115_wait_done_task(
-                    info_hash, timeout=self.pan115_play_wait)
-                if task2:
-                    pick_code, err = self._115_resolve_task_file(task2)
-                    if pick_code:
-                        self._cache_115_file[info_hash] = pick_code
-                        self._cache_115_task[info_hash] = {
-                            "ts": time.time(), "state": "done"}
-                        res = self._115_play_or_reoffline(
-                            pick_code, info_hash, magnet)
-                        if res.get("url"):
-                            self._115_offline_ok[info_hash] = True
-                        return res
-                return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": "请再次点击进入播放"}
-            return {"parse": 0, "jx": 0, "url": "", "header": {},
-                    "msg": "请再次点击进入播放"}
+            # 冷却内：可能 prewarm 刚提交，等待完成并搜盘兜底
+            return self._115_wait_play_or_recover(
+                info_hash, magnet, title, label, number)
 
         with self._offline_lock:
             inflight = info_hash in self._offline_pending
@@ -2369,28 +2384,13 @@ class Pan115Spider:
                     if pick_code:
                         self._cache_115_file[info_hash] = pick_code
                         res = self._115_play_or_reoffline(
-                            pick_code, info_hash, magnet)
+                            pick_code, info_hash, magnet, title, label, number)
                         if res.get("url"):
                             self._115_offline_ok[info_hash] = True
-                        return res
-            if self.pan115_play_wait > 0:
-                task2, wait_msg = self._115_wait_done_task(
-                    info_hash, timeout=self.pan115_play_wait)
-                if task2:
-                    pick_code, err = self._115_resolve_task_file(task2)
-                    if pick_code:
-                        self._cache_115_file[info_hash] = pick_code
-                        self._cache_115_task[info_hash] = {
-                            "ts": time.time(), "state": "done"}
-                        res = self._115_play_or_reoffline(
-                            pick_code, info_hash, magnet)
-                        if res.get("url"):
-                            self._115_offline_ok[info_hash] = True
-                        return res
-                return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": "请再次点击进入播放"}
-            return {"parse": 0, "jx": 0, "url": "", "header": {},
-                    "msg": "请再次点击进入播放"}
+                            return res
+            # prewarm 占用中：等待其提交完成并取链/搜盘
+            return self._115_wait_play_or_recover(
+                info_hash, magnet, title, label, number)
 
         try:
             ok, err = self._115_offline_add(magnet)
@@ -2420,14 +2420,14 @@ class Pan115Spider:
                         with self._offline_lock:
                             self._offline_pending.discard(info_hash)
                         res = self._115_play_or_reoffline(
-                            pick_code, info_hash, magnet)
+                            pick_code, info_hash, magnet, title, label, number)
                         if res.get("url"):
                             self._115_offline_ok[info_hash] = True
                         return res
                 with self._offline_lock:
                     self._offline_pending.discard(info_hash)
-                return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": "请再次点击进入播放"}
+                return self._115_wait_play_or_recover(
+                    info_hash, magnet, title, label, number, timeout=0)
             with self._offline_lock:
                 self._offline_pending.discard(info_hash)
             return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -2435,30 +2435,20 @@ class Pan115Spider:
 
         self._cache_115_task[info_hash] = {"ts": now, "state": "submitted"}
 
-        if self.pan115_play_wait > 0:
-            try:
-                task, wait_msg = self._115_wait_done_task(
-                    info_hash, timeout=self.pan115_play_wait)
-                if task:
-                    pick_code, err3 = self._115_resolve_task_file(task)
-                    if pick_code:
-                        self._cache_115_file[info_hash] = pick_code
-                        self._cache_115_task[info_hash] = {
-                            "ts": time.time(), "state": "done"}
-                        res = self._115_play_or_reoffline(
-                            pick_code, info_hash, magnet)
-                        if res.get("url"):
-                            self._115_offline_ok[info_hash] = True
-                        return res
-                return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": "请再次点击进入播放"}
-            finally:
-                with self._offline_lock:
-                    self._offline_pending.discard(info_hash)
-        with self._offline_lock:
-            self._offline_pending.discard(info_hash)
-        return {"parse": 0, "jx": 0, "url": "", "header": {},
-                "msg": "请再次点击进入播放"}
+        try:
+            if self.pan115_play_wait > 0:
+                return self._115_wait_play_or_recover(
+                    info_hash, magnet, title, label, number)
+            # 不等待：提交后仍搜一次盘（可能秒完成）
+            alt = self._115_recover_playable(
+                info_hash, magnet, title, label, number)
+            if alt:
+                return alt
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "请再次点击进入播放"}
+        finally:
+            with self._offline_lock:
+                self._offline_pending.discard(info_hash)
 
     def _115_wait_done_task(self, info_hash, timeout=None):
         budget = self.pan115_timeout if timeout is None \
@@ -2481,6 +2471,19 @@ class Pan115Spider:
                     return None, msg
                 last = "%d%%" % pct
                 if time.time() >= deadline:
+                    # 超时前全量再找一次：first_only 可能漏掉非首页任务
+                    try:
+                        task = self._115_find_task_safe(
+                            info_hash, ttl=0, first_only=False)
+                        done, failed, pct, msg, pc = \
+                            self._115_task_detail(task)
+                        if done and task:
+                            return task, ""
+                        if failed:
+                            return None, msg
+                        last = "%d%%" % pct
+                    except Exception:
+                        pass
                     return None, last
                 time.sleep(PAN115_POLL_FAST if i <= 8
                            else PAN115_POLL_INTERVAL)
