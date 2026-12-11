@@ -130,8 +130,9 @@ PAN115_POLL_INTERVAL = 1
 PAN115_PLAY_WAIT = 30
 PAN115_SKIP_KEYWORDS = ("sample", "trailer", "preview", "预告", "预告片",
     "cm.", "cm_", "-cm", "_cm")
-PAN115_OFFLINE_DIR_NAMES = ("云下载", "离线下载")
-PAN115_OFFLINE_DIR_CID = "3433001084296100958"
+PAN115_OFFLINE_DIR_NAMES = ("云下载", "离线下载", "磁力离线")
+# 旧硬编码 cid 已失效（列它返回根目录）；置空 → 只信动态发现的离线根
+PAN115_OFFLINE_DIR_CID = ""
 
 PAN115_URL_TTL = 1800
 PAN115_SUBMIT_COOLDOWN = 8
@@ -425,7 +426,9 @@ def _115_disk_load():
     url = data.get("u") if isinstance(data.get("u"), dict) else {}
     f = data.get("f") if isinstance(data.get("f"), dict) else {}
     n = data.get("n") if isinstance(data.get("n"), dict) else {}
-    return {"pc": pc, "u": url, "f": f, "n": n}
+    # 离线已成功标记：跨重启保留，详情首开不依赖内存 offline_ok/任务列表
+    ok = data.get("ok") if isinstance(data.get("ok"), dict) else {}
+    return {"pc": pc, "u": url, "f": f, "n": n, "ok": ok}
 
 def _115_disk_save(data):
     path = _115_cache_path()
@@ -654,6 +657,14 @@ class Pan115Spider:
         self._115_task_list1_ts = 0.0
         self._115_task_list1_tasks = []
         self._115_disk_data = _115_disk_load()
+        # 从磁盘 ok 表回填 offline_ok：跨重启/任务列表清空后详情首开仍显示成功
+        try:
+            for _hk in (self._115_disk_data.get("ok") or {}):
+                _hk2 = _to_text(_hk).lower()
+                if _hk2:
+                    self._115_offline_ok[_hk2] = True
+        except Exception:
+            pass
         self._115_active_wait = 0
         self._115_monitor_thread = None
         self._115_monitor_stop = False
@@ -973,7 +984,8 @@ class Pan115Spider:
         except Exception:
             return ""
 
-    def _115_disk_put(self, h, pc="", url="", ck="", fid="", name=""):
+    def _115_disk_put(self, h, pc="", url="", ck="", fid="", name="",
+                      ok=False):
         h = (h or "").lower()
         if not h:
             return
@@ -988,6 +1000,9 @@ class Pan115Spider:
                 self._115_disk_data["f"][h] = fid
             if name:
                 self._115_disk_data.setdefault("n", {})[h] = name
+            if ok:
+                # 离线成功标记落盘：跨重启/任务列表清空后详情首开仍能识别
+                self._115_disk_data.setdefault("ok", {})[h] = 1
             self._115_disk_flush()
         except Exception:
             pass
@@ -1029,7 +1044,15 @@ class Pan115Spider:
     def _115_offline_add(self, magnet):
         self._115_require()
         url = "https://115.com/web/lixian/?ct=lixian&ac=add_task_urls"
-        post_data = {"url[0]": magnet, "wp_save_path": self.pan115_save_path,
+        # 新离线落到「云下载」根（动态发现），使命名单独可见；
+        # 默认 "0" 会落到根目录/任务夹，tidy 找不到根。
+        sp = _to_text(self.pan115_save_path or "")
+        if not sp or sp == "0":
+            try:
+                sp = self._115_cloud_root()
+            except Exception:
+                sp = "0"
+        post_data = {"url[0]": magnet, "wp_save_path": sp,
                      "appVer": PAN115_APP_VER}
         r = self.session.post(url,
                               headers=self._115_headers(
@@ -1231,8 +1254,10 @@ class Pan115Spider:
             return []
 
     def _115_offline_cids(self):
-        """115 BT/磁力离线的落点目录（云下载等），动态从根目录定位。"""
+        """115 BT/磁力离线的落点目录（云下载等），动态从根目录定位。
+        同时缓存「云下载」根 cid → _115_cloud_root()，供 save_path/tidy 用。"""
         out = []
+        cloud = ""
         try:
             for it in self._115_list_dir("0"):
                 nm = _to_text(it.get("n") or it.get("name"))
@@ -1241,11 +1266,34 @@ class Pan115Spider:
                     cid = _to_text(it.get("fid") or it.get("cid"))
                     if cid and cid not in out:
                         out.append(cid)
+                    if not cloud and nm == "云下载":
+                        cloud = cid
         except Exception:
             pass
         if PAN115_OFFLINE_DIR_CID and PAN115_OFFLINE_DIR_CID not in out:
             out.append(PAN115_OFFLINE_DIR_CID)
+        if cloud:
+            try:
+                self._115_cloud_cid = cloud
+            except Exception:
+                pass
         return out
+
+    def _115_cloud_root(self):
+        """云下载根 cid：优先动态发现；失败退回第一个离线根/根目录。"""
+        cid = _to_text(getattr(self, "_115_cloud_cid", "") or "")
+        if cid:
+            return cid
+        try:
+            for c in self._115_offline_cids():
+                cid = _to_text(getattr(self, "_115_cloud_cid", "") or "")
+                if cid:
+                    return cid
+                if c:
+                    return c
+        except Exception:
+            pass
+        return "0"
 
     @staticmethod
     def _115_magnet_name(magnet):
@@ -2992,7 +3040,7 @@ class Pan115Spider:
             return False
 
     def _115_find_file_loc(self, pickcode):
-        """定位 pickcode 文件当前位置。
+        """定位 pickcode 文件当前位置（全局：离线根 + 根目录 + 一层子目录）。
         返回 (fid, name, parent_cid, offline_root_cid)：
         parent_cid=文件所在文件夹；offline_root_cid=云下载等离线根。
         已在根目录时 parent_cid==offline_root_cid；找不到返回 ("","","","")。"""
@@ -3000,7 +3048,11 @@ class Pan115Spider:
         if not pc:
             return "", "", "", ""
         try:
-            for root_cid in self._115_offline_cids():
+            roots = list(self._115_offline_cids())
+            # 根目录也要搜：save_path=0 / look 等非离线根下的任务夹
+            if "0" not in roots:
+                roots.append("0")
+            for root_cid in roots:
                 items = [x for x in self._115_list_dir(root_cid)
                          if isinstance(x, dict)]
                 for it in items:
@@ -3023,6 +3075,34 @@ class Pan115Spider:
                             name = _to_text(sub.get("n") or sub.get("name"))
                             if fid:
                                 return fid, name, folder_fid, root_cid
+                        # 再深一层：look/noname/xxx 这类嵌套任务夹
+                        if _safe_int(sub.get("fc"), -1) != 0:
+                            continue
+                        sub_fid = _to_text(sub.get("fid") or sub.get("cid"))
+                        if not sub_fid:
+                            continue
+                        for deep in self._115_list_dir(sub_fid):
+                            if not isinstance(deep, dict):
+                                continue
+                            if _to_text(deep.get("pc")) == pc:
+                                fid = _to_text(
+                                    deep.get("fid") or deep.get("cid"))
+                                name = _to_text(
+                                    deep.get("n") or deep.get("name"))
+                                if fid:
+                                    return fid, name, sub_fid, root_cid
+        except Exception:
+            pass
+        # 兜底：搜盘按 pickcode（全局，不依赖目录遍历）
+        try:
+            data = self._115_search("", page=1)
+            # search 接口不带 pick_code 时用 name 搜不到；改走 fid 反查
+        except Exception:
+            pass
+        try:
+            fid, name = self._115_fid_of_pc(pc)
+            if fid:
+                return fid, name, "", self._115_cloud_root()
         except Exception:
             pass
         return "", "", "", ""
@@ -3059,8 +3139,10 @@ class Pan115Spider:
             if new and new != orig:
                 self._115_rename(fid, new)
             # 移出 BT 任务文件夹 → 云下载根，使命名单独可见
-            if parent_cid and root_cid and parent_cid != root_cid:
-                if self._115_move(root_cid, fid):
+            # 目标恒为云下载根（不是 find 返回的任意 root）
+            cloud = self._115_cloud_root()
+            if parent_cid and parent_cid != cloud:
+                if self._115_move(cloud, fid):
                     try:
                         kids = [x for x in self._115_list_dir(parent_cid)
                                 if isinstance(x, dict)]
@@ -3445,6 +3527,12 @@ class Pan115Spider:
                 # 离线完成即记成功：详情首开（播放前）简介就能显示，
                 # 不必等第二次点开或先播一次。
                 self._115_offline_ok[h] = True
+                # 无条件落盘 pc+ok：取链失败/任务列表清空/重启后，
+                # 详情首开仍能识别「115已离线成功」（不依赖 play_pickcode 成功）
+                try:
+                    self._115_disk_put(h, pc=pick_code, ok=True)
+                except Exception:
+                    pass
                 # 命名并移出 BT 任务夹 → 云下载根，使命名单独可见
                 # （原先只有播放路径才 tidy，后台下完会一直留在任务文件夹）
                 try:
@@ -4280,6 +4368,12 @@ class Spider:
                                 hit = True
                                 break
                             try:
+                                # 磁盘 ok 表（跨重启持久化）优先于内存
+                                disk_ok = (
+                                    p115._115_disk_data.get("ok") or {})
+                                if hh in disk_ok:
+                                    hit = True
+                                    break
                                 if (p115._cache_115_file.get(hh)
                                         or p115._115_disk_get_pc(hh)):
                                     hit = True
@@ -4291,6 +4385,33 @@ class Spider:
                                     break
                             except Exception:
                                 continue
+                    # 搜盘兜底：任务列表已清空、内存/磁盘无 hash 时，
+                    # 按番号在网盘找到已命名视频 → 离线成功（首开播放前）
+                    if not hit:
+                        try:
+                            vod_name = _to_text(
+                                arr[0].get("vod_name") or "")
+                            nm2 = re.match(
+                                r'^\[?([A-Za-z][A-Za-z0-9]{1,15}'
+                                r'[-_ ]?\d{2,8})\]?', vod_name)
+                            kw = (nm2.group(1).replace("_", "-")
+                                  if nm2 else vod_name)
+                            if kw:
+                                pc_s, _e2 = p115._115_pick_from_search(kw)
+                                if pc_s:
+                                    hit = True
+                                    # 回填 hash→ok，下次不再搜盘
+                                    for m3 in re.finditer(
+                                            r"btih:([A-Za-z0-9]+)",
+                                            play_url, re.I):
+                                        try:
+                                            p115._115_disk_put(
+                                                m3.group(1).lower(),
+                                                pc=pc_s, ok=True)
+                                        except Exception:
+                                            pass
+                        except Exception:
+                            pass
                     if hit:
                         succ = "115已离线成功"
                         c2 = _to_text(arr[0].get("vod_content") or "")
