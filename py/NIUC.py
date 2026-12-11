@@ -151,15 +151,14 @@ PAN115_FILE_URL_TTL = 1500
 PAN115_FILE_URL_FAIL_TTL = 10
 PAN115_FILE_URL_CACHE_MAX = 200
 PAN115_DISK_CACHE_MAX = 400
-# 首点桥接：playerContent 只做 ≤FAST_BUDGET 的快速取链，未就绪立刻返回
-# 本地桥接地址（127.0.0.1:port/proxy?do=niuc115），由播放器在桥接连接内
-# 等待离线完成再 302 到 CDN 直链——避免首点在等待离线上阻塞十几秒被
-# App 掐断、必须"第二次点击才能播"的问题。
-PAN115_BRIDGE = True
+# 首点策略：OK影视 播放器不跟随本地代理 302（桥接地址只会一直转圈），
+# 因此一律在 playerContent 内短轮询把直链拿到后直接返回，绝不返回桥接地址。
+PAN115_BRIDGE = False
 PAN115_BRIDGE_PORT = 9978
 PAN115_BRIDGE_HOP_WAIT = 1.2
 PAN115_BRIDGE_MAX_HOPS = 18
-PAN115_FAST_BUDGET = 4.0
+PAN115_FAST_BUDGET = 2.0
+PAN115_FIRST_WAIT = 25.0
 P115_DELAY_DELETE = 0
 P115_KEEP_PREV = 0
 
@@ -700,9 +699,15 @@ class Pan115Spider:
             res = self._115_play_pickcode(pickcode, info_hash)
             if res.get("url"):
                 return res
-            # 取链瞬败不再让首点直接报错：交给桥接短轮询重试
-            if self._115_bridge_ok():
-                return self._115_bridge_result(info_hash, "", pc=pickcode)
+            # 直链瞬未就绪：在 App 容忍时间内重试，绝不返回播放器无法跟随的桥接地址
+            if info_hash:
+                return self._115_play_wait(info_hash, "", "", "", "")
+            deadline = time.time() + PAN115_FIRST_WAIT
+            while time.time() < deadline:
+                time.sleep(0.8)
+                res = self._115_play_pickcode(pickcode, info_hash)
+                if res.get("url"):
+                    return res
             return res
         return {"parse": 0, "jx": 0, "url": "", "header": {},
                 "msg": "不支持的播放参数"}
@@ -927,7 +932,37 @@ class Pan115Spider:
         tasks = self._115_collect_tasks(max_age=ttl)
         self._115_task_list_tasks = tasks
         self._115_task_list_ts = now
+        self._115_persist_task_pcs(tasks)
         return tasks
+
+    def _115_persist_task_pcs(self, tasks):
+        """把已完成任务的 hash→pickcode 落盘，下次冷启动首点可直接取链，
+        不必再全量扫任务列表（盒子端网络慢时这是首点转圈的主因之一）。"""
+        try:
+            pcs = self._115_disk_data.get("pc")
+            if not isinstance(pcs, dict):
+                return
+            if len(pcs) >= PAN115_DISK_CACHE_MAX:
+                return
+            changed = False
+            for t in tasks or []:
+                try:
+                    done, failed, pct, msg, pc = self._115_task_detail(t)
+                    if not (done and pc):
+                        continue
+                    hh = _to_text(t.get("info_hash")).lower()
+                    if not hh or pcs.get(hh) == pc:
+                        continue
+                    pcs[hh] = pc
+                    changed = True
+                except Exception:
+                    continue
+                if len(pcs) >= PAN115_DISK_CACHE_MAX:
+                    break
+            if changed:
+                self._115_disk_flush()
+        except Exception:
+            pass
 
     def _115_invalidate_task_list(self):
         self._115_task_list_ts = 0.0
@@ -1415,7 +1450,7 @@ class Pan115Spider:
         if isinstance(res, dict) and res.get("url"):
             return res
         msg0 = _to_text(res.get("msg")) if isinstance(res, dict) else ""
-        # 任务失败/参数问题没必要桥接，直接透出（与旧行为一致）
+        # 任务失败/参数问题没必要等待，直接透出（与旧行为一致）
         if "任务失败" in msg0 or "info_hash" in msg0 or "Cookie" in msg0:
             return res
         if self._115_bridge_ok():
@@ -1425,7 +1460,60 @@ class Pan115Spider:
                 pass
             return self._115_bridge_result(info_hash, magnet,
                                            title, label, number, "")
-        return self._submit_offline_115(magnet, title, label, number)
+        # 首点短轮询：在 App 容忍时间内把直链拿到并直接返回
+        return self._115_play_wait(info_hash, magnet, title, label, number)
+
+    def _115_play_wait(self, info_hash, magnet, title="", label="", number="",
+                       wait=None):
+        """首点直链等待：轮询缓存/任务/搜盘，最多 wait 秒。
+        拿到直链直接返回（播放器无需跳转）；超时返回可读提示。"""
+        h = _to_text(info_hash).lower()
+        if wait is None:
+            wait = float(getattr(self, "pan115_first_wait", PAN115_FIRST_WAIT))
+        if magnet:
+            try:
+                self._115_submit_now(h, magnet)
+            except Exception:
+                pass
+        deadline = time.time() + max(0.0, wait)
+        pc_hint = _to_text(self._cache_115_file.get(h)
+                           or self._115_disk_get_pc(h) or "")
+        while True:
+            url, pc_hit = self._115_bridge_probe(h, pc_hint)
+            if url:
+                self._115_book_async(h, pc_hit)
+                self._115_tidy_async(pc_hit, title, label, number)
+                rec = self._115_disk_get_url(h) or {}
+                ck = _to_text(rec.get("ck") or "")
+                if not ck:
+                    mem = self._cache_115_url.get(h)
+                    if isinstance(mem, dict):
+                        ck = _to_text(mem.get("cookie") or "")
+                return self._115_result(url, ck) if ck \
+                    else {"parse": 0, "jx": 0, "playUrl": "", "url": url,
+                          "header": {"User-Agent": PAN115_WEB_UA,
+                                     "Cookie": self.cookie,
+                                     "Referer": "https://115.com/"}}
+            if time.time() >= deadline:
+                break
+            time.sleep(0.7)
+        t = self._cache_115_task.get(h)
+        if isinstance(t, dict) and t.get("state") == "failed":
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "115离线任务失败: %s" % (t.get("msg") or "离线下载失败")}
+        if isinstance(t, dict) and t.get("state") in ("submitted", "downloading"):
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "115仍在离线（已等待%.0fs），请稍后重试" % wait}
+        task = self._115_find_task_safe(h)
+        if task:
+            done, failed, pct, msg, pc = self._115_task_detail(task)
+            if failed:
+                return {"parse": 0, "jx": 0, "url": "", "header": {},
+                        "msg": "115离线任务失败: %s" % (msg or "离线下载失败")}
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "115离线进行中(%s)，请稍后重试" % (pct or 0)}
+        return {"parse": 0, "jx": 0, "url": "", "header": {},
+                "msg": "115离线暂未就绪，请稍后重试"}
 
     def _115_play_fast(self, info_hash, magnet, title="", label="", number=""):
         """首点快速尝试（预算约 3.5s）：只扫缓存/盘上/已完成任务/番号搜盘，
@@ -1440,8 +1528,9 @@ class Pan115Spider:
 
         cached_pc = self._cache_115_file.get(h)
         if cached_pc:
-            res = self._115_play_pickcode(cached_pc, h)
+            res = self._115_play_pickcode(cached_pc, h, remember=False)
             if res.get("url"):
+                self._115_book_async(h, cached_pc)
                 self._115_tidy_async(cached_pc, title, label, number)
                 return res
             self._cache_115_file.pop(h, None)
@@ -1460,8 +1549,9 @@ class Pan115Spider:
                                     hit_url.get("ck") or "")
         disk_pc = self._115_disk_get_pc(h)
         if disk_pc:
-            res = self._115_play_pickcode(disk_pc, h)
+            res = self._115_play_pickcode(disk_pc, h, remember=False)
             if res.get("url"):
+                self._115_book_async(h, disk_pc)
                 self._115_tidy_async(disk_pc, title, label, number)
                 return res
             self._115_disk_drop_pc(h)
@@ -1475,11 +1565,29 @@ class Pan115Spider:
                         "msg": "115离线任务失败: %s"
                                % (msg or "离线下载失败")}
             if done:
+                # 快路：先直接用任务 pick_code 取链（约 0.2s），
+                # 失败再走列目录定位，避免首点把时间耗在多级探测上
+                res = None
+                tpc = _to_text(pc or task.get("pick_code") or "")
+                if tpc:
+                    res = self._115_play_pickcode(tpc, h, remember=False)
+                    if res.get("url"):
+                        self._115_book_async(h, tpc)
+                        self._115_tidy_async(tpc, title, label, number)
+                        self._cache_115_file[h] = tpc
+                        self._cache_115_task[h] = {"ts": time.time(),
+                                                   "state": "done"}
+                        self._115_offline_ok[h] = True
+                        self._115_disk_put(h, pc=tpc,
+                                           url=res.get("url"),
+                                           ck=(res.get("header") or {}).get(
+                                               "Cookie"))
+                        return res
                 pick_code, err = self._115_resolve_task_file(task)
                 if pick_code:
-                    # 只做一次取链（内含一次重试），不再长等——慢路径归桥接
-                    res = self._115_play_pickcode(pick_code, h)
+                    res = self._115_play_pickcode(pick_code, h, remember=False)
                     if res.get("url"):
+                        self._115_book_async(h, pick_code)
                         self._115_tidy_async(pick_code, title, label, number)
                         self._cache_115_file[h] = pick_code
                         self._cache_115_task[h] = {"ts": time.time(),
@@ -1493,8 +1601,9 @@ class Pan115Spider:
             try:
                 pc_s, _err = self._115_pick_from_search(kw)
                 if pc_s:
-                    res = self._115_play_pickcode(pc_s, h)
+                    res = self._115_play_pickcode(pc_s, h, remember=False)
                     if res.get("url"):
+                        self._115_book_async(h, pc_s)
                         sf = _to_text(self._115_search_fid.get(pc_s) or "")
                         if sf:
                             self._115_last_fid[h] = sf
