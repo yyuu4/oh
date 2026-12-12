@@ -4342,14 +4342,16 @@ class Spider:
                         succ = "115文件已离线成功"
                         c2 = _to_text(arr[0].get("vod_content") or "")
                         if succ not in c2:
-                            tail = "\n" + succ
-                            base = c2[:max(0, 1200 - len(tail))].rstrip()
-                            arr[0]["vod_content"] = (base + tail).strip()
+                            # OK影视简介会折叠，放末尾可能看不到；成功状态必须
+                            # 占第一行，长简介截断时也不能把提示裁掉。
+                            arr[0]["vod_content"] = (
+                                succ + ("\n" + c2 if c2 else ""))[:1200]
                             arr[0]["vod_desc"] = arr[0]["vod_content"]
                         b2 = _to_text(arr[0].get("vod_blurb") or "")
                         if succ not in b2:
+                            # 标题下方摘要通常只有一行，成功提示同样放最前面。
                             arr[0]["vod_blurb"] = (
-                                (b2 + " | " + succ).strip()
+                                (succ + " | " + b2).strip()
                                 if b2 else succ
                             )
             return {"list": arr}
