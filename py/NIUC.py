@@ -1632,6 +1632,62 @@ class Pan115Spider:
         return bool(getattr(self, "pan115_bridge", True)) and \
             bool(self.cookie)
 
+    def _115_wait_detail_offline(self, info_hashes):
+        """详情页等待离线成功，返回已成功 hash 集合。
+        只等待当前详情里的磁力；任一文件确认可播即返回，让简介能在首次
+        播放前显示成功。失败/超时正常打开详情，但绝不误报成功。"""
+        hashes = []
+        for h in info_hashes or []:
+            h = _to_text(h).lower()
+            if h and h not in hashes:
+                hashes.append(h)
+        if not hashes or not self.cookie:
+            return set()
+        try:
+            wait = max(0.0, float(getattr(
+                self, "pan115_first_wait", PAN115_FIRST_WAIT)))
+        except Exception:
+            wait = PAN115_FIRST_WAIT
+        if wait <= 0:
+            return set()
+        deadline = time.time() + wait
+        failed = set()
+        while time.time() < deadline:
+            # 内存/磁盘已有可播文件时立即成功，不再等待其他集数。
+            for h in hashes:
+                if self._115_offline_ok.get(h) \
+                        or self._cache_115_file.get(h) \
+                        or self._115_disk_get_pc(h) \
+                        or self._115_disk_get_url(h):
+                    self._115_offline_ok[h] = True
+                    return {h}
+            try:
+                tasks = self._115_cached_task_list(ttl=1.0)
+            except Exception:
+                tasks = []
+            for task in tasks or []:
+                try:
+                    h = _to_text(task.get("info_hash")).lower()
+                    if h not in hashes:
+                        continue
+                    done, is_failed, pct, msg, pc = \
+                        self._115_task_detail(task)
+                    # file_id 也能证明离线文件已落盘，不能只认 pick_code。
+                    if done and (pc or _to_text(task.get("file_id"))):
+                        self._115_offline_ok[h] = True
+                        self._cache_115_task[h] = {
+                            "ts": time.time(), "state": "done"}
+                        return {h}
+                    if is_failed:
+                        failed.add(h)
+                except Exception:
+                    continue
+            # 当前详情的磁力全部明确失败时不必空等到超时。
+            if len(failed) == len(hashes):
+                break
+            time.sleep(1.0)
+        return {h for h in hashes if self._115_offline_ok.get(h)}
+
     def _115_play_entry(self, magnet, title="", label="", number=""):
         """115 播放统一入口：≤3.5s 快速取链，拿不到就交本地桥接，
         绝不在 playerContent 里干等离线（那正是"二次点击才能播"的根因）。"""
@@ -4263,6 +4319,16 @@ class Spider:
                 p115 = getattr(self, "p115", None)
                 if p115 is not None and getattr(
                         p115, "enable_offline_115", False):
+                    # 首次打开详情也先等离线结果，再生成简介；这样首次播放前
+                    # 就能看到成功提示，不依赖播放后刷新当前详情页。
+                    detail_play_url = _to_text(
+                        arr[0].get("vod_play_url") or "")
+                    detail_hashes = [m.group(1).lower() for m in re.finditer(
+                        r"btih:([A-Za-z0-9]+)", detail_play_url, re.I)]
+                    try:
+                        p115._115_wait_detail_offline(detail_hashes)
+                    except Exception:
+                        pass
                     # _attach_pans → _p115_eps 在详情返回前检查任务/缓存；
                     # 只有确认已离线才显示成功，未提交和下载中均不显示。
                     ok_map = getattr(p115, "_115_offline_ok", None) or {}
