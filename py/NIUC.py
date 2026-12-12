@@ -913,6 +913,21 @@ class Pan115Spider:
                 except Exception:
                     pass
             res = self._115_play_pickcode(pickcode, info_hash, remember=False)
+            # 任务级 pick_code 在 downurl 常回 url:false（file_size=0）；
+            # 用任务解析出文件级 pc 再取一次（对齐 Trae 首点能播）。
+            if not res.get("url") and info_hash and not self._115_is_blocked():
+                try:
+                    task = self._115_find_task_safe(info_hash)
+                    if task:
+                        file_pc, _e = self._115_resolve_task_file(task)
+                        if file_pc and file_pc != pickcode:
+                            res2 = self._115_play_pickcode(
+                                file_pc, info_hash, remember=False)
+                            if res2.get("url"):
+                                res = res2
+                                pickcode = file_pc
+                except Exception:
+                    pass
             if res.get("url"):
                 # 记账丢后台；tidy 不在首点热路径（全盘扫易触发 115 风控）
                 self._115_book_async(info_hash, pickcode)
@@ -1089,19 +1104,21 @@ class Pan115Spider:
                               data=post_data, timeout=30)
         ctype = _to_text(r.headers.get("Content-Type") or "").lower()
         status = getattr(r, "status_code", 0) or 0
-        if status == 405 or "html" in ctype:
+        text = _to_text(getattr(r, "text", "") or "")
+        looks_json = text.lstrip()[:1] in ("{", "[")
+        if status == 405 or (not looks_json and "html" in ctype):
             self._115_mark_blocked("add %s" % status, secs=180)
             return False, "115接口被拦截(HTTP %s)" % status
-        try:
-            result = r.json()
-        except Exception:
-            return True, ""
+        result = _115_json(text, {})
         if isinstance(result, dict) and result.get("state"):
             return True, ""
-        if isinstance(result, dict):
+        if isinstance(result, dict) and result:
             msg = _to_text(result.get("error_msg") or result.get("message")
                            or result.get("errmsg"))
             return False, msg or "添加离线任务失败"
+        # 非 JSON/空：对齐 Trae 乐观返回（任务列表稍后能对上）
+        if looks_json:
+            return True, ""
         return False, "添加离线任务失败"
 
     def _115_task_list(self, page=1):
@@ -1115,10 +1132,12 @@ class Pan115Spider:
                              timeout=15)
         ctype = _to_text(r.headers.get("Content-Type") or "").lower()
         status = getattr(r, "status_code", 0) or 0
-        if status == 405 or "html" in ctype:
+        text = _to_text(getattr(r, "text", "") or "")
+        looks_json = text.lstrip()[:1] in ("{", "[")
+        if status == 405 or (not looks_json and "html" in ctype):
             self._115_mark_blocked("tasks %s" % status, secs=180)
             return []
-        data = _115_json(r.text, {})
+        data = _115_json(text, {})
         tasks = data.get("tasks") if isinstance(data, dict) else None
         return tasks if isinstance(tasks, list) else []
 
@@ -1292,10 +1311,13 @@ class Pan115Spider:
                 timeout=20)
             ctype = _to_text(r.headers.get("Content-Type") or "").lower()
             status = getattr(r, "status_code", 0) or 0
-            if status == 405 or "html" in ctype:
+            text = _to_text(getattr(r, "text", "") or "")
+            looks_json = text.lstrip()[:1] in ("{", "[")
+            # 成功响应常是 text/html+JSON；只有 405 或正文不是 JSON 才熔断
+            if status == 405 or (not looks_json and "html" in ctype):
                 self._115_mark_blocked("list 405", secs=180)
                 return []
-            d = _115_json(r.text, {})
+            d = _115_json(text, {})
             arr = d.get("data") if isinstance(d.get("data"), list) else []
             return arr
         except Exception:
@@ -1461,28 +1483,28 @@ class Pan115Spider:
             "Origin": "https://115.com",
         }
         r = self.session.post(url, data=body, headers=headers, timeout=20)
-        # 405/HTML 错误页（阿里云风控）不能当成功：先看状态与类型
+        # 115 真实成功响应也常是 text/html + JSON 正文；不能按 ctype 含
+        # html 就当阿里云风控。只拦：HTTP 405，或正文不是 JSON（真 HTML 错误页）。
         ctype = _to_text(r.headers.get("Content-Type") or "").lower()
         status = getattr(r, "status_code", 0) or 0
-        if status != 200 or "json" not in ctype:
-            if status == 405 or "html" in ctype:
-                self._115_mark_blocked("405 html", secs=180)
-                return "", self.cookie, (
-                    "115接口被拦截(HTTP %s)，请稍后重试" % status)
-            # 非 JSON 也别把正文里的杂链接当直链
-            if "json" not in ctype and not _to_text(r.text or "").lstrip()[:1] in ("{", "["):
-                self._115_mark_blocked("non-json", secs=60)
-                return "", self.cookie, (
-                    "115取链响应异常(HTTP %s, %s)" % (status, ctype[:40]))
+        text = _to_text(getattr(r, "text", "") or "")
+        looks_json = text.lstrip()[:1] in ("{", "[")
+        if status == 405 or (not looks_json and "html" in ctype):
+            self._115_mark_blocked("405 html", secs=180)
+            return "", self.cookie, (
+                "115接口被拦截(HTTP %s)，请稍后重试" % status)
+        if status != 200 and not looks_json:
+            self._115_mark_blocked("non-json", secs=60)
+            return "", self.cookie, (
+                "115取链响应异常(HTTP %s, %s)" % (status, ctype[:40]))
         decoded = None
         try:
-            decoded = _115_decode_downurl_response(r.text)
+            decoded = _115_decode_downurl_response(text)
         except Exception:
             decoded = None
         real_url = _115_find_url_deep(decoded) if decoded else ""
         if not real_url:
-
-            real_url = _115_scan_url(r.text)
+            real_url = _115_scan_url(text)
         if not real_url:
             msg = _115_find_msg_deep(decoded) if decoded else ""
             return "", self.cookie, "115限制: %s" % (msg or "未发现下载链接")
@@ -2342,10 +2364,13 @@ class Pan115Spider:
                              timeout=20)
         ctype = _to_text(r.headers.get("Content-Type") or "").lower()
         status = getattr(r, "status_code", 0) or 0
-        if status == 405 or "html" in ctype or status == 911:
+        text = _to_text(getattr(r, "text", "") or "")
+        looks_json = text.lstrip()[:1] in ("{", "[")
+        if status == 405 or status == 911 \
+                or (not looks_json and "html" in ctype):
             self._115_mark_blocked("search %s" % status, secs=180)
             return {"list": [], "count": 0}
-        data = _115_json(r.text, {})
+        data = _115_json(text, {})
         lst = data.get("data") if isinstance(data.get("data"), list) else []
         return {"list": lst, "count": _safe_int(data.get("count"), len(lst))}
 
