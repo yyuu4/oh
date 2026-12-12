@@ -111,9 +111,7 @@ EXISTMAG_ONLINE = "online"
 # ============ 115 离线（复用 离线javbus.py / 离线av.py） ============
 # 115 Cookie 直接写这里即可（等价于 ext.cookie115 / 环境变量 Y115_COOKIE），
 # 注意本行不是注释，引号里的内容会被读取；别把带 Cookie 的文件公开分享
-DEFAULT_COOKIE_115 = ("UID=7090991_R1_1785487771; CID=3c1a3ab03cfc92b0b7c80db6efa950c6; "
-                      "SEID=81ec0f1ad4aa99de925b609465a91c20d8894da910834a59f27cb239ebc5eb70412b456e8e91fff5654dc089a9d0c153f5fcec844b4cf7fa1b8aac84; "
-                      "KID=bc573815d056010f1b8373db03247c3b")
+DEFAULT_COOKIE_115 = ("UID=7090991_F3_1797053085; CID=9a5c66869c712657444390bd0f9ea228; SEID=5586dc7b87e12071a3addc1a0e4bfb1378bb83c119f9c0e9d97932498284fc9b4719284a88ca0e7a5e1f77152173fb2e34cc79e010c74a7356d29424; KID=7612121e7fa241ebf17fe13fc2df1d3a")
 
 # 详情页播放地址里的 115 离线标记。
 # 新格式 base64(json{"m":磁力,"t":片名})，旧格式 base64(磁力) 也能解
