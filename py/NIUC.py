@@ -1632,62 +1632,6 @@ class Pan115Spider:
         return bool(getattr(self, "pan115_bridge", True)) and \
             bool(self.cookie)
 
-    def _115_wait_detail_offline(self, info_hashes):
-        """详情页等待离线成功，返回已成功 hash 集合。
-        只等待当前详情里的磁力；任一文件确认可播即返回，让简介能在首次
-        播放前显示成功。失败/超时正常打开详情，但绝不误报成功。"""
-        hashes = []
-        for h in info_hashes or []:
-            h = _to_text(h).lower()
-            if h and h not in hashes:
-                hashes.append(h)
-        if not hashes or not self.cookie:
-            return set()
-        try:
-            wait = max(0.0, float(getattr(
-                self, "pan115_first_wait", PAN115_FIRST_WAIT)))
-        except Exception:
-            wait = PAN115_FIRST_WAIT
-        if wait <= 0:
-            return set()
-        deadline = time.time() + wait
-        failed = set()
-        while time.time() < deadline:
-            # 内存/磁盘已有可播文件时立即成功，不再等待其他集数。
-            for h in hashes:
-                if self._115_offline_ok.get(h) \
-                        or self._cache_115_file.get(h) \
-                        or self._115_disk_get_pc(h) \
-                        or self._115_disk_get_url(h):
-                    self._115_offline_ok[h] = True
-                    return {h}
-            try:
-                tasks = self._115_cached_task_list(ttl=1.0)
-            except Exception:
-                tasks = []
-            for task in tasks or []:
-                try:
-                    h = _to_text(task.get("info_hash")).lower()
-                    if h not in hashes:
-                        continue
-                    done, is_failed, pct, msg, pc = \
-                        self._115_task_detail(task)
-                    # file_id 也能证明离线文件已落盘，不能只认 pick_code。
-                    if done and (pc or _to_text(task.get("file_id"))):
-                        self._115_offline_ok[h] = True
-                        self._cache_115_task[h] = {
-                            "ts": time.time(), "state": "done"}
-                        return {h}
-                    if is_failed:
-                        failed.add(h)
-                except Exception:
-                    continue
-            # 当前详情的磁力全部明确失败时不必空等到超时。
-            if len(failed) == len(hashes):
-                break
-            time.sleep(1.0)
-        return {h for h in hashes if self._115_offline_ok.get(h)}
-
     def _115_play_entry(self, magnet, title="", label="", number=""):
         """115 播放统一入口：≤3.5s 快速取链，拿不到就交本地桥接，
         绝不在 playerContent 里干等离线（那正是"二次点击才能播"的根因）。"""
@@ -1803,19 +1747,8 @@ class Pan115Spider:
                 self._115_tidy_async(cached_pc, title, label, number)
                 return res
             self._cache_115_file.pop(h, None)
-        _mem = self._cache_115_url.get(h)
-        if isinstance(_mem, dict) and _mem.get("url") \
-                and time.time() < _mem.get("expire", 0):
-            return self._115_result(_mem.get("url") or "",
-                                    _mem.get("cookie") or "")
-        hit_url = self._115_disk_get_url(h)
-        if hit_url:
-            pc0 = self._115_disk_get_pc(h)
-            self._note_115_played(h, pc0)
-            if pc0:
-                self._115_tidy_async(pc0, title, label, number)
-            return self._115_result(hit_url.get("url") or "",
-                                    hit_url.get("ck") or "")
+        # 不直接复用内存/磁盘 CDN URL：文件移动、整理或链接提前失效时，
+        # 旧 URL 会 403。用持久化 pickcode 重新取链，失败再搜盘自愈。
         disk_pc = self._115_disk_get_pc(h)
         if disk_pc:
             res = self._115_play_pickcode(disk_pc, h, remember=False)
@@ -1978,14 +1911,7 @@ class Pan115Spider:
         pc_hint = _to_text(pc_hint)
         if not h and not pc_hint:
             return "", ""
-        if h:
-            it = self._cache_115_url.get(h)
-            if isinstance(it, dict) and time.time() < it.get("expire", 0) \
-                    and it.get("url"):
-                return it["url"], _to_text(it.get("pickcode"))
-            hit = self._115_disk_get_url(h)
-            if hit and hit.get("url"):
-                return hit["url"], self._115_disk_get_pc(h)
+        # 中转同样不信任旧 CDN URL，避免整理移动文件后持续转发 403。
         t = self._cache_115_task.get(h) if h else None
         downloading = isinstance(t, dict) and t.get("state") in (
             "submitted", "downloading") and \
@@ -2052,10 +1978,9 @@ class Pan115Spider:
                                 timeout=60)
 
     def _115_prewarm_urls(self, pairs):
-        """详情页构建时后台预热已离线集的直链：只做取链+落缓存，不记账。
-        这样首点直接命中 _cache_115_file/_115_file_url_cache，连 downurl 那
-        ~0.4s 也省掉。数量受 pan115_prewarm_count 限制，避免过多请求触发风控；
-        已在缓存/磁盘里的跳过，重复打开详情也不会重复请求。"""
+        """详情页构建时后台解析已离线集的真实文件 pickcode。
+        首点仍需重新 downurl，避免复用移动后失效的 CDN URL；这里省去更慢的
+        任务目录解析。数量受 pan115_prewarm_count 限制，避免触发风控。"""
         if not pairs:
             return
         try:
@@ -2076,13 +2001,7 @@ class Pan115Spider:
             if not h or not pc or h in seen:
                 continue
             seen.add(h)
-            if self._cache_115_file.get(h):
-                continue
-            if self._115_disk_get_url(h):
-                continue
-            mem = self._cache_115_url.get(h)
-            if isinstance(mem, dict) and mem.get("url") \
-                    and time.time() < mem.get("expire", 0):
+            if self._cache_115_file.get(h) or self._115_disk_get_pc(h):
                 continue
             todo.append((h, pc))
             if len(todo) >= cap:
@@ -3166,14 +3085,6 @@ class Pan115Spider:
                 return res
             self._cache_115_file.pop(info_hash, None)
 
-        hit_url = self._115_disk_get_url(info_hash)
-        if hit_url:
-            pc0 = self._115_disk_get_pc(info_hash)
-            self._note_115_played(info_hash, pc0)
-            if pc0:
-                self._115_tidy_pc(pc0, title, label, number)
-            return self._115_result(hit_url.get("url") or "",
-                                    hit_url.get("ck") or "")
         disk_pc = self._115_disk_get_pc(info_hash)
         if disk_pc:
             res = self._115_play_pickcode(disk_pc, info_hash)
@@ -4319,16 +4230,7 @@ class Spider:
                 p115 = getattr(self, "p115", None)
                 if p115 is not None and getattr(
                         p115, "enable_offline_115", False):
-                    # 首次打开详情也先等离线结果，再生成简介；这样首次播放前
-                    # 就能看到成功提示，不依赖播放后刷新当前详情页。
-                    detail_play_url = _to_text(
-                        arr[0].get("vod_play_url") or "")
-                    detail_hashes = [m.group(1).lower() for m in re.finditer(
-                        r"btih:([A-Za-z0-9]+)", detail_play_url, re.I)]
-                    try:
-                        p115._115_wait_detail_offline(detail_hashes)
-                    except Exception:
-                        pass
+                    # 详情只做一次现有任务/缓存检查，绝不为等待离线阻塞页面。
                     # _attach_pans → _p115_eps 在详情返回前检查任务/缓存；
                     # 只有确认已离线才显示成功，未提交和下载中均不显示。
                     ok_map = getattr(p115, "_115_offline_ok", None) or {}
