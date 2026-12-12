@@ -103,7 +103,7 @@ CAPTCHA_SERVICE_URL = (os.environ.get("DDDDOCR_API") or "").rstrip("/")
 COOKIE_115 = (
     os.environ.get("DRIVE_COOKIE_115")
     or os.environ.get("PAN_COOKIE_115")
-    or "UID=7090991_F3_1797053085; CID=9a5c66869c712657444390bd0f9ea228; SEID=5586dc7b87e12071a3addc1a0e4bfb1378bb83c119f9c0e9d97932498284fc9b4719284a88ca0e7a5e1f77152173fb2e34cc79e010c74a7356d29424; KID=7612121e7fa241ebf17fe13fc2df1d3a"
+    or "UID=7090991_R1_1797055783; CID=fe719933f76f75268c521bcce00a22ad; SEID=b9f6f286b79fc83c51a612de1162318c0b1a7d7cb377d4b005100b625fd0b5663c04d1be944f3e02436773b1ff7d9df8ed88974a789563353e469b60; KID=7612121e7fa241ebf17fe13fc2df1d3a"
 ).strip()
 # 百度网盘 Cookie：浏览器登录百度网盘后 F12 -> Network -> 任意请求 -> Request Headers -> Cookie 整串粘贴 不支持原画播放
 # 至少需含 BDUSS（分享页公开访问可不填；解析/下载通常需要）
