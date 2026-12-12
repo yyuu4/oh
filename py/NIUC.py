@@ -4263,21 +4263,29 @@ class Spider:
                 p115 = getattr(self, "p115", None)
                 if p115 is not None and getattr(
                         p115, "enable_offline_115", False):
-                    # 固定提示在详情返回前写入，开始播放前即可看到，
-                    # 不依赖任务状态，也不需要先播放一次来触发。
-                    succ = "115文件已离线成功"
-                    c2 = _to_text(arr[0].get("vod_content") or "")
-                    if succ not in c2:
-                        tail = "\n" + succ
-                        base = c2[:max(0, 1200 - len(tail))].rstrip()
-                        arr[0]["vod_content"] = (base + tail).strip()
-                        arr[0]["vod_desc"] = arr[0]["vod_content"]
-                    b2 = _to_text(arr[0].get("vod_blurb") or "")
-                    if succ not in b2:
-                        arr[0]["vod_blurb"] = (
-                            (b2 + " | " + succ).strip()
-                            if b2 else succ
-                        )
+                    # _attach_pans → _p115_eps 在详情返回前检查任务/缓存；
+                    # 只有确认已离线才显示成功，未提交和下载中均不显示。
+                    ok_map = getattr(p115, "_115_offline_ok", None) or {}
+                    play_url = _to_text(arr[0].get("vod_play_url") or "")
+                    hit = bool(ok_map) and any(
+                        m.group(1).lower() in ok_map
+                        for m in re.finditer(
+                            r"btih:([A-Za-z0-9]+)", play_url, re.I)
+                    )
+                    if hit:
+                        succ = "115文件已离线成功"
+                        c2 = _to_text(arr[0].get("vod_content") or "")
+                        if succ not in c2:
+                            tail = "\n" + succ
+                            base = c2[:max(0, 1200 - len(tail))].rstrip()
+                            arr[0]["vod_content"] = (base + tail).strip()
+                            arr[0]["vod_desc"] = arr[0]["vod_content"]
+                        b2 = _to_text(arr[0].get("vod_blurb") or "")
+                        if succ not in b2:
+                            arr[0]["vod_blurb"] = (
+                                (b2 + " | " + succ).strip()
+                                if b2 else succ
+                            )
             return {"list": arr}
         except Exception:
             return {"list": []}
