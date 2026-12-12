@@ -542,6 +542,8 @@ def _p115_relay_base(spider):
                     if pc_hit:
                         try:
                             spider._115_book_async(info_hash, pc_hit)
+                            spider._115_tidy_async(
+                                pc_hit, info_hash=info_hash)
                         except Exception:
                             pass
                     client_range = self.headers.get("Range", "")
@@ -665,6 +667,9 @@ class Pan115Spider:
         self._115_hist_lock = threading.Lock()
         self._115_last_fid = {}
         self._115_last_name = {}
+        # info_hash -> 详情页标题/选集/番号；中转与 pan115f 播放成功后
+        # 也要整理文件，不能只靠磁力入口的参数，否则这两条链路会漏整理。
+        self._115_play_meta = {}
         self._115_safe_code = P115_SAFE_CODE
         self._115_safe_code_dead = False
         # pickcode -> info_hash / fid，用于 pan115f: 这种"只有 pickcode"的播放
@@ -873,6 +878,7 @@ class Pan115Spider:
             res = self._115_play_pickcode(pickcode, info_hash, remember=False)
             if res.get("url"):
                 self._115_book_async(info_hash, pickcode)
+                self._115_tidy_async(pickcode, info_hash=info_hash)
                 return res
             # 直链瞬未就绪：立刻返回本地中转地址，由播放器连中转等就绪推流。
             # 绝不在 playerContent 里干等（App 会一直转圈）。
@@ -890,6 +896,7 @@ class Pan115Spider:
                                               remember=False)
                 if res.get("url"):
                     self._115_book_async(info_hash, pickcode)
+                    self._115_tidy_async(pickcode, info_hash=info_hash)
                     return res
             return res
         return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -1638,6 +1645,8 @@ class Pan115Spider:
         if not info_hash:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "无法从磁力中解析 info_hash"}
+        self._115_play_meta[info_hash] = {
+            "title": title, "label": label, "number": number}
         if self.enable_offline_monitor:
             self._115_start_monitor()
         res = self._115_play_fast(info_hash, magnet, title, label, number)
@@ -2199,9 +2208,18 @@ class Pan115Spider:
         except Exception:
             pass
 
-    def _115_tidy_async(self, pickcode, title="", label="", number=""):
+    def _115_tidy_async(self, pickcode, title="", label="", number="",
+                        info_hash=""):
         pc = _to_text(pickcode)
-        if not pc or not (number or title):
+        if not pc:
+            return
+        # 中转和 pan115f 入口只有 hash/pickcode，从详情页缓存补齐命名信息。
+        h = _to_text(info_hash).lower() or self._115_hash_of_pc(pc)
+        meta = self._115_play_meta.get(h) or {}
+        title = _to_text(title) or _to_text(meta.get("title"))
+        label = _to_text(label) or _to_text(meta.get("label"))
+        number = _to_text(number) or _to_text(meta.get("number"))
+        if not (number or title):
             return
 
         def _job():
@@ -2922,35 +2940,25 @@ class Pan115Spider:
         return n.strip()[:120].strip(" .")
 
     @classmethod
-    def _115_new_name(cls, title, orig, label="", number=""):
-        """对齐 javdbui._offline_new_name：title_label + 番号前置。"""
+    def _115_new_name(cls, title, orig, label="", number="", size=0):
+        """播放文件命名：番号_标题_选集名称_文件大小.原格式。
+        大小沿用列表的二进制换算，但去掉 B：2.54GB -> 2.54G。"""
         title = cls._115_safe_name(title)
         orig = cls._115_safe_name(orig)
         label = cls._115_safe_name(label)
         number = cls._115_safe_name(number)
-        if not title:
-            name = orig
-        elif label:
-            ext = os.path.splitext(orig)[1]
-            tail = label if (not ext or label.lower().endswith(ext.lower())) \
-                else label + ext
-            if tail == title:
-                name = orig
-            else:
-                name = "%s_%s" % (title, tail)
-                if len(name) > 140:
-                    room = max(8, 140 - len(tail) - 1)
-                    name = "%s_%s" % (title[:room], tail)
-                if name == orig:
-                    name = orig
-        elif orig == title or orig.startswith(title + "_"):
-            name = orig
-        else:
-            name = "%s_%s" % (title, orig)
-        # 番号前置（ABF-390_xxx）；已带该番号则不重复加
-        if number and name and not name.startswith(number):
-            name = "%s_%s" % (number, name)
-        return name
+        ext = os.path.splitext(orig)[1]
+        if ext and label.lower().endswith(ext.lower()):
+            label = label[:-len(ext)].rstrip(" _")
+        if number and title.lower().startswith(number.lower()):
+            title = title[len(number):].lstrip(" _-")
+        size_text = ""
+        if _safe_int(size, 0) > 0:
+            size_text = re.sub(r"([KMGT])B$", r"\1", _format_size(size))
+        parts = [x for x in (number, title, label, size_text) if x]
+        if not parts:
+            return orig
+        return "%s%s" % ("_".join(parts), ext)
 
     def _115_rename(self, fid, new_name):
         if not fid or not new_name:
@@ -2993,12 +3001,13 @@ class Pan115Spider:
 
     def _115_find_file_loc(self, pickcode):
         """定位 pickcode 文件当前位置。
-        返回 (fid, name, parent_cid, offline_root_cid)：
-        parent_cid=文件所在文件夹；offline_root_cid=云下载等离线根。
-        已在根目录时 parent_cid==offline_root_cid；找不到返回 ("","","","")。"""
+        返回 (fid, name, parent_cid, offline_root_cid, size)：
+        parent_cid=文件所在文件夹；offline_root_cid=云下载等离线根；
+        size=文件字节数。已在根目录时 parent_cid==offline_root_cid；
+        找不到返回 ("","","","",0)。"""
         pc = _to_text(pickcode)
         if not pc:
-            return "", "", "", ""
+            return "", "", "", "", 0
         try:
             for root_cid in self._115_offline_cids():
                 items = [x for x in self._115_list_dir(root_cid)
@@ -3007,8 +3016,9 @@ class Pan115Spider:
                     if _to_text(it.get("pc")) == pc:
                         fid = _to_text(it.get("fid") or it.get("cid"))
                         name = _to_text(it.get("n") or it.get("name"))
+                        size = _safe_int(it.get("s") or it.get("size"), 0)
                         if fid:
-                            return fid, name, root_cid, root_cid
+                            return fid, name, root_cid, root_cid, size
                 for it in items:
                     if _safe_int(it.get("fc"), -1) != 0:
                         continue
@@ -3021,20 +3031,27 @@ class Pan115Spider:
                         if _to_text(sub.get("pc")) == pc:
                             fid = _to_text(sub.get("fid") or sub.get("cid"))
                             name = _to_text(sub.get("n") or sub.get("name"))
+                            size = _safe_int(
+                                sub.get("s") or sub.get("size"), 0)
                             if fid:
-                                return fid, name, folder_fid, root_cid
+                                return (fid, name, folder_fid,
+                                        root_cid, size)
         except Exception:
             pass
-        return "", "", "", ""
+        return "", "", "", "", 0
 
     def _115_tidy_pc(self, pickcode, title="", label="", number=""):
-        """拿到 pickcode 后按 javdbui 规则重命名（番号前置），
-        并把文件从 BT 任务文件夹移到云下载根目录（对齐 _pull_out_of_task_folder）。
-        失败不影响播放。"""
+        """播放成功后后台整理网盘文件：
+        1. 将实际播放的视频从 BT 任务文件夹移到云下载根目录；
+        2. 命名为 番号_标题_选集名称_文件大小.原格式；
+        3. 原任务文件夹连同未播放的剩余文件一起移入回收站。
+        移动未成功时绝不删原文件夹，避免误伤正在播放的文件。"""
         if not pickcode or not (number or title):
             return
+        size = 0
         try:
-            fid, orig, parent_cid, root_cid = self._115_find_file_loc(pickcode)
+            fid, orig, parent_cid, root_cid, size = \
+                self._115_find_file_loc(pickcode)
             if not fid:
                 fid = _to_text(self._115_search_fid.get(pickcode) or "")
                 if not fid:
@@ -3049,25 +3066,24 @@ class Pan115Spider:
                         if _to_text(it.get("pc")) == pickcode:
                             orig = _to_text(it.get("n") or it.get("name"))
                             fid = _to_text(it.get("fid") or it.get("cid"))
+                            size = _safe_int(
+                                it.get("s") or it.get("size"), 0)
                             parent_cid = root_cid = cid
                             break
                     if orig:
                         break
             if not orig:
                 return
-            new = self._115_new_name(title, orig, label, number)
+            new = self._115_new_name(
+                title, orig, label, number, size=size)
             if new and new != orig:
                 self._115_rename(fid, new)
-            # 移出 BT 任务文件夹 → 云下载根，使命名单独可见
+            # 移出 BT 任务文件夹 → 云下载根，使命名单独可见。
+            # 移动成功后，原任务文件夹及其中未播放的样本、字幕、图片等
+            # 一并进回收站；根目录只保留真正播放并规范命名的视频。
             if parent_cid and root_cid and parent_cid != root_cid:
                 if self._115_move(root_cid, fid):
-                    try:
-                        kids = [x for x in self._115_list_dir(parent_cid)
-                                if isinstance(x, dict)]
-                        if not kids:
-                            self._delete_115_file(parent_cid)
-                    except Exception:
-                        pass
+                    self._delete_115_file(parent_cid)
         except Exception:
             pass
 
@@ -4247,19 +4263,8 @@ class Spider:
                 p115 = getattr(self, "p115", None)
                 if p115 is not None and getattr(
                         p115, "enable_offline_115", False):
-                    hint = "115离线：提交到115云端，完成后自动直连播放"
-                    content = _to_text(arr[0].get("vod_content") or "")
-                    if hint not in content:
-                        arr[0]["vod_content"] = (
-                            (content + "\n" + hint).strip())[:1200]
-                        arr[0]["vod_desc"] = arr[0]["vod_content"]
-                    # OK影视/FongMi 标题下方简介多读 vod_blurb，提示需同步写入
-                    blurb = _to_text(arr[0].get("vod_blurb") or "")
-                    if hint not in blurb:
-                        arr[0]["vod_blurb"] = (
-                            (blurb + " | " + hint).strip()
-                            if blurb else hint)
-                    # 离线成功只写简介（vod_blurb/content），不进播放 msg
+                    # _attach_pans → _p115_eps 已在返回详情前检查任务/缓存，
+                    # 确认已离线才显示成功，用户无需先播放一次来触发提示。
                     ok_map = getattr(p115, "_115_offline_ok", None) or {}
                     if ok_map:
                         play_url = _to_text(arr[0].get("vod_play_url") or "")
@@ -4269,13 +4274,12 @@ class Spider:
                                 r"btih:([A-Za-z0-9]+)", play_url, re.I)
                         )
                         if hit:
-                            succ = "115已离线成功"
-                            # 读当前字段，避免覆盖刚写入的离线提示
+                            succ = "115文件已离线成功"
                             c2 = _to_text(arr[0].get("vod_content") or "")
                             if succ not in c2:
-                                arr[0]["vod_content"] = (
-                                    (c2 + "\n" + succ).strip()
-                                )[:1200]
+                                tail = "\n" + succ
+                                base = c2[:max(0, 1200 - len(tail))].rstrip()
+                                arr[0]["vod_content"] = (base + tail).strip()
                                 arr[0]["vod_desc"] = arr[0]["vod_content"]
                             b2 = _to_text(arr[0].get("vod_blurb") or "")
                             if succ not in b2:
@@ -4569,6 +4573,9 @@ class Spider:
         for it in items:
             label = self._p6_eps_label(it, used)
             hl = str(it.get('hash') or '').lower()
+            if hl:
+                self.p115._115_play_meta[hl] = {
+                    'title': title, 'label': label, 'number': number}
             pc = file_cache.get(hl)
             if not pc and hl:
                 try:
@@ -4578,6 +4585,10 @@ class Spider:
             if not pc and hl:
                 pc = task_pc.get(hl) or ''
             if pc:
+                # pc 只来自已离线缓存或已完成任务；详情构建阶段就标记成功，
+                # 让简介在点击播放前显示“115文件已离线成功”。
+                if hl:
+                    self.p115._115_offline_ok[hl] = True
                 # 把 pickcode -> hash 记下来，播放时才能找回 fid 触发删除
                 try:
                     self.p115._115_pc_hash[str(pc)] = hl
