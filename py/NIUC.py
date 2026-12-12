@@ -27,7 +27,9 @@ except ImportError:
     FIRST_COMPLETED = None
 
 PAN115_COOKIE = (
-    "UID=7090991_R1_1797055783; CID=fe719933f76f75268c521bcce00a22ad; SEID=b9f6f286b79fc83c51a612de1162318c0b1a7d7cb377d4b005100b625fd0b5663c04d1be944f3e02436773b1ff7d9df8ed88974a789563353e469b60; KID=7612121e7fa241ebf17fe13fc2df1d3a"
+    "UID=7090991_R1_1797055783; CID=fe719933f76f75268c521bcce00a22ad; "
+                      "SEID=b9f6f286b79fc83c51a612de1162318c0b1a7d7cb377d4b005100b625fd0b5663c04d1be944f3e02436773b1ff7d9df8ed88974a789563353e469b60; "
+                      "KID=7612121e7fa241ebf17fe13fc2df1d3a"
 )
 
 P115_SAFE_CODE = ""
@@ -128,9 +130,8 @@ PAN115_POLL_INTERVAL = 1
 PAN115_PLAY_WAIT = 30
 PAN115_SKIP_KEYWORDS = ("sample", "trailer", "preview", "预告", "预告片",
     "cm.", "cm_", "-cm", "_cm")
-PAN115_OFFLINE_DIR_NAMES = ("云下载", "离线下载", "磁力离线")
-# 旧硬编码 cid 已失效（列它返回根目录）；置空 → 只信动态发现的离线根
-PAN115_OFFLINE_DIR_CID = ""
+PAN115_OFFLINE_DIR_NAMES = ("云下载", "离线下载")
+PAN115_OFFLINE_DIR_CID = "3433001084296100958"
 
 PAN115_URL_TTL = 1800
 PAN115_SUBMIT_COOLDOWN = 8
@@ -379,18 +380,14 @@ def _115_scan_url(text):
         text = str(text or "")
     except Exception:
         return ""
-    # 只认视频直链：错误页/HTML 里的 png/css/js 等绝不能当播放地址
-    # （405 阿里云错误页背景图曾被当成直链返回 → 播放器播图片）
-    bad_host = ("errors.aliyun.com", "g.alicdn.com", "alicdn.com",
-                ".png", ".jpg", ".jpeg", ".gif", ".svg", ".css", ".js",
-                ".woff", ".ico", "error")
+    best = ""
     for u in re.findall(r"https?://[^\s\"'<>\\)]+", text):
         low = u.lower()
         if low.endswith(VIDEO_EXTS) or ".m3u8" in low:
-            if any(b in low for b in bad_host):
-                continue
             return u
-    return ""
+        if not best:
+            best = u
+    return best
 
 def _115_set_cookie_text(set_cookie):
     if not set_cookie:
@@ -428,9 +425,7 @@ def _115_disk_load():
     url = data.get("u") if isinstance(data.get("u"), dict) else {}
     f = data.get("f") if isinstance(data.get("f"), dict) else {}
     n = data.get("n") if isinstance(data.get("n"), dict) else {}
-    # 离线已成功标记：跨重启保留，详情首开不依赖内存 offline_ok/任务列表
-    ok = data.get("ok") if isinstance(data.get("ok"), dict) else {}
-    return {"pc": pc, "u": url, "f": f, "n": n, "ok": ok}
+    return {"pc": pc, "u": url, "f": f, "n": n}
 
 def _115_disk_save(data):
     path = _115_cache_path()
@@ -637,9 +632,7 @@ class Pan115Spider:
         self.cookie = PAN115_COOKIE
         self.enable_offline_115 = True
         self.enable_offline_monitor = True
-        # 预热会在详情页打开时打 downurl，是首点风控诱因；默认关，
-        # 需要时 extend.pan115Prewarm=true 打开。
-        self.enable_offline_prewarm = False
+        self.enable_offline_prewarm = True
         self.pan115_prewarm_count = 3
         self.pan115_timeout = PAN115_POLL_TIMEOUT
         self.pan115_play_wait = PAN115_PLAY_WAIT
@@ -661,14 +654,6 @@ class Pan115Spider:
         self._115_task_list1_ts = 0.0
         self._115_task_list1_tasks = []
         self._115_disk_data = _115_disk_load()
-        # 从磁盘 ok 表回填 offline_ok：跨重启/任务列表清空后详情首开仍显示成功
-        try:
-            for _hk in (self._115_disk_data.get("ok") or {}):
-                _hk2 = _to_text(_hk).lower()
-                if _hk2:
-                    self._115_offline_ok[_hk2] = True
-        except Exception:
-            pass
         self._115_active_wait = 0
         self._115_monitor_thread = None
         self._115_monitor_stop = False
@@ -691,38 +676,11 @@ class Pan115Spider:
         # 播放器缓存直链回来、跨进程、目录被风控时靠它反查触发删除链。
         self._cache_cdn_115 = {}
         self._115_search_fid = {}
-        # 搜盘结果节流缓存：key -> {ts, pc, err}；避免详情反复打开打 /files/search 触发 911
-        self._115_search_cache = {}
-        # 405/911 熔断：命中后一段时间内不再打 list/search/task/prewarm/重复 downurl
-        self._115_block_until = 0.0
         self._115_purge_off = False
         self._115_purge_miss = 0
         self.pan115_bridge = PAN115_BRIDGE
         self.pan115_bridge_port = PAN115_BRIDGE_PORT
         self.pan115_bridge_hops = PAN115_BRIDGE_MAX_HOPS
-
-    def _115_mark_blocked(self, err="", secs=180):
-        """405/911/HTML 拦截后熔断：期间不打 list/search/task/prewarm。"""
-        msg = _to_text(err or "").lower()
-        hit = ("405" in msg or "911" in msg or "html" in msg
-               or "拦截" in _to_text(err or "")
-               or "风控" in _to_text(err or ""))
-        if not hit:
-            return False
-        try:
-            self._115_block_until = max(
-                float(getattr(self, "_115_block_until", 0) or 0),
-                time.time() + max(30, int(secs)))
-        except Exception:
-            pass
-        return True
-
-    def _115_is_blocked(self):
-        try:
-            return time.time() < float(
-                getattr(self, "_115_block_until", 0) or 0)
-        except Exception:
-            return False
 
     def getName(self):
         return "115盘"
@@ -913,37 +871,26 @@ class Pan115Spider:
                 except Exception:
                     pass
             res = self._115_play_pickcode(pickcode, info_hash, remember=False)
-            # 任务级 pick_code 在 downurl 常回 url:false（file_size=0）；
-            # 用任务解析出文件级 pc 再取一次（对齐 Trae 首点能播）。
-            if not res.get("url") and info_hash and not self._115_is_blocked():
-                try:
-                    task = self._115_find_task_safe(info_hash)
-                    if task:
-                        file_pc, _e = self._115_resolve_task_file(task)
-                        if file_pc and file_pc != pickcode:
-                            res2 = self._115_play_pickcode(
-                                file_pc, info_hash, remember=False)
-                            if res2.get("url"):
-                                res = res2
-                                pickcode = file_pc
-                except Exception:
-                    pass
             if res.get("url"):
-                # 记账丢后台；tidy 不在首点热路径（全盘扫易触发 115 风控）
                 self._115_book_async(info_hash, pickcode)
                 return res
-            # 取链瞬未就绪：返回本地中转，由播放器连中转等就绪推流。
-            # 绝不在此 60s 轮询 downurl/list_dir（那是风控主因）。
+            # 直链瞬未就绪：立刻返回本地中转地址，由播放器连中转等就绪推流。
+            # 绝不在 playerContent 里干等（App 会一直转圈）。
             if info_hash:
                 relay = self._115_relay_url(info_hash)
                 if relay:
                     return {"parse": 0, "jx": 0, "playUrl": "",
                             "url": relay,
                             "header": {"User-Agent": PAN115_WEB_UA}}
-            # 中转不可用：短重试 1 次后透出错误，对齐 Trae 单次取链语义
-            if not _to_text(res.get("msg")):
-                res = {"parse": 0, "jx": 0, "url": "", "header": {},
-                       "msg": "115取链失败"}
+                return self._115_play_wait(info_hash, "", "", "", "")
+            deadline = time.time() + PAN115_FIRST_WAIT
+            while time.time() < deadline:
+                time.sleep(0.8)
+                res = self._115_play_pickcode(pickcode, info_hash,
+                                              remember=False)
+                if res.get("url"):
+                    self._115_book_async(info_hash, pickcode)
+                    return res
             return res
         return {"parse": 0, "jx": 0, "url": "", "header": {},
                 "msg": "不支持的播放参数"}
@@ -1026,8 +973,7 @@ class Pan115Spider:
         except Exception:
             return ""
 
-    def _115_disk_put(self, h, pc="", url="", ck="", fid="", name="",
-                      ok=False):
+    def _115_disk_put(self, h, pc="", url="", ck="", fid="", name=""):
         h = (h or "").lower()
         if not h:
             return
@@ -1042,9 +988,6 @@ class Pan115Spider:
                 self._115_disk_data["f"][h] = fid
             if name:
                 self._115_disk_data.setdefault("n", {})[h] = name
-            if ok:
-                # 离线成功标记落盘：跨重启/任务列表清空后详情首开仍能识别
-                self._115_disk_data.setdefault("ok", {})[h] = 1
             self._115_disk_flush()
         except Exception:
             pass
@@ -1084,60 +1027,34 @@ class Pan115Spider:
         return r
 
     def _115_offline_add(self, magnet):
-        if self._115_is_blocked():
-            return False, "115接口被拦截，请稍后重试"
         self._115_require()
         url = "https://115.com/web/lixian/?ct=lixian&ac=add_task_urls"
-        # 新离线落到「云下载」根（动态发现），使命名单独可见；
-        # 默认 "0" 会落到根目录/任务夹，tidy 找不到根。
-        sp = _to_text(self.pan115_save_path or "")
-        if not sp or sp == "0":
-            try:
-                sp = self._115_cloud_root()
-            except Exception:
-                sp = "0"
-        post_data = {"url[0]": magnet, "wp_save_path": sp,
+        post_data = {"url[0]": magnet, "wp_save_path": self.pan115_save_path,
                      "appVer": PAN115_APP_VER}
         r = self.session.post(url,
                               headers=self._115_headers(
                                   _PAN115_LIXIAN_HEADERS),
                               data=post_data, timeout=30)
-        ctype = _to_text(r.headers.get("Content-Type") or "").lower()
-        status = getattr(r, "status_code", 0) or 0
-        text = _to_text(getattr(r, "text", "") or "")
-        looks_json = text.lstrip()[:1] in ("{", "[")
-        if status == 405 or (not looks_json and "html" in ctype):
-            self._115_mark_blocked("add %s" % status, secs=180)
-            return False, "115接口被拦截(HTTP %s)" % status
-        result = _115_json(text, {})
+        try:
+            result = r.json()
+        except Exception:
+            return True, ""
         if isinstance(result, dict) and result.get("state"):
             return True, ""
-        if isinstance(result, dict) and result:
+        if isinstance(result, dict):
             msg = _to_text(result.get("error_msg") or result.get("message")
                            or result.get("errmsg"))
             return False, msg or "添加离线任务失败"
-        # 非 JSON/空：对齐 Trae 乐观返回（任务列表稍后能对上）
-        if looks_json:
-            return True, ""
         return False, "添加离线任务失败"
 
     def _115_task_list(self, page=1):
-        if self._115_is_blocked():
-            return []
         url = ("https://115.com/web/lixian/?ct=lixian&ac=task_lists&page=%d"
                % max(1, int(page or 1)))
         r = self.session.get(url,
                              headers=self._115_headers(
                                  _PAN115_LIXIAN_HEADERS),
                              timeout=15)
-        ctype = _to_text(r.headers.get("Content-Type") or "").lower()
-        status = getattr(r, "status_code", 0) or 0
-        text = _to_text(getattr(r, "text", "") or "")
-        looks_json = text.lstrip()[:1] in ("{", "[")
-        if status == 405 or (not looks_json and "html" in ctype):
-            self._115_mark_blocked("tasks %s" % status, secs=180)
-            return []
-        data = _115_json(text, {})
+        data = _115_json(r.text, {})
         tasks = data.get("tasks") if isinstance(data, dict) else None
         return tasks if isinstance(tasks, list) else []
 
@@ -1295,8 +1212,6 @@ class Pan115Spider:
 
     def _115_list_dir(self, cid="0"):
         """列 115 网盘目录（不用 /files/search，绕开风控 911）。"""
-        if self._115_is_blocked():
-            return []
         try:
             self._115_require()
             r = self.session.get(
@@ -1309,25 +1224,15 @@ class Pan115Spider:
                 },
                 headers=self._115_headers(dict(_PAN115_FILES_HEADERS)),
                 timeout=20)
-            ctype = _to_text(r.headers.get("Content-Type") or "").lower()
-            status = getattr(r, "status_code", 0) or 0
-            text = _to_text(getattr(r, "text", "") or "")
-            looks_json = text.lstrip()[:1] in ("{", "[")
-            # 成功响应常是 text/html+JSON；只有 405 或正文不是 JSON 才熔断
-            if status == 405 or (not looks_json and "html" in ctype):
-                self._115_mark_blocked("list 405", secs=180)
-                return []
-            d = _115_json(text, {})
+            d = _115_json(r.text, {})
             arr = d.get("data") if isinstance(d.get("data"), list) else []
             return arr
         except Exception:
             return []
 
     def _115_offline_cids(self):
-        """115 BT/磁力离线的落点目录（云下载等），动态从根目录定位。
-        同时缓存「云下载」根 cid → _115_cloud_root()，供 save_path/tidy 用。"""
+        """115 BT/磁力离线的落点目录（云下载等），动态从根目录定位。"""
         out = []
-        cloud = ""
         try:
             for it in self._115_list_dir("0"):
                 nm = _to_text(it.get("n") or it.get("name"))
@@ -1336,34 +1241,11 @@ class Pan115Spider:
                     cid = _to_text(it.get("fid") or it.get("cid"))
                     if cid and cid not in out:
                         out.append(cid)
-                    if not cloud and nm == "云下载":
-                        cloud = cid
         except Exception:
             pass
         if PAN115_OFFLINE_DIR_CID and PAN115_OFFLINE_DIR_CID not in out:
             out.append(PAN115_OFFLINE_DIR_CID)
-        if cloud:
-            try:
-                self._115_cloud_cid = cloud
-            except Exception:
-                pass
         return out
-
-    def _115_cloud_root(self):
-        """云下载根 cid：优先动态发现；失败退回第一个离线根/根目录。"""
-        cid = _to_text(getattr(self, "_115_cloud_cid", "") or "")
-        if cid:
-            return cid
-        try:
-            for c in self._115_offline_cids():
-                cid = _to_text(getattr(self, "_115_cloud_cid", "") or "")
-                if cid:
-                    return cid
-                if c:
-                    return c
-        except Exception:
-            pass
-        return "0"
 
     @staticmethod
     def _115_magnet_name(magnet):
@@ -1483,28 +1365,15 @@ class Pan115Spider:
             "Origin": "https://115.com",
         }
         r = self.session.post(url, data=body, headers=headers, timeout=20)
-        # 115 真实成功响应也常是 text/html + JSON 正文；不能按 ctype 含
-        # html 就当阿里云风控。只拦：HTTP 405，或正文不是 JSON（真 HTML 错误页）。
-        ctype = _to_text(r.headers.get("Content-Type") or "").lower()
-        status = getattr(r, "status_code", 0) or 0
-        text = _to_text(getattr(r, "text", "") or "")
-        looks_json = text.lstrip()[:1] in ("{", "[")
-        if status == 405 or (not looks_json and "html" in ctype):
-            self._115_mark_blocked("405 html", secs=180)
-            return "", self.cookie, (
-                "115接口被拦截(HTTP %s)，请稍后重试" % status)
-        if status != 200 and not looks_json:
-            self._115_mark_blocked("non-json", secs=60)
-            return "", self.cookie, (
-                "115取链响应异常(HTTP %s, %s)" % (status, ctype[:40]))
         decoded = None
         try:
-            decoded = _115_decode_downurl_response(text)
+            decoded = _115_decode_downurl_response(r.text)
         except Exception:
             decoded = None
         real_url = _115_find_url_deep(decoded) if decoded else ""
         if not real_url:
-            real_url = _115_scan_url(text)
+
+            real_url = _115_scan_url(r.text)
         if not real_url:
             msg = _115_find_msg_deep(decoded) if decoded else ""
             return "", self.cookie, "115限制: %s" % (msg or "未发现下载链接")
@@ -1566,31 +1435,15 @@ class Pan115Spider:
         if not pickcode:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "115 播放参数错误"}
-        # 熔断中：绝不打 downurl（每次点击双发会把 405 风控打得更死）
-        if self._115_is_blocked():
-            return {"parse": 0, "jx": 0, "url": "", "header": {},
-                    "msg": "115接口被拦截，请稍后重试"}
-        # 不在开头 forget_url：它会清掉 fail 缓存，导致每次点击都重打
-        # downurl 且失败后再双发。有新鲜直链缓存就直接复用。
+        if info_hash:
+            self._115_forget_url(pickcode, info_hash)
         url, ck, err = self._115_resolve_url(pickcode)
         if not url:
-            if self._115_mark_blocked(err):
-                return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": "115接口被拦截(HTTP 405)，请稍后重试"}
-            if _to_text(err) and any(
-                    k in _to_text(err) for k in
-                    ("405", "拦截", "911")):
-                return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": _to_text(err)}
-            # 非熔断类失败：只清 fail 退避，重试一次；不再 forget 全量缓存
-            self._115_file_url_fail.pop(pickcode, None)
+            self._115_forget_url(pickcode, info_hash)
             url, ck, err = self._115_resolve_url(pickcode)
-            if not url:
-                if self._115_mark_blocked(err):
-                    return {"parse": 0, "jx": 0, "url": "", "header": {},
-                            "msg": "115接口被拦截(HTTP 405)，请稍后重试"}
-                return {"parse": 0, "jx": 0, "url": "", "header": {},
-                        "msg": "115取链失败: %s" % err}
+        if not url:
+            return {"parse": 0, "jx": 0, "url": "", "header": {},
+                    "msg": "115取链失败: %s" % err}
         if info_hash:
             self._115_pc_hash[pickcode] = info_hash
             self._cache_115_url[info_hash] = {
@@ -1598,23 +1451,28 @@ class Pan115Spider:
                 "expire": time.time() + PAN115_URL_TTL,
             }
             self._115_disk_put(info_hash, pc=pickcode, url=url, ck=ck)
-        # 记账只用本地 pc_fid 缓存，绝不在首点扫目录（list_dir 风暴）
+        # 照光鸭 _note_cdn_link：生成直链时落盘记录 pickcode -> 本部文件夹 fid/hash，
+        # 供播放器缓存直链回来、跨进程、目录被风控时反查触发删除链。
+        # 注意：_115_fid_of_pc 要列网盘目录（好几次网络往返），播放本身用不到，
+        # 只服务删除链记账。首点热路径（remember=False）一律丢后台，先把直链
+        # 返回给播放器，记账随后补，省掉首点 0.5~3s 的纯等待。
         def _book_cdn():
             try:
-                _folder = _to_text(self._115_pc_fid.get(pickcode) or "")
-                self._115_cdn_put(pickcode, {
-                    "folder": _folder, "h": _to_text(info_hash).lower(),
-                    "ts": int(time.time())})
+                _folder = _to_text(self._115_pc_fid.get(pickcode))
+                if not _folder:
+                    _folder, _ = self._115_fid_of_pc(pickcode)
+                self._note_115_cdn_link(url, pickcode, _folder, info_hash)
             except Exception:
                 pass
         if remember:
             _book_cdn()
-            self._note_115_played(info_hash, pickcode)
         else:
             try:
                 threading.Thread(target=_book_cdn, daemon=True).start()
             except Exception:
                 pass
+        if remember:
+            self._note_115_played(info_hash, pickcode)
         if info_hash:
             self._115_offline_ok[info_hash] = True
         return self._115_result(url, ck)
@@ -1657,22 +1515,45 @@ class Pan115Spider:
 
     def _115_recover_playable(self, info_hash, magnet, title="",
                               label="", number="", exclude_pc=""):
-        """redo 前兜底：只复用本地已知 pc 取链。
-        不再搜盘/扫目录（/files/search=911、list_dir 全盘是风控风暴）。"""
-        if self._115_is_blocked():
-            return None
-        h = _to_text(info_hash).lower()
-        pc0 = ""
-        try:
-            pc0 = _to_text(self._cache_115_file.get(h)
-                           or self._115_disk_get_pc(h) or "")
-        except Exception:
-            pc0 = ""
-        if pc0 and pc0 != exclude_pc:
+        """redo 前兜底：按关键词搜盘/列目录找可播文件，避免误删任务重提。"""
+        hints = []
+        for kw in (number, title, label,
+                   self._115_last_name.get(info_hash),
+                   self._115_magnet_name(magnet)):
+            kw = _to_text(kw)
+            if kw and kw not in hints:
+                hints.append(kw)
+        for kw in hints:
             try:
-                res = self._115_play_pickcode(pc0, h)
-                if res.get("url"):
-                    return res
+                pc_s, _err = self._115_pick_from_search(kw)
+                if pc_s and pc_s != exclude_pc:
+                    self._115_tidy_pc(pc_s, title, label, number)
+                    res = self._115_play_pickcode(pc_s, info_hash)
+                    if res.get("url"):
+                        sf = _to_text(self._115_search_fid.get(pc_s) or "")
+                        if sf:
+                            self._115_last_fid[info_hash] = sf
+                            self._115_disk_put(info_hash, fid=sf, name=kw)
+                        self._115_last_name[info_hash] = kw
+                        self._cache_115_file[info_hash] = pc_s
+                        self._cache_115_task[info_hash] = {
+                            "ts": time.time(), "state": "done"}
+                        return res
+            except Exception:
+                pass
+            try:
+                for cid in self._115_offline_cids():
+                    for pc, dfid, dn in self._115_find_video_on_disk(kw, cid):
+                        if not pc or pc == exclude_pc:
+                            continue
+                        res = self._115_play_pickcode(pc, info_hash)
+                        if res.get("url"):
+                            self._115_last_fid[info_hash] = dfid
+                            self._115_last_name[info_hash] = dn or kw
+                            self._cache_115_file[info_hash] = pc
+                            self._cache_115_task[info_hash] = {
+                                "ts": time.time(), "state": "done"}
+                            return res
             except Exception:
                 pass
         return None
@@ -1783,9 +1664,8 @@ class Pan115Spider:
         if relay:
             return {"parse": 0, "jx": 0, "playUrl": "", "url": relay,
                     "header": {"User-Agent": PAN115_WEB_UA}}
-        # 中转起不来：直接报错，绝不 60s 轮询/搜盘/tidy（风控放大器）
-        return {"parse": 0, "jx": 0, "url": "", "header": {},
-                "msg": "115中转未就绪，请稍后重试"}
+        # 中转起不来时兜底：在 playerContent 内短轮询直链（旧行为）
+        return self._115_play_wait(info_hash, magnet, title, label, number)
 
     def _115_play_wait(self, info_hash, magnet, title="", label="", number="",
                        wait=None):
@@ -1855,6 +1735,7 @@ class Pan115Spider:
             res = self._115_play_pickcode(cached_pc, h, remember=False)
             if res.get("url"):
                 self._115_book_async(h, cached_pc)
+                self._115_tidy_async(cached_pc, title, label, number)
                 return res
             self._cache_115_file.pop(h, None)
         _mem = self._cache_115_url.get(h)
@@ -1866,6 +1747,8 @@ class Pan115Spider:
         if hit_url:
             pc0 = self._115_disk_get_pc(h)
             self._note_115_played(h, pc0)
+            if pc0:
+                self._115_tidy_async(pc0, title, label, number)
             return self._115_result(hit_url.get("url") or "",
                                     hit_url.get("ck") or "")
         disk_pc = self._115_disk_get_pc(h)
@@ -1873,6 +1756,7 @@ class Pan115Spider:
             res = self._115_play_pickcode(disk_pc, h, remember=False)
             if res.get("url"):
                 self._115_book_async(h, disk_pc)
+                self._115_tidy_async(disk_pc, title, label, number)
                 return res
             self._115_disk_drop_pc(h)
         if _over():
@@ -1893,6 +1777,7 @@ class Pan115Spider:
                     res = self._115_play_pickcode(tpc, h, remember=False)
                     if res.get("url"):
                         self._115_book_async(h, tpc)
+                        self._115_tidy_async(tpc, title, label, number)
                         self._cache_115_file[h] = tpc
                         self._cache_115_task[h] = {"ts": time.time(),
                                                    "state": "done"}
@@ -1907,6 +1792,7 @@ class Pan115Spider:
                     res = self._115_play_pickcode(pick_code, h, remember=False)
                     if res.get("url"):
                         self._115_book_async(h, pick_code)
+                        self._115_tidy_async(pick_code, title, label, number)
                         self._cache_115_file[h] = pick_code
                         self._cache_115_task[h] = {"ts": time.time(),
                                                    "state": "done"}
@@ -1914,7 +1800,26 @@ class Pan115Spider:
                         return res
         if _over():
             return None
-        # 首点不搜盘：/files/search 极易 911 风控；交给桥接/后台 recover
+        kw = number or title
+        if kw:
+            try:
+                pc_s, _err = self._115_pick_from_search(kw)
+                if pc_s:
+                    res = self._115_play_pickcode(pc_s, h, remember=False)
+                    if res.get("url"):
+                        self._115_book_async(h, pc_s)
+                        sf = _to_text(self._115_search_fid.get(pc_s) or "")
+                        if sf:
+                            self._115_last_fid[h] = sf
+                            self._115_disk_put(h, fid=sf, name=kw)
+                        self._115_last_name[h] = kw
+                        self._cache_115_file[h] = pc_s
+                        self._cache_115_task[h] = {"ts": time.time(),
+                                                   "state": "done"}
+                        self._115_offline_ok[h] = True
+                        return res
+            except Exception:
+                pass
         return None
 
     def _115_bridge_url(self, info_hash, payload=None, pc="", hop=0):
@@ -2016,9 +1921,6 @@ class Pan115Spider:
             hit = self._115_disk_get_url(h)
             if hit and hit.get("url"):
                 return hit["url"], self._115_disk_get_pc(h)
-        # 熔断中：缓存未命中就不再打 downurl/task API
-        if self._115_is_blocked():
-            return "", ""
         t = self._cache_115_task.get(h) if h else None
         downloading = isinstance(t, dict) and t.get("state") in (
             "submitted", "downloading") and \
@@ -2124,9 +2026,6 @@ class Pan115Spider:
             return
 
         def _job():
-            # 熔断中：预热一律不打 downurl/task API
-            if self._115_is_blocked():
-                return
             for h, pc in todo:
                 try:
                     # 详情页带来的 pc 常是“任务级” pickcode，downurl 取不到链；
@@ -2182,10 +2081,6 @@ class Pan115Spider:
                 self._115_book_async(h, pc_hit)
                 self._115_tidy_async(pc_hit, title, label, number)
                 return self._115_bridge_302(url)
-            # 熔断中：不 submit / 不自跳打 API，直接可读提示
-            if self._115_is_blocked():
-                return [503, "text/plain",
-                        "115接口被拦截，请稍后重试".encode("utf-8"), {}]
             if magnet:
                 self._115_submit_now(h, magnet)
             deadline = time.time() + PAN115_BRIDGE_HOP_WAIT
@@ -2214,24 +2109,20 @@ class Pan115Spider:
                     ("115桥接异常: %s" % e).encode("utf-8"), {}]
 
     def _115_book_async(self, info_hash, pickcode):
-        """播放记账：只写本地缓存/ok 表，绝不在后台打 find_task/list_dir。"""
+        """桥接成功后的播放记账（删上一部/落盘），异步做避免拖长跳内时间。"""
         h = _to_text(info_hash).lower()
         pc = _to_text(pickcode)
         if not h and not pc:
             return
+
+        def _job():
+            try:
+                self._note_115_played(h, pc)
+            except Exception:
+                pass
+
         try:
-            if h:
-                self._115_offline_ok[h] = True
-            if h and pc:
-                self._115_disk_put(h, pc=pc, ok=True)
-            # fid 只用已有缓存，缺了就缺着（删除链可事后补，不赌风控）
-            fid = ""
-            if pc:
-                fid = _to_text(self._115_pc_fid.get(pc) or "")
-            if not fid and h:
-                fid = _to_text(self._115_last_fid.get(h) or "")
-            if h and fid:
-                self._115_last_fid[h] = fid
+            threading.Thread(target=_job, daemon=True).start()
         except Exception:
             pass
 
@@ -2239,8 +2130,6 @@ class Pan115Spider:
         """异步提交离线（显式点击意图，破冷却；去重防重复提交）。"""
         h = _to_text(h).lower()
         if not h or not magnet:
-            return
-        if self._115_is_blocked():
             return
 
         def _job():
@@ -2262,8 +2151,6 @@ class Pan115Spider:
                     task = self._115_find_task_safe(h)
                     if task:
                         return
-                    if self._115_is_blocked():
-                        return
                     self._115_last_submit[h] = 0
                     ok, _e = self._115_offline_add(magnet)
                     self._115_last_submit[h] = time.time()
@@ -2283,15 +2170,16 @@ class Pan115Spider:
             pass
 
     def _115_recover_async(self, h, magnet, title="", label="", number=""):
-        """桥接期间每 6 跳兜底：任务消失才重新提交离线。
-        不再 recover_playable（搜盘+tidy+list_dir 是风控风暴）。"""
+        """桥接期间每 6 跳兜底：搜盘重试，任务消失则重新提交离线。"""
         h = _to_text(h).lower()
-        if self._115_is_blocked():
-            return
 
         def _job():
             try:
-                if self._115_is_blocked() or not magnet:
+                alt = self._115_recover_playable(h, magnet, title, label,
+                                                 number)
+                if isinstance(alt, dict) and alt.get("url"):
+                    return
+                if not magnet:
                     return
                 task = self._115_find_task_safe(h)
                 if task:
@@ -2315,19 +2203,6 @@ class Pan115Spider:
         pc = _to_text(pickcode)
         if not pc or not (number or title):
             return
-        if self._115_is_blocked():
-            return
-        # 按 pickcode 节流：同文件 10 分钟内只 tidy 一次（sweep 会全盘 list_dir）
-        cache = getattr(self, "_115_tidy_seen", None)
-        if cache is None:
-            cache = self._115_tidy_seen = {}
-        now = time.time()
-        if now - float(cache.get(pc) or 0) < 600:
-            return
-        cache[pc] = now
-        if len(cache) > 400:
-            for k in [k for k, v in cache.items() if now - float(v) > 600]:
-                cache.pop(k, None)
 
         def _job():
             try:
@@ -2341,8 +2216,6 @@ class Pan115Spider:
             pass
 
     def _115_search(self, keyword, page=1):
-        if self._115_is_blocked():
-            return {"list": [], "count": 0}
         self._115_require()
         page = max(1, _safe_int(page, 1))
         params = {
@@ -2362,145 +2235,19 @@ class Pan115Spider:
                              headers=self._115_headers(
                                  _PAN115_SEARCH_HEADERS),
                              timeout=20)
-        ctype = _to_text(r.headers.get("Content-Type") or "").lower()
-        status = getattr(r, "status_code", 0) or 0
-        text = _to_text(getattr(r, "text", "") or "")
-        looks_json = text.lstrip()[:1] in ("{", "[")
-        if status == 405 or status == 911 \
-                or (not looks_json and "html" in ctype):
-            self._115_mark_blocked("search %s" % status, secs=180)
-            return {"list": [], "count": 0}
-        data = _115_json(text, {})
+        data = _115_json(r.text, {})
         lst = data.get("data") if isinstance(data.get("data"), list) else []
         return {"list": lst, "count": _safe_int(data.get("count"), len(lst))}
-
-    def _115_pick_from_disk(self, key):
-        """搜盘 911/空结果时的目录遍历兜底：按番号找已命名视频。"""
-        key = _to_text(key or "").strip()
-        if not key:
-            return "", "任务名称为空"
-        key_low = key.lower()
-        is_code = bool(re.match(
-            r"^[A-Za-z]{2,12}[-_]?\d{2,8}$", key))
-
-        def _match(name):
-            n = _to_text(name or "")
-            if not n:
-                return False
-            nl = n.lower()
-            if is_code:
-                return bool(re.match(
-                    r"^%s(?:[-_\s]|$)" % re.escape(key_low), nl)) \
-                    or key_low in nl
-            return key_low in nl
-
-        found = []
-
-        def _walk(cid, depth):
-            if depth > 4 or not cid or len(found) >= 8:
-                return
-            try:
-                items = self._115_list_dir(cid)
-            except Exception:
-                return
-            if not isinstance(items, list):
-                return
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                try:
-                    fc = _safe_int(it.get("fc"), -1)
-                    fid = _to_text(
-                        it.get("fid") or it.get("cid") or "")
-                    name = _to_text(
-                        it.get("n") or it.get("name") or "")
-                    pc = _to_text(
-                        it.get("pc") or it.get("pick_code") or "")
-                    if fc == 0:
-                        if name and name not in (
-                                "云下载", "最近接收",
-                                "alist-tvbox-offline",
-                                "alist-tvbox-temp"):
-                            _walk(fid, depth + 1)
-                        continue
-                    if (fc == 1 and fid and pc and _match(name)
-                            and self.isVideoFormat(name)):
-                        if not any(k in name.lower()
-                                   for k in PAN115_SKIP_KEYWORDS):
-                            found.append({
-                                "name": name, "pc": pc, "fid": fid,
-                                "size": _safe_int(
-                                    it.get("s") or it.get("size"))})
-                except Exception:
-                    continue
-
-        roots = []
-        try:
-            cr = self._115_cloud_root()
-            if cr:
-                roots.append(cr)
-        except Exception:
-            pass
-        try:
-            roots.extend(self._115_offline_cids())
-        except Exception:
-            pass
-        # noname/look 挂 root 下、不在 offline_cids，须扫 root 子目录
-        try:
-            for it in self._115_list_dir("0"):
-                if not isinstance(it, dict):
-                    continue
-                if _safe_int(it.get("fc"), -1) != 0:
-                    continue
-                cid = _to_text(it.get("fid") or it.get("cid") or "")
-                name = _to_text(it.get("n") or it.get("name") or "")
-                if cid and name not in (
-                        "云下载", "最近接收",
-                        "alist-tvbox-offline", "alist-tvbox-temp"):
-                    roots.append(cid)
-        except Exception:
-            pass
-
-        seen = set()
-        for cid in roots:
-            if cid and cid not in seen:
-                seen.add(cid)
-                _walk(cid, 0)
-
-        if not found:
-            return "", "网盘中未找到视频文件"
-        exact = [c for c in found if key_low in c["name"].lower()]
-        if exact:
-            found = exact
-        found.sort(key=lambda c: c.get("size") or 0, reverse=True)
-        try:
-            if found[0].get("fid"):
-                self._115_search_fid[found[0]["pc"]] = found[0]["fid"]
-        except Exception:
-            pass
-        return found[0]["pc"], ""
 
     def _115_pick_from_search(self, keyword):
         key = _to_text(keyword)
         if not key:
             return "", "任务名称为空"
-        if self._115_is_blocked():
-            return "", "115接口被拦截，请稍后重试"
-        # 结果节流：同 key 120s 内不重复打 /files/search（详情反复打开/多处兜底）
-        cache = getattr(self, "_115_search_cache", None)
-        if cache is None:
-            cache = self._115_search_cache = {}
-        now = time.time()
-        hit = cache.get(key)
-        if hit and now - float(hit.get("ts") or 0) < 120:
-            return _to_text(hit.get("pc") or ""), _to_text(hit.get("err") or "")
-        rows = []
-        search_err = ""
         try:
             data = self._115_search(key)
-            rows = data.get("list") or []
         except Exception as e:
-            search_err = "搜索失败: %s" % e
+            return "", "搜索失败: %s" % e
+        rows = data.get("list") or []
         vids = []
         for it in rows:
             try:
@@ -2519,17 +2266,7 @@ class Pan115Spider:
             except Exception:
                 continue
         if not vids:
-            # search 911/空：目录遍历兜底（/files 比 /files/search 更稳）
-            try:
-                pc_d, err_d = self._115_pick_from_disk(key)
-                if pc_d:
-                    cache[key] = {"ts": now, "pc": pc_d, "err": ""}
-                    return pc_d, ""
-            except Exception:
-                pass
-            err_out = search_err or "网盘中未找到视频文件"
-            cache[key] = {"ts": now, "pc": "", "err": err_out}
-            return "", err_out
+            return "", "网盘中未找到视频文件"
         filtered = [c for c in vids
                     if not any(k in c["name"].lower()
                                for k in PAN115_SKIP_KEYWORDS)]
@@ -2546,7 +2283,6 @@ class Pan115Spider:
                 self._115_search_fid[vids[0]["pc"]] = vids[0]["fid"]
         except Exception:
             pass
-        cache[key] = {"ts": now, "pc": vids[0]["pc"], "err": ""}
         return vids[0]["pc"], ""
 
     def _115_hist_path(self):
@@ -3161,9 +2897,21 @@ class Pan115Spider:
             url, _ck, _err = self._115_resolve_url(pick_code)
             if url:
                 return pick_code, ""
-        # 首点不搜盘：/files/search 极易 911；pick_in_dir/pick_code 够用，
-        # 失败交给后台 monitor/用户重试（对齐 Trae：resolve 只打目录+取链）。
         if name:
+            # pick_from_search 返回 (pc, err)，必须解包；
+            # 否则 pc 变成元组、后续取链必败（ABF-240 类首点根因之一）。
+            pc, _err_s = self._115_pick_from_search(name)
+            if pc:
+                try:
+                    sf = _to_text(self._115_search_fid.get(pc))
+                    if info_hash and sf and \
+                            not (self._115_last_fid.get(info_hash)
+                                 or self._115_disk_get_fid(info_hash)):
+                        self._115_last_fid[info_hash] = sf
+                        self._115_disk_put(info_hash, fid=sf, name=name)
+                except Exception:
+                    pass
+                return pc, ""
             return "", "网盘中未找到视频文件"
         return "", "任务未返回文件信息"
 
@@ -3196,9 +2944,6 @@ class Pan115Spider:
                 if name == orig:
                     name = orig
         elif orig == title or orig.startswith(title + "_"):
-            name = orig
-        elif number and _to_text(orig).startswith(number):
-            # 盘上已按「番号_…」命名，禁止再拼 title 造成双前缀
             name = orig
         else:
             name = "%s_%s" % (title, orig)
@@ -3247,7 +2992,7 @@ class Pan115Spider:
             return False
 
     def _115_find_file_loc(self, pickcode):
-        """定位 pickcode 文件当前位置（全局：离线根 + 根目录 + 一层子目录）。
+        """定位 pickcode 文件当前位置。
         返回 (fid, name, parent_cid, offline_root_cid)：
         parent_cid=文件所在文件夹；offline_root_cid=云下载等离线根。
         已在根目录时 parent_cid==offline_root_cid；找不到返回 ("","","","")。"""
@@ -3255,11 +3000,7 @@ class Pan115Spider:
         if not pc:
             return "", "", "", ""
         try:
-            roots = list(self._115_offline_cids())
-            # 根目录也要搜：save_path=0 / look 等非离线根下的任务夹
-            if "0" not in roots:
-                roots.append("0")
-            for root_cid in roots:
+            for root_cid in self._115_offline_cids():
                 items = [x for x in self._115_list_dir(root_cid)
                          if isinstance(x, dict)]
                 for it in items:
@@ -3282,34 +3023,6 @@ class Pan115Spider:
                             name = _to_text(sub.get("n") or sub.get("name"))
                             if fid:
                                 return fid, name, folder_fid, root_cid
-                        # 再深一层：look/noname/xxx 这类嵌套任务夹
-                        if _safe_int(sub.get("fc"), -1) != 0:
-                            continue
-                        sub_fid = _to_text(sub.get("fid") or sub.get("cid"))
-                        if not sub_fid:
-                            continue
-                        for deep in self._115_list_dir(sub_fid):
-                            if not isinstance(deep, dict):
-                                continue
-                            if _to_text(deep.get("pc")) == pc:
-                                fid = _to_text(
-                                    deep.get("fid") or deep.get("cid"))
-                                name = _to_text(
-                                    deep.get("n") or deep.get("name"))
-                                if fid:
-                                    return fid, name, sub_fid, root_cid
-        except Exception:
-            pass
-        # 兜底：搜盘按 pickcode（全局，不依赖目录遍历）
-        try:
-            data = self._115_search("", page=1)
-            # search 接口不带 pick_code 时用 name 搜不到；改走 fid 反查
-        except Exception:
-            pass
-        try:
-            fid, name = self._115_fid_of_pc(pc)
-            if fid:
-                return fid, name, "", self._115_cloud_root()
         except Exception:
             pass
         return "", "", "", ""
@@ -3317,153 +3030,46 @@ class Pan115Spider:
     def _115_tidy_pc(self, pickcode, title="", label="", number=""):
         """拿到 pickcode 后按 javdbui 规则重命名（番号前置），
         并把文件从 BT 任务文件夹移到云下载根目录（对齐 _pull_out_of_task_folder）。
-        失败不影响播放。无论 find/ren 是否成功，最后都强制按番号 sweep。"""
-        if not (number or title):
+        失败不影响播放。"""
+        if not pickcode or not (number or title):
             return
         try:
-            if pickcode:
-                fid, orig, parent_cid, root_cid = self._115_find_file_loc(
-                    pickcode)
+            fid, orig, parent_cid, root_cid = self._115_find_file_loc(pickcode)
+            if not fid:
+                fid = _to_text(self._115_search_fid.get(pickcode) or "")
                 if not fid:
-                    fid = _to_text(self._115_search_fid.get(pickcode) or "")
-                    if not fid:
-                        fid, orig = self._115_fid_of_pc(pickcode)
-                if fid and not orig:
-                    for cid in self._115_offline_cids():
-                        for it in self._115_list_dir(cid):
-                            if not isinstance(it, dict):
-                                continue
-                            if _to_text(it.get("pc")) == pickcode:
-                                orig = _to_text(
-                                    it.get("n") or it.get("name"))
-                                fid = _to_text(
-                                    it.get("fid") or it.get("cid"))
-                                parent_cid = root_cid = cid
-                                break
-                        if orig:
-                            break
-                if fid and orig:
-                    new = self._115_new_name(title, orig, label, number)
-                    if new and new != orig:
-                        self._115_rename(fid, new)
-                    # 移出 BT 任务文件夹 → 云下载根，使命名单独可见
-                    # 目标恒为云下载根（不是 find 返回的任意 root）
-                    cloud = self._115_cloud_root()
-                    if parent_cid and parent_cid != cloud:
-                        if self._115_move(cloud, fid):
-                            try:
-                                kids = [
-                                    x for x in self._115_list_dir(parent_cid)
-                                    if isinstance(x, dict)]
-                                if not kids:
-                                    self._delete_115_file(parent_cid)
-                            except Exception:
-                                pass
-        except Exception:
-            pass
-        # 按番号清扫：find/fid 失败也要搬；任务列表清空后 monitor 不会再补
-        try:
-            self._115_tidy_sweep(number or title, "")
-        except Exception:
-            pass
-
-    def _115_tidy_sweep(self, key, cloud=""):
-        """把 key（番号/标题）命中的、仍不在云下载根的视频文件移过去。"""
-        key = _to_text(key or "").strip()
-        if not key:
-            return
-        cloud = _to_text(cloud or "") or self._115_cloud_root()
-        if not cloud:
-            return
-        key_low = key.lower()
-        # 番号形态用「前缀匹配」，避免 ABF-376 误伤 ABF-3760
-        is_code = bool(re.match(
-            r"^[A-Za-z]{2,12}[-_]?\d{2,8}$", key))
-
-        def _match(name):
-            n = _to_text(name or "")
-            if not n:
-                return False
-            nl = n.lower()
-            if is_code:
-                return bool(re.match(
-                    r"^%s(?:[-_\s]|$)" % re.escape(key_low), nl)) \
-                    or key_low in nl
-            return key_low in nl
-
-        seen = set()
-
-        def _walk(cid, depth):
-            if depth > 4 or not cid or cid in seen:
+                    fid, orig = self._115_fid_of_pc(pickcode)
+            if not fid:
                 return
-            seen.add(cid)
-            try:
-                items = self._115_list_dir(cid)
-            except Exception:
-                return
-            if not isinstance(items, list):
-                return
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                try:
-                    fc = _safe_int(it.get("fc"), -1)
-                    fid = _to_text(it.get("fid") or it.get("cid") or "")
-                    name = _to_text(it.get("n") or it.get("name") or "")
-                    if fc == 0:
-                        # 任务夹/子目录继续下钻（look/noname 这类）
-                        # 云下载本身不再下钻（目标目录）
-                        if fid == cloud:
+            if not orig:
+                for cid in self._115_offline_cids():
+                    for it in self._115_list_dir(cid):
+                        if not isinstance(it, dict):
                             continue
-                        if name and name not in (
-                                "云下载", "最近接收", "alist-tvbox-offline",
-                                "alist-tvbox-temp"):
-                            _walk(fid, depth + 1)
-                        continue
-                    if fc != 1 or not fid or not _match(name):
-                        continue
-                    if not self.isVideoFormat(name):
-                        continue
-                    if not self._115_move(cloud, fid):
-                        continue
-                    # 源目录空了则删掉任务夹
+                        if _to_text(it.get("pc")) == pickcode:
+                            orig = _to_text(it.get("n") or it.get("name"))
+                            fid = _to_text(it.get("fid") or it.get("cid"))
+                            parent_cid = root_cid = cid
+                            break
+                    if orig:
+                        break
+            if not orig:
+                return
+            new = self._115_new_name(title, orig, label, number)
+            if new and new != orig:
+                self._115_rename(fid, new)
+            # 移出 BT 任务文件夹 → 云下载根，使命名单独可见
+            if parent_cid and root_cid and parent_cid != root_cid:
+                if self._115_move(root_cid, fid):
                     try:
-                        kids = [x for x in self._115_list_dir(cid)
+                        kids = [x for x in self._115_list_dir(parent_cid)
                                 if isinstance(x, dict)]
-                        if not kids and cid != cloud:
-                            self._delete_115_file(cid)
+                        if not kids:
+                            self._delete_115_file(parent_cid)
                     except Exception:
                         pass
-                except Exception:
-                    continue
-
-        # ① 搜盘：全局按 key 找视频 fid（不依赖目录树，最稳）
-        try:
-            data = self._115_search(key)
-            for it in (data.get("list") or []):
-                if not isinstance(it, dict):
-                    continue
-                if _safe_int(it.get("fc"), 0) != 1:
-                    continue
-                name = _to_text(it.get("n") or it.get("name") or "")
-                fid = _to_text(it.get("fid") or it.get("cid") or "")
-                if not fid or not _match(name):
-                    continue
-                if not self.isVideoFormat(name):
-                    continue
-                try:
-                    self._115_move(cloud, fid)
-                except Exception:
-                    pass
         except Exception:
             pass
-        # ② 根目录 "0" 下钻：noname/look 等直接挂在根下的任务夹
-        #    （不在 _115_offline_cids() 里，只走离线根会漏）
-        _walk("0", 0)
-        # ③ 离线根本身
-        for root in self._115_offline_cids():
-            if root and root != cloud:
-                _walk(root, 0)
 
     def _submit_offline_115(self, magnet, title="", label="", number=""):
         title = _to_text(title)
@@ -3472,9 +3078,6 @@ class Pan115Spider:
         if not self.cookie:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
                     "msg": "未配置115 Cookie，无法提交离线"}
-        if self._115_is_blocked():
-            return {"parse": 0, "jx": 0, "url": "", "header": {},
-                    "msg": "115接口被拦截，请稍后重试"}
         info_hash = self._115_magnet_hash(magnet)
         if not info_hash:
             return {"parse": 0, "jx": 0, "url": "", "header": {},
@@ -3487,22 +3090,66 @@ class Pan115Spider:
         if cached_pc:
             res = self._115_play_pickcode(cached_pc, info_hash)
             if res.get("url"):
+                self._115_tidy_pc(cached_pc, title, label, number)
                 return res
             self._cache_115_file.pop(info_hash, None)
 
         hit_url = self._115_disk_get_url(info_hash)
         if hit_url:
+            pc0 = self._115_disk_get_pc(info_hash)
+            self._note_115_played(info_hash, pc0)
+            if pc0:
+                self._115_tidy_pc(pc0, title, label, number)
             return self._115_result(hit_url.get("url") or "",
                                     hit_url.get("ck") or "")
         disk_pc = self._115_disk_get_pc(info_hash)
         if disk_pc:
             res = self._115_play_pickcode(disk_pc, info_hash)
             if res.get("url"):
+                self._115_tidy_pc(disk_pc, title, label, number)
                 return res
             self._115_disk_drop_pc(info_hash)
 
-        # 对齐 Trae：不做同步 tidy、不做多关键词搜盘（/files/search=911）；
-        # 只 probe 任务 → 需要时提交离线。
+        # 对齐 javdbui：有 title/label/number 时先搜网盘（不看离线任务状态）；
+        # 无 meta（115off/裸磁力）时用 last_name 兜底，避免跳过搜盘直接走任务/redo
+        last_kw = _to_text(self._115_last_name.get(info_hash) or "")
+        if title or label or number or last_kw:
+            try:
+                hints = []
+                for kw in (number, title, label, last_kw,
+                           self._115_magnet_name(magnet)):
+                    kw = _to_text(kw)
+                    if kw and kw not in hints:
+                        hints.append(kw)
+                for kw in hints:
+                    pc_s, err_s = self._115_pick_from_search(kw)
+                    if not pc_s:
+                        continue
+                    self._115_tidy_pc(pc_s, title, label, number)
+                    res = self._115_play_pickcode(pc_s, info_hash)
+                    if not res.get("url"):
+                        # 搜到文件但取链瞬败：同点击短重试，避免首点白搜
+                        for _ in range(2):
+                            time.sleep(1)
+                            res = self._115_play_pickcode(pc_s, info_hash)
+                            if res.get("url"):
+                                break
+                    if res.get("url"):
+                        # 成功才写缓存：失败不污染 _cache_115_file/task，
+                        # 并继续试下一个关键词（原 break 导致首点失败）
+                        sf = _to_text(self._115_search_fid.get(pc_s) or "")
+                        if sf:
+                            self._115_last_fid[info_hash] = sf
+                            self._115_disk_put(info_hash, fid=sf, name=kw)
+                        self._115_last_name[info_hash] = kw
+                        self._cache_115_file[info_hash] = pc_s
+                        self._cache_115_task[info_hash] = {
+                            "ts": time.time(), "state": "done"}
+                        return res
+                    # 取链持续失败：记下 last_name，后续任务/磁盘兜底仍可用
+                    self._115_last_name[info_hash] = kw
+            except Exception:
+                pass
 
         t = self._cache_115_task.get(info_hash)
         if isinstance(t, dict) and t.get("state") == "failed" \
@@ -3521,9 +3168,17 @@ class Pan115Spider:
         if task and not failed:
             pick_code, err = self._115_resolve_task_file(task)
             if not pick_code and done:
-                # 任务完成但文件未入库：只再 resolve 一次（不 sleep 阻塞
-                # 首点），失败走下方 recover_playable（本地缓存）/redo。
-                pick_code, err = self._115_resolve_task_file(task)
+                # 任务已完成但文件未入库：短等重试 resolve/搜盘，
+                # 避免误 redo 删任务导致首点失败
+                for _ in range(3):
+                    time.sleep(1)
+                    pick_code, err = self._115_resolve_task_file(task)
+                    if pick_code:
+                        break
+                    alt0 = self._115_recover_playable(
+                        info_hash, magnet, title, label, number)
+                    if alt0:
+                        return alt0
             if pick_code:
                 res = self._115_play_or_reoffline(
                     pick_code, info_hash, magnet, title, label, number)
@@ -3547,6 +3202,24 @@ class Pan115Spider:
                     return alt
                 return self._115_redo_offline(info_hash, magnet,
                                               title, label, number)
+        if not task:
+            disk_name = (self._115_last_name.get(info_hash)
+                         or self._115_magnet_name(magnet))
+            if disk_name:
+                try:
+                    for cid in self._115_offline_cids():
+                        for pc, dfid, dn in self._115_find_video_on_disk(
+                                disk_name, cid):
+                            self._115_last_fid[info_hash] = dfid
+                            self._115_last_name[info_hash] = disk_name
+                            res = self._115_play_pickcode(pc, info_hash)
+                            if res.get("url"):
+                                self._cache_115_file[info_hash] = pc
+                                self._cache_115_task[info_hash] = {
+                                    "ts": time.time(), "state": "done"}
+                                return res
+                except Exception:
+                    pass
         if task and not done:
             self._cache_115_task[info_hash] = {"ts": time.time(),
                                                "state": "downloading",
@@ -3747,8 +3420,6 @@ class Pan115Spider:
                 continue
 
     def _115_monitor_one(self, h, t, now):
-        if self._115_is_blocked():
-            return
         try:
             task = self._115_find_task(h)
         except Exception:
@@ -3771,36 +3442,12 @@ class Pan115Spider:
                 self._cache_115_file[h] = pick_code
                 self._cache_115_task[h] = {"ts": now, "state": "done",
                                            "pct": 100, "msg": "完成"}
-                # 离线完成即记成功：详情首开（播放前）简介就能显示，
-                # 不必等第二次点开或先播一次。
-                self._115_offline_ok[h] = True
-                # 无条件落盘 pc+ok：取链失败/任务列表清空/重启后，
-                # 详情首开仍能识别「115已离线成功」（不依赖 play_pickcode 成功）
                 try:
-                    self._115_disk_put(h, pc=pick_code, ok=True)
+                    # 后台监控/预热下载完成只预热直链，不参与"删上一部"：
+                    # 否则下一集在后台下完，正在看的那集就被删了。
+                    self._115_play_pickcode(pick_code, h, remember=False)
                 except Exception:
                     pass
-                # 命名并移出 BT 任务夹 → 云下载根，使命名单独可见
-                # （原先只有播放路径才 tidy，后台下完会一直留在任务文件夹）
-                if not self._115_is_blocked():
-                    try:
-                        tname = _to_text(task.get("name") or "")
-                        tnum = ""
-                        nm_t = re.match(
-                            r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?',
-                            tname)
-                        if nm_t:
-                            tnum = nm_t.group(1).replace("_", "-")
-                        if tname or tnum:
-                            self._115_tidy_async(pick_code, tname, "", tnum)
-                    except Exception:
-                        pass
-                    try:
-                        # 后台监控/预热下载完成只预热直链，不参与"删上一部"：
-                        # 否则下一集在后台下完，正在看的那集就被删了。
-                        self._115_play_pickcode(pick_code, h, remember=False)
-                    except Exception:
-                        pass
             elif age < PAN115_RESOLVE_MAX_AGE:
                 self._cache_115_task[h] = {"ts": t.get("ts", now),
                                            "state": "resolving",
@@ -3819,8 +3466,6 @@ class Pan115Spider:
             if not self.enable_offline_115:
                 return
             if not self.cookie:
-                return
-            if self._115_is_blocked():
                 return
             h = self._115_magnet_hash(magnet)
             if not h:
@@ -4214,26 +3859,6 @@ def post_to_vod(post):
         "vod_time": (post.get("date") or "").replace("T", " "),
     }
 
-def extract_vod_number(text):
-    """从标题提取番号：开头 / 【】（） / 全文词边界，避免仅锚定开头漏提。"""
-    text = _to_text(text or "")
-    if not text:
-        return ""
-    m = re.match(r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?', text)
-    if m:
-        return m.group(1).replace("_", "-")
-    m = re.search(
-        r'[【\[（(]\s*([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\s*[】\]）)]',
-        text)
-    if m:
-        return m.group(1).replace("_", "-")
-    m = re.search(
-        r'(?<![A-Za-z0-9])([A-Za-z]{2,15}[-_]?\d{2,8})(?![A-Za-z0-9])',
-        text)
-    if m:
-        return m.group(1).replace("_", "-")
-    return ""
-
 def build_detail(post):
     body = (post.get("content") or {}).get("rendered", "")
     text = clean_text(body)
@@ -4248,7 +3873,10 @@ def build_detail(post):
 
     # 番号（对齐 javdbui info_lines 的番号行）
     # 允许字母数字混合前缀 + 更长数字：FC2PPV-5019245 等
-    number = extract_vod_number(title)
+    number = ""
+    nm = re.match(r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?', title)
+    if nm:
+        number = nm.group(1)
 
     size = pick_remarks(post)
     # pick_remarks 无容量时回退日期/"磁力"，仅容量样式进 info_lines
@@ -4615,69 +4243,46 @@ class Spider:
             arr = detail_data(vid)
             if arr:
                 self._attach_pans(arr[0])
-                # 离线成功只写简介（vod_blurb/content），不进播放 msg。
-                # 判定多通道（首开播放前就要显示）：
-                # ① play_url 已挂 pan115f（_attach_pans 命中磁盘/任务 pc）
-                # ② offline_ok（monitor 完成 / 任务 done / 播放成功时写入）
-                # ③ 磁盘 file_cache/disk pc、任务 state=done 兜底
-                #    （ttl 缓存过期或 offline_ok 尚未回写时仍能识别）
+                # 对齐 javdbui info_lines：开启 115 离线时简介追加提示
                 p115 = getattr(self, "p115", None)
                 if p115 is not None and getattr(
                         p115, "enable_offline_115", False):
-                    play_url = _to_text(arr[0].get("vod_play_url") or "")
+                    hint = "115离线：提交到115云端，完成后自动直连播放"
+                    content = _to_text(arr[0].get("vod_content") or "")
+                    if hint not in content:
+                        arr[0]["vod_content"] = (
+                            (content + "\n" + hint).strip())[:1200]
+                        arr[0]["vod_desc"] = arr[0]["vod_content"]
+                    # OK影视/FongMi 标题下方简介多读 vod_blurb，提示需同步写入
+                    blurb = _to_text(arr[0].get("vod_blurb") or "")
+                    if hint not in blurb:
+                        arr[0]["vod_blurb"] = (
+                            (blurb + " | " + hint).strip()
+                            if blurb else hint)
+                    # 离线成功只写简介（vod_blurb/content），不进播放 msg
                     ok_map = getattr(p115, "_115_offline_ok", None) or {}
-                    hit = "pan115f:" in play_url
-                    if not hit:
-                        for m in re.finditer(
-                                r"btih:([A-Za-z0-9]+)", play_url, re.I):
-                            hh = m.group(1).lower()
-                            if hh in ok_map:
-                                hit = True
-                                break
-                            try:
-                                # 磁盘 ok 表（跨重启持久化）优先于内存
-                                disk_ok = (
-                                    p115._115_disk_data.get("ok") or {})
-                                if hh in disk_ok:
-                                    hit = True
-                                    break
-                                if (p115._cache_115_file.get(hh)
-                                        or p115._115_disk_get_pc(hh)):
-                                    hit = True
-                                    break
-                                ent = p115._cache_115_task.get(hh)
-                                if (isinstance(ent, dict)
-                                        and ent.get("state") == "done"):
-                                    hit = True
-                                    break
-                            except Exception:
-                                continue
-                    # 不再搜盘兜底：/files/search 触发 911，tidy 全盘
-                    # list_dir 在首开详情是风控放大器；成功句只靠
-                    # offline_ok / 磁盘 pc / 任务 done（均为本地判定）。
-                    if hit:
-                        succ = "115已离线成功"
-                        # 成功句置顶：vod_content 常被 [:1200] 截断，
-                        # 追加在尾部会被砍掉；remarks 是 OK影视标题下
-                        # 小字实际展示字段，必须一并写入。
-                        c2 = _to_text(arr[0].get("vod_content") or "")
-                        if succ not in c2:
-                            arr[0]["vod_content"] = (
-                                (succ + "\n" + c2).strip()
-                            )[:1200]
-                            arr[0]["vod_desc"] = arr[0]["vod_content"]
-                        b2 = _to_text(arr[0].get("vod_blurb") or "")
-                        if succ not in b2:
-                            arr[0]["vod_blurb"] = (
-                                (succ + " | " + b2).strip()
-                                if b2 else succ
-                            )
-                        r2 = _to_text(arr[0].get("vod_remarks") or "")
-                        if succ not in r2:
-                            arr[0]["vod_remarks"] = (
-                                (succ + " | " + r2).strip()
-                                if r2 else succ
-                            )
+                    if ok_map:
+                        play_url = _to_text(arr[0].get("vod_play_url") or "")
+                        hit = any(
+                            m.group(1).lower() in ok_map
+                            for m in re.finditer(
+                                r"btih:([A-Za-z0-9]+)", play_url, re.I)
+                        )
+                        if hit:
+                            succ = "115已离线成功"
+                            # 读当前字段，避免覆盖刚写入的离线提示
+                            c2 = _to_text(arr[0].get("vod_content") or "")
+                            if succ not in c2:
+                                arr[0]["vod_content"] = (
+                                    (c2 + "\n" + succ).strip()
+                                )[:1200]
+                                arr[0]["vod_desc"] = arr[0]["vod_content"]
+                            b2 = _to_text(arr[0].get("vod_blurb") or "")
+                            if succ not in b2:
+                                arr[0]["vod_blurb"] = (
+                                    (b2 + " | " + succ).strip()
+                                    if b2 else succ
+                                )
             return {"list": arr}
         except Exception:
             return {"list": []}
@@ -4933,15 +4538,15 @@ class Spider:
             return []
         file_cache = getattr(self.p115, '_cache_115_file', None) or {}
         title = _to_text((vod or {}).get('vod_name') or '')
-        # 与 build_detail/detailContent 同一提取：【ABF-376】/正文中的番号也能提
-        number = extract_vod_number(title)
-        if number:
-            # 剥离 title 中已抽出的番号前缀（含 [ABP-123] / 【ABF-376】形式），
+        number = ''
+        # 与 build_detail 同一正则：FC2PPV-5019245 等混合前缀/长数字可提取
+        nm = re.match(r'^\[?([A-Za-z][A-Za-z0-9]{1,15}[-_ ]?\d{2,8})\]?', title)
+        if nm:
+            number = nm.group(1).replace('_', '-')
+            # 剥离 title 中已抽出的番号前缀（含 [ABP-123] 形式），
             # 避免 _115_new_name 番号前置时双写（javdbui 的 number 来自
             # API 字段与 title 独立，无此问题；NIUC 从 title 抽取需自剥）。
-            title = re.sub(
-                r'^[\[【(（]?\s*%s\s*[\]】)）]?' % re.escape(number),
-                '', title, count=1, flags=re.I).strip(' \t-–—|_') or title
+            title = title[nm.end():].lstrip(' \t]】)）') or title
         eps = []
         used = set()
         warm = []
@@ -4950,40 +4555,19 @@ class Spider:
         # 列表/列目录（盒子端这一步就要十几秒，正是"第一次转圈"的主因）。
         task_pc = {}
         try:
-            # 不强制 invalidate+ttl=0：每次详情都打 task_lists 是风控诱因；
-            # 用正常 TTL 缓存即可（新鲜则零请求，过期再刷一次）。
-            for t in (self.p115._115_cached_task_list() or []):
+            for t in (self.p115._115_cached_task_list(ttl=60) or []):
                 try:
                     done, failed, pct, msg, pc_t = self.p115._115_task_detail(t)
                     if done and pc_t:
                         hh = _to_text(t.get('info_hash')).lower()
                         if hh:
                             task_pc[hh] = pc_t
-                            # 任务已完成即记成功：播放前首开简介就能显示
-                            try:
-                                self.p115._115_offline_ok[hh] = True
-                            except Exception:
-                                pass
-                            # 后台下完但尚未 tidy：详情首开补一次，
-                            # 把命名文件移出任务夹 → 云下载根单独可见
-                            try:
-                                tname = _to_text(t.get('name') or '')
-                                tnum = number
-                                if not tnum and tname:
-                                    tnum = extract_vod_number(tname)
-                                if tname or tnum:
-                                    self.p115._115_tidy_async(
-                                        pc_t, tname, '', tnum)
-                            except Exception:
-                                pass
                 except Exception:
                     continue
         except Exception:
             task_pc = {}
-        # 不再搜盘兜底：/files/search 触发 911；成功句/pan115f 只靠
-        # offline_ok / 磁盘 pc / 任务 done（均为本地或任务列表判定）。
-        search_pc = ''
         for it in items:
+            label = self._p6_eps_label(it, used)
             hl = str(it.get('hash') or '').lower()
             pc = file_cache.get(hl)
             if not pc and hl:
@@ -4993,37 +4577,6 @@ class Spider:
                     pc = ''
             if not pc and hl:
                 pc = task_pc.get(hl) or ''
-            if not pc and search_pc and len(items) == 1:
-                pc = search_pc
-            if pc and hl:
-                # 命中可播 pc 即记成功（与 monitor/播放路径对齐）
-                try:
-                    self.p115._115_offline_ok[hl] = True
-                except Exception:
-                    pass
-                # file_cache/disk 命中但任务列表没走到时，同样补 tidy，
-                # 保证命名文件移出任务夹 → 云下载根单独可见
-                try:
-                    self.p115._115_tidy_async(pc, title, '', number)
-                except Exception:
-                    pass
-            # 已命名文件：label 改用磁盘真实文件名，单独显示
-            # （磁盘 n 按 hash；_115_pc_name 按 pickcode 兜底）
-            fname = ''
-            if pc:
-                try:
-                    fname = _to_text(
-                        (self.p115._115_disk_data.get("n") or {}).get(hl))
-                    if not fname:
-                        fname = _to_text(
-                            self.p115._115_pc_name.get(str(pc)) or '')
-                except Exception:
-                    fname = ''
-            if pc and fname:
-                label = self._p6_eps_label(
-                    {"label": fname, "hash": hl}, used)
-            else:
-                label = self._p6_eps_label(it, used)
             if pc:
                 # 把 pickcode -> hash 记下来，播放时才能找回 fid 触发删除
                 try:
