@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.4.1 女优/厂商实体筛选三组对齐网页实体页：①筛选 tab=有磁链/可播放/全部（默认 links，对齐网页 actress/maker 实体默认）；②板块 class=全部/有码/无码/FC2（默认全部，网页 selectedClass 初值 null）；③名义 alias_id=全部名义+该实体 aliases(works>0)（网页 filterAliasLabel，仅 actress 且 >1 名义时展示；TVBox 静态 filters 无法按实体变 options，homeContent 仅「全部名义」，categoryContent 海报墙响应附带当前实体完整名义组供支持动态 filters 的客户端）。海报墙查询透传 tab/class/alias_id。
 # v1.4.0 女优/厂商海报墙 + 筛选补齐：①目录项 vod_tag=folder，点头像/厂商进 categoryContent(ent:kind:id) 出作品海报墙（对齐网页实体页网格），点海报走作品详情（含 115离线 源）；②框架不支持 folder 时 detailContent(ent:) 兜底补「115离线」播放源（ms115:{work_id} 前缀，playerContent 现场取磁力提交 115）；③actress 注册 star 筛选（参考 javbus _build_star_filters：目录首页 ≤50 位热门女优下拉，选中即出该女优海报墙；网页仅 q 文本框、TVBox 无输入控件故用下拉近似）；maker 保留 class 板块组对齐网页 seg-tabs。
 # v1.3.0 新增女优/厂商分类：目录 GET /v1/ui/t/{actress|maker}（limit=48 offset 分页，maker 带 class=av|uncensored|fc2 筛选默认 av，对齐网页 seg-tabs）；详情 vod_id=ent:kind:id 实体页，作品选集按 全部/有磁链/可播 三播放源（class=primary_class），选集 id 为作品数字 id 走既有四级回退；页签文案 播放排行→排行榜（对齐 tabPlayRank）。
 # v1.2.0 域名轮换：站点前端 fanza.fastcdn.dpdns.org ↔ www.sukebei.cv、数据 API fanza-api.fastcdn.dpdns.org ↔ api.sukebei.cv；首次使用探测择优，请求失败自动切到另一个可连域名（ext.host/ext.api 显式指定时不切换）。
@@ -2082,6 +2083,7 @@ class Spider:
             # 浅拷贝：各板块 filters 独立，避免 TVBox 改一处牵连全部
             filters[tid] = [dict(x) for x in tab_days]
         # 厂商目录：板块筛选对齐网页 seg-tabs（有码 av / 无码 uncensored / FC2 fc2，默认 av）
+        # + 实体页「筛选」tab 组（网页 worksByEntity tab=links|playable|all，默认 links）
         filters["maker"] = [
             {"key": "class", "name": "板块", "init": "av",
              "value": [
@@ -2089,10 +2091,12 @@ class Spider:
                  {"n": "无码", "v": "uncensored"},
                  {"n": "FC2", "v": "fc2"},
              ]},
-        ]
+        ] + self._entity_filter_groups("maker")
         # 女优目录：网页仅 q 文本框（TVBox 筛选无输入控件）→ 参考 javbus
         # _build_star_filters，用目录首页热门女优下拉近似；选中即出该女优海报墙
-        filters["actress"] = self._build_actress_star_filters()
+        # + 实体页三组：筛选/板块/名义（对齐网页 entity-filters；名义静态仅「全部名义」）
+        filters["actress"] = self._build_actress_star_filters() + \
+            self._entity_filter_groups("actress")
         # 发售日历：日期带 = 今日±15 连续 31 天（对齐网页 cal-strip）；
         # 筛选 = 全部/可播/有磁力/可播+有磁力（对齐网页 filter-chip 可叠加）
         today = _today()
@@ -2263,6 +2267,51 @@ class Spider:
         self._cache_filters[cache_key] = (time.time(), out)
         return out
 
+    def _entity_filter_groups(self, kind, meta=None):
+        """网页实体页筛选组（entity-filters）：
+        筛选 tab=有磁链/可播放/全部（默认 links，对齐网页 me=actress|maker→links）——两类实体都有；
+        板块 class=全部/有码/无码/FC2（默认全部）——仅 actress（网页 Z=actress&&class_counts≥2）；
+        名义 alias_id=全部名义+meta.aliases(works>0)——仅 actress（网页 Ce=actress&&aliases>1）。
+        homeContent 静态注册用；categoryContent 海报墙可带 meta 下发完整名义组。"""
+        groups = [{
+            "key": "tab", "name": "筛选", "init": "links",
+            "value": [
+                {"n": "有磁链", "v": "links"},
+                {"n": "可播放", "v": "playable"},
+                {"n": "全部", "v": "all"},
+            ],
+        }]
+        if kind == "actress":
+            groups.append({
+                "key": "class", "name": "板块", "init": "",
+                "value": [
+                    {"n": "全部", "v": ""},
+                    {"n": "有码", "v": "av"},
+                    {"n": "无码", "v": "uncensored"},
+                    {"n": "FC2", "v": "fc2"},
+                ],
+            })
+            # 网页：Q=aliases，仅 works>0 且 id 非空可点（is_primary 也可点）
+            alias_values = [{"n": "全部名义", "v": ""}]
+            if isinstance(meta, dict):
+                for a in meta.get("aliases") or []:
+                    if not isinstance(a, dict):
+                        continue
+                    if _safe_int(a.get("works"), 0) <= 0:
+                        continue
+                    aid = a.get("id")
+                    if aid in (None, ""):
+                        continue
+                    an = _to_text(a.get("name_ja") or a.get("name_en") or "")
+                    if not an:
+                        continue
+                    alias_values.append({"n": an, "v": _to_text(aid)})
+            groups.append({
+                "key": "alias_id", "name": "名义", "init": "",
+                "value": alias_values,
+            })
+        return groups
+
     def _entity_dir(self, kind, page, fs):
         """GET /v1/ui/t/{actress|maker}?limit=48&offset=（对齐网页目录页 size=48）。
         actress：无 class 参数（网页仅 q 搜索框）；maker：class=av|uncensored|fc2
@@ -2320,7 +2369,10 @@ class Spider:
     def _entity_works_posters(self, kind, eid, page, fs=None):
         """实体作品海报墙：GET /v1/ui/t/{kind}/{id}/s → 作品网格卡片。
         点海报 → vod_id=作品数字 id → detailContent 作品详情（含 115离线 源）。
-        class 默认 primary_class（对齐网页实体页自动选中板块）。"""
+        筛选对齐网页实体页：tab 默认 links（actress/maker），class 默认全部
+        （网页 selectedClass 初值 null，非 primary），alias_id 可选；
+        响应附带 filters（当前实体完整三组，含名义 options）供支持动态
+        filters 的客户端刷新筛选栏。"""
         fs = fs if isinstance(fs, dict) else {}
         now = time.time()
         cache = getattr(self, "_ent_cache", None)
@@ -2340,24 +2392,43 @@ class Spider:
             cache[ent_id] = (now, meta)
             if len(cache) > 64:
                 cache.pop(next(iter(cache)), None)
-        primary = _to_text(meta.get("primary_class") or "av")
-        if primary not in CONTENT_CLASSES:
-            primary = "av"
-        cls = _to_text(fs.get("class") or primary).strip().lower()
-        if cls not in CONTENT_CLASSES:
-            cls = primary
+        # tab：网页 me=actress|maker→links；未传/非法 → links
+        tab = _to_text(fs.get("tab") or "").strip().lower()
+        if tab not in ("links", "playable", "all"):
+            tab = "links"
+        # class：网页 maker 实体无板块行（Z 仅 actress）→ 忽略目录 class init；
+        # actress 默认 null=全部，仅接受 av/uncensored/fc2
+        if kind == "maker":
+            cls = ""
+        else:
+            cls = _to_text(fs.get("class") or "").strip().lower()
+            if cls not in CONTENT_CLASSES:
+                cls = ""
+        # alias_id：网页 selectedAliasId 初值 null
+        alias_id = _to_text(fs.get("alias_id") or "").strip()
         limit = 48
         offset = max(0, (_safe_int(page, 1) or 1) - 1) * limit
-        items, total = self._entity_works(kind, eid, "all", cls,
-                                          limit=limit, offset=offset)
+        items, total = self._entity_works(kind, eid, tab, cls,
+                                          limit=limit, offset=offset,
+                                          alias_id=alias_id)
         out = self._works_to_list(items)
         pagecount = page + 1 if out else page
         if total:
             pc = (total + limit - 1) // limit
             if pc > pagecount:
                 pagecount = pc
-        return {"list": out, "page": page, "pagecount": pagecount,
-                "limit": len(out), "total": total or len(out)}
+        result = {"list": out, "page": page, "pagecount": pagecount,
+                  "limit": len(out), "total": total or len(out)}
+        # 动态 filters：名义 options 按当前实体 meta 下发
+        #（homeContent 静态组仅「全部名义」；category 响应可带完整组）
+        groups = self._entity_filter_groups(kind, meta)
+        flt = {ent_id: groups}
+        if kind == "actress":
+            flt["actress"] = groups
+        elif kind == "maker":
+            flt["maker"] = groups
+        result["filters"] = flt
+        return result
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         t = _to_text(tid)
@@ -2701,15 +2772,20 @@ class Spider:
             return ""
 
     # ---------- 女优 / 厂商实体详情（作品选集） ----------
-    def _entity_works(self, kind, eid, tab="all", cls="", limit=200, offset=0):
-        """GET /v1/ui/t/{kind}/{id}/s?tab=all|links|playable&class=&limit=&offset=
-        → (items, total)。limit 上限实测 200；offset 分页有效。"""
+    def _entity_works(self, kind, eid, tab="all", cls="", limit=200, offset=0,
+                      alias_id=""):
+        """GET /v1/ui/t/{kind}/{id}/s?tab=all|links|playable&class=&alias_id=&limit=&offset=
+        → (items, total)。limit 上限实测 200；offset 分页有效；
+        alias_id=实体 aliases[].id（网页 worksByEntity alias_id）。"""
         params = {"limit": max(1, min(200, _safe_int(limit, 200) or 200)),
                   "offset": max(0, _safe_int(offset, 0)),
                   "tab": _to_text(tab) or "all"}
         c = _to_text(cls)
         if c in ("av", "uncensored", "fc2"):
             params["class"] = c
+        aid = _to_text(alias_id or "").strip()
+        if aid and aid not in ("0",):
+            params["alias_id"] = aid
         data = self._api_get("/v1/ui/t/%s/%s/s" % (kind, eid), params)
         items = data.get("items") if isinstance(data, dict) else None
         total = _safe_int((data or {}).get("total"), 0)
@@ -4866,6 +4942,32 @@ if __name__ == "__main__":
     # actress star 筛选（参考 javbus）
     try:
         af = (sp.homeContent().get("filters") or {}).get("actress") or []
+        keys = [g.get("key") for g in af]
+        print("actress/filter keys=%s" % keys)
+        for need, label in (("tab", "筛选"), ("class", "板块"),
+                            ("alias_id", "名义")):
+            g = next((x for x in af if x.get("key") == need), None)
+            if not g:
+                print("actress/%s MISSING" % need)
+            else:
+                print("actress/%s name=%s n=%d init=%s" % (
+                    need, g.get("name"), len(g.get("value") or []),
+                    g.get("init")))
+                if g.get("name") != label:
+                    print("actress/%s name mismatch want=%s" % (need, label))
+        mf = (sp.homeContent().get("filters") or {}).get("maker") or []
+        mkeys = [g.get("key") for g in mf]
+        print("maker/filter keys=%s" % mkeys)
+        if len(mkeys) != len(set(mkeys)):
+            print("maker/filter DUP keys=%s" % mkeys)
+        if "tab" not in mkeys:
+            print("maker/tab MISSING")
+        if "alias_id" in mkeys:
+            print("maker/alias_id unexpected (网页 maker 实体无名义组)")
+        if "class" not in mkeys:
+            print("maker/class MISSING (目录板块组)")
+        if len(keys) != len(set(keys)):
+            print("actress/filter DUP keys=%s" % keys)
         star_group = None
         for g in af:
             if g.get("key") == "star":
@@ -4876,14 +4978,42 @@ if __name__ == "__main__":
         else:
             vals = star_group.get("value") or []
             print("actress/star n=%d" % len(vals))
-            # 选中第一个具体女优 → 海报墙
+            # 选中第一个具体女优 → 海报墙（默认 tab=links 对齐网页）
             pick = next((v for v in vals if v.get("v")), None)
             if pick:
                 r = sp.categoryContent("actress", "1", {"star": pick["v"]}, {}) or {}
                 pl = r.get("list") or []
-                print("actress/star pick=%s posters n=%d id0=%s" % (
+                print("actress/star pick=%s posters n=%d id0=%s total=%s" % (
                     pick.get("n", "")[:20], len(pl),
-                    (pl[0] or {}).get("vod_id", "") if pl else ""))
+                    (pl[0] or {}).get("vod_id", "") if pl else "",
+                    r.get("total")))
+                # 动态 filters：应含当前实体名义 options（>1 时）
+                dyn = (r.get("filters") or {}).get("actress") or []
+                dag = next((x for x in dyn if x.get("key") == "alias_id"), None)
+                if dag:
+                    print("actress/dynamic alias_id n=%d" % len(dag.get("value") or []))
+                # tab=links vs all：links total 应 ≤ all
+                r2 = sp.categoryContent("actress", "1",
+                                        {"star": pick["v"], "tab": "all"}, {}) or {}
+                r3 = sp.categoryContent("actress", "1",
+                                        {"star": pick["v"], "tab": "links"}, {}) or {}
+                print("actress/tab all=%s links=%s" % (
+                    r2.get("total"), r3.get("total")))
+                # class 过滤：uncensored 应 ≤ all（若该女优有无码）
+                r4 = sp.categoryContent("actress", "1",
+                                        {"star": pick["v"], "class": "uncensored"},
+                                        {}) or {}
+                print("actress/class uncensored=%s" % r4.get("total"))
+                # alias_id 过滤：取动态组里第一个非空名义
+                if dag:
+                    av = next((v for v in (dag.get("value") or [])
+                               if v.get("v")), None)
+                    if av:
+                        r5 = sp.categoryContent(
+                            "actress", "1",
+                            {"star": pick["v"], "alias_id": av["v"]}, {}) or {}
+                        print("actress/alias_id %s total=%s" % (
+                            av.get("n", "")[:16], r5.get("total")))
     except Exception as e:
         print("actress/star ERR", type(e).__name__, str(e)[:80])
     print("SELFTEST DONE")
