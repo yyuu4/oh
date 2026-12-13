@@ -506,6 +506,23 @@ def _p115_relay_base(spider):
                 def do_HEAD(self):
                     self._serve(False)
 
+                def _self_redirect(self, info_hash, hop):
+                    """同 host/同协议 302 自跳，让播放器重连并重置读超时。"""
+                    if hop >= _P115_RELAY_HOPS:
+                        return False
+                    loc = "http://%s:%d/niuc115/%s?r=%d" % (
+                        self.server.server_address[0],
+                        self.server.server_address[1],
+                        info_hash, hop + 1)
+                    try:
+                        self.send_response(302)
+                        self.send_header("Location", loc)
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return True
+                    except Exception:
+                        return False
+
                 def _serve(self, with_body):
                     raw = self.path or ""
                     path, _, query = raw.partition("?")
@@ -557,21 +574,7 @@ def _p115_relay_base(spider):
                         time.sleep(min(probe_gap,
                                        max(0.0, deadline - time.time())))
                     if not cdn_url:
-                        if hop < _P115_RELAY_HOPS:
-                            # 302 自跳（同 host 同协议，不触发跨协议拦截），
-                            # 播放器跟随后重新计时，避免中转长时间静默被
-                            # ExoPlayer 读超时打断，导致"第一次播放不出来"。
-                            loc = "http://%s:%d/niuc115/%s?r=%d" % (
-                                self.server.server_address[0],
-                                self.server.server_address[1],
-                                info_hash, hop + 1)
-                            try:
-                                self.send_response(302)
-                                self.send_header("Location", loc)
-                                self.send_header("Cache-Control", "no-store")
-                                self.end_headers()
-                            except Exception:
-                                pass
+                        if self._self_redirect(info_hash, hop):
                             return
                         self.send_error(503, "115 offline not ready")
                         return
@@ -588,6 +591,43 @@ def _p115_relay_base(spider):
                     try:
                         resp = spider._115_relay_fetch(
                             cdn_url, ck, client_range)
+                        if resp.status_code in (401, 403, 404, 410):
+                            # 直链过期或文件被整理移动：清缓存重取一次，
+                            # 把 403 留在中转内部处理，不要丢给播放器。
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+                            try:
+                                spider._115_forget_url(pc_hit, info_hash)
+                            except Exception:
+                                pass
+                            url2, pc2 = "", ""
+                            try:
+                                url2, pc2 = spider._115_bridge_probe(
+                                    info_hash, "")
+                            except Exception:
+                                pass
+                            if not url2:
+                                if self._self_redirect(info_hash, hop):
+                                    return
+                                self.send_error(502)
+                                return
+                            cdn_url = url2
+                            pc_hit = pc2 or pc_hit
+                            rec2 = spider._115_disk_get_url(info_hash) or {}
+                            ck = _to_text(rec2.get("ck") or "") or ck
+                            resp = spider._115_relay_fetch(
+                                cdn_url, ck, client_range)
+                            if resp.status_code in (401, 403, 404, 410):
+                                try:
+                                    resp.close()
+                                except Exception:
+                                    pass
+                                if self._self_redirect(info_hash, hop):
+                                    return
+                                self.send_error(502)
+                                return
                         status = resp.status_code
                         ctype = resp.headers.get("Content-Type") \
                             or "video/mp4"
@@ -717,6 +757,8 @@ class Pan115Spider:
         # 播放器缓存直链回来、跨进程、目录被风控时靠它反查触发删除链。
         self._cache_cdn_115 = {}
         self._115_search_fid = {}
+        # info_hash -> 上次按番号搜盘的时间戳（中转自愈限频用）
+        self._115_search_ts = {}
         self._115_purge_off = False
         self._115_purge_miss = 0
         self.pan115_bridge = PAN115_BRIDGE
@@ -1984,6 +2026,26 @@ class Pan115Spider:
                         self._cache_115_task[h] = {"ts": time.time(),
                                                    "state": "done"}
                         return res["url"], pick_code
+        # 任务里已找不到可播文件（整理后原文件夹进回收站、任务链失效）时，
+        # 按番号搜盘自愈。限频 15s，避免中转每跳都扫网盘触发风控。
+        if h:
+            meta = self._115_play_meta.get(h) or {}
+            kw = _to_text(meta.get("number") or "") or \
+                _to_text(meta.get("title") or "")
+            if kw and time.time() - float(self._115_search_ts.get(h) or 0) \
+                    >= 15:
+                self._115_search_ts[h] = time.time()
+                try:
+                    pc_s, _err = self._115_pick_from_search(kw)
+                except Exception:
+                    pc_s = ""
+                if pc_s:
+                    res = self._115_play_pickcode(pc_s, h, remember=False)
+                    if res.get("url"):
+                        self._cache_115_file[h] = pc_s
+                        self._cache_115_task[h] = {"ts": time.time(),
+                                                   "state": "done"}
+                        return res["url"], pc_s
         return "", ""
 
     def _115_relay_url(self, info_hash):
