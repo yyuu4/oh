@@ -3793,6 +3793,27 @@ def pick_magnets(text):
             out.append(m.rstrip("&"))
     return out
 
+_CODE_LABEL_RE = re.compile(
+    r"【\s*(?:是否有码|有无码|有码/无码|有码无码|码别)\s*】\s*[：:]?\s*"
+    r"([^\s【】\n]{1,12})")
+
+def _code_flag(text):
+    """判断有码/无码：优先用正文【是否有码】这类标签，其次整篇关键词。
+    都判断不出返回空串，详情页就不显示，避免给出错误信息。"""
+    t = _to_text(text)
+    m = _CODE_LABEL_RE.search(t)
+    if m:
+        v = m.group(1)
+        if re.search(r"无|無|否|uncensored", v, re.I):
+            return "无码"
+        if re.search(r"有|是|censored", v, re.I):
+            return "有码"
+    if re.search(r"无码|無碼|無修正|无修正|uncensored", t, re.I):
+        return "无码"
+    if re.search(r"有码|有碼|有修正|censored|モザイク|马赛克", t, re.I):
+        return "有码"
+    return ""
+
 def _p115_magnet_label(idx, vod, magnet=""):
     """磁力条目显示名，对齐 javdbui._magnet_label：画质/字幕/大小，回退磁力N。
     NIUC 磁力为裸 btih（无 dn/size 元数据），从标题/简介/备注抽关键词。"""
@@ -3865,6 +3886,7 @@ def build_detail(post):
     # pick_remarks 无容量时回退日期/"磁力"，仅容量样式进 info_lines
     has_size = bool(re.search(r"\d\s*[VvGgTt]", size))
     mags = pick_magnets(body)
+    code_flag = _code_flag(title + "\n" + text)
 
     # 番号属于标识信息，交给详情页备注位显示，不塞进简介正文
     if number:
@@ -3872,21 +3894,26 @@ def build_detail(post):
 
     # 结构化信息（对齐 javdbui：info_lines → vod_content / vod_desc）
     info_lines = []
+    if code_flag:
+        info_lines.append("有码/无码: %s" % code_flag)
     if date:
         info_lines.append("发行: %s" % date[:10])
     if has_size:
         info_lines.append("大小: %s" % size)
     if mags:
         info_lines.append("磁力: %d条" % len(mags))
+        # 磁力链接直接列在简介里，方便查看/复制；播放列表仍保留可播条目
+        for i, m in enumerate(mags, 1):
+            info_lines.append("磁力链接%d: %s" % (i, m))
     if info_lines:
-        vod["vod_content"] = "\n".join(info_lines)[:1200]
+        vod["vod_content"] = "\n".join(info_lines)[:2000]
     else:
-        vod["vod_content"] = text[:1200] or title
+        vod["vod_content"] = text[:2000] or title
     vod["vod_desc"] = vod["vod_content"]
 
     # 一行摘要（OK影视标题下方简介多读 vod_blurb，对齐 javdbui）
     vod["vod_blurb"] = " | ".join([b for b in (
-        number, date[:10],
+        number, code_flag, date[:10],
         size if has_size else "",
         ("%d条磁力" % len(mags)) if mags else "",
     ) if b]) or title
@@ -4249,7 +4276,7 @@ class Spider:
                             # OK影视简介会折叠，放末尾可能看不到；成功状态必须
                             # 占第一行，长简介截断时也不能把提示裁掉。
                             arr[0]["vod_content"] = (
-                                succ + ("\n" + c2 if c2 else ""))[:1200]
+                                succ + ("\n" + c2 if c2 else ""))[:2000]
                             arr[0]["vod_desc"] = arr[0]["vod_content"]
                         b2 = _to_text(arr[0].get("vod_blurb") or "")
                         if succ not in b2:
