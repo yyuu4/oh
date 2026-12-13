@@ -461,6 +461,11 @@ def _115_url_expire(url, ttl=PAN115_URL_TTL):
 _P115_RELAY_SRV = {"base": "", "tried": False, "spider": None}
 _P115_RELAY_LOCK = threading.Lock()
 _P115_RELAY_WAIT = 120.0
+# 未就绪时每跳只等 4s 就 302 自跳：播放器每次重连都会重置读超时，
+# 不会因为中转长时间静默被 ExoPlayer 判超时（表现就是"第一次播放不出来"）。
+# 20 跳是 ExoPlayer/OkHttp 的默认跨域重定向上限，合计约 80s 等待窗口。
+_P115_RELAY_HOPS = 20
+_P115_RELAY_HOP_WAIT = 4.0
 
 
 def _p115_relay_base(spider):
@@ -502,7 +507,15 @@ def _p115_relay_base(spider):
                     self._serve(False)
 
                 def _serve(self, with_body):
-                    path = (self.path or "").split("?", 1)[0]
+                    raw = self.path or ""
+                    path, _, query = raw.partition("?")
+                    hop = 0
+                    for kv in query.split("&"):
+                        if kv.startswith("r="):
+                            try:
+                                hop = int(kv[2:])
+                            except ValueError:
+                                hop = 0
                     if not path.startswith("/niuc115/"):
                         self.send_error(404)
                         return
@@ -516,10 +529,16 @@ def _p115_relay_base(spider):
                         # 自检专用：立刻 503，避免触发慢探测导致回环探活超时
                         self.send_error(503, "probe ok")
                         return
-                    deadline = time.time() + _P115_RELAY_WAIT
+                    ready_wait = _P115_RELAY_WAIT if hop >= _P115_RELAY_HOPS \
+                        else _P115_RELAY_HOP_WAIT
+                    deadline = time.time() + ready_wait
                     cdn_url = ""
                     ck = ""
                     pc_hit = ""
+                    # 跳内每 4s 只探一次（省 115 API 调用，避免被限流）；
+                    # 超过跳数上限后才回到 0.5s 密集探测。
+                    probe_gap = 0.5 if hop >= _P115_RELAY_HOPS \
+                        else _P115_RELAY_HOP_WAIT
                     while time.time() < deadline:
                         try:
                             url, pc = spider._115_bridge_probe(info_hash, "")
@@ -535,8 +554,25 @@ def _p115_relay_base(spider):
                                 if isinstance(mem, dict):
                                     ck = _to_text(mem.get("cookie") or "")
                             break
-                        time.sleep(0.5)
+                        time.sleep(min(probe_gap,
+                                       max(0.0, deadline - time.time())))
                     if not cdn_url:
+                        if hop < _P115_RELAY_HOPS:
+                            # 302 自跳（同 host 同协议，不触发跨协议拦截），
+                            # 播放器跟随后重新计时，避免中转长时间静默被
+                            # ExoPlayer 读超时打断，导致"第一次播放不出来"。
+                            loc = "http://%s:%d/niuc115/%s?r=%d" % (
+                                self.server.server_address[0],
+                                self.server.server_address[1],
+                                info_hash, hop + 1)
+                            try:
+                                self.send_response(302)
+                                self.send_header("Location", loc)
+                                self.send_header("Cache-Control", "no-store")
+                                self.end_headers()
+                            except Exception:
+                                pass
+                            return
                         self.send_error(503, "115 offline not ready")
                         return
                     if pc_hit:
