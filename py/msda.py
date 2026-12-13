@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.5.0 新增分类「新人」（type_id=newface，紧跟女优）：对接网页 newface-section 同源 API GET /v1/ui/t/newface（登录态，全量 ~88 人，limit/offset 实测不生效故单页返回）；列表项 folder → vod_id=ent:actress:{actress_id} 复用既有海报墙，vod_pic=image_url，remarks=出道日期+厂商+中文 catch；无 actress_id 且有 debut_work_id 时降级为作品详情条目。分类顺序：女优 → 新人 → 厂商。
 # v1.4.1 女优/厂商实体筛选三组对齐网页实体页：①筛选 tab=有磁链/可播放/全部（默认 links，对齐网页 actress/maker 实体默认）；②板块 class=全部/有码/无码/FC2（默认全部，网页 selectedClass 初值 null）；③名义 alias_id=全部名义+该实体 aliases(works>0)（网页 filterAliasLabel，仅 actress 且 >1 名义时展示；TVBox 静态 filters 无法按实体变 options，homeContent 仅「全部名义」，categoryContent 海报墙响应附带当前实体完整名义组供支持动态 filters 的客户端）。海报墙查询透传 tab/class/alias_id。
 # v1.4.0 女优/厂商海报墙 + 筛选补齐：①目录项 vod_tag=folder，点头像/厂商进 categoryContent(ent:kind:id) 出作品海报墙（对齐网页实体页网格），点海报走作品详情（含 115离线 源）；②框架不支持 folder 时 detailContent(ent:) 兜底补「115离线」播放源（ms115:{work_id} 前缀，playerContent 现场取磁力提交 115）；③actress 注册 star 筛选（参考 javbus _build_star_filters：目录首页 ≤50 位热门女优下拉，选中即出该女优海报墙；网页仅 q 文本框、TVBox 无输入控件故用下拉近似）；maker 保留 class 板块组对齐网页 seg-tabs。
 # v1.3.0 新增女优/厂商分类：目录 GET /v1/ui/t/{actress|maker}（limit=48 offset 分页，maker 带 class=av|uncensored|fc2 筛选默认 av，对齐网页 seg-tabs）；详情 vod_id=ent:kind:id 实体页，作品选集按 全部/有磁链/可播 三播放源（class=primary_class），选集 id 为作品数字 id 走既有四级回退；页签文案 播放排行→排行榜（对齐 tabPlayRank）。
@@ -1977,6 +1978,7 @@ class Spider:
             {"type_id": "fc2",        "type_name": "FC2 档案"},
             {"type_id": "uncensored", "type_name": "无码档案"},
             {"type_id": "actress",    "type_name": "女优"},
+            {"type_id": "newface",    "type_name": "新人"},
             {"type_id": "maker",      "type_name": "厂商"},
             {"type_id": "calendar",   "type_name": "发售日历"},
         ]
@@ -2430,6 +2432,61 @@ class Spider:
         result["filters"] = flt
         return result
 
+    def _newface_dir(self, page, fs=None):
+        """新人目录：GET /v1/ui/t/newface（网页 newface-section 同源，登录态）。
+        items 含 actress_id → vod_id=ent:actress:{id} folder → 作品海报墙；
+        无 actress_id 但有 debut_work_id → 出道作品详情条目（网页 modal 同源）。
+        limit/offset 实测不生效（全量 ~88 人一次返回）→ 恒单页，page>1 返回空防重复。"""
+        data = self._api_get("/v1/ui/t/newface")
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            items = []
+        out = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            name = _to_text(it.get("name") or it.get("name_kana") or "").strip()
+            pic = self._proxy_pic(_to_text(it.get("image_url") or "").strip())
+            remarks = []
+            debut = _to_text(it.get("debut") or "").strip()
+            # 形如 "2027/01/05 デビュー" → "2027/01/05出道"
+            if debut:
+                debut = debut.replace(" デビュー", "").replace("デビュー", "").strip()
+                if debut:
+                    remarks.append(debut + "出道")
+            maker = _to_text(it.get("maker") or "").strip()
+            if maker:
+                remarks.append(maker)
+            catch = _to_text(it.get("catch_zh") or it.get("catch") or "").strip()
+            if catch:
+                remarks.append(catch)
+            aid = it.get("actress_id")
+            if aid not in (None, ""):
+                out.append({
+                    "vod_id": "ent:actress:%s" % aid,
+                    "vod_name": name or ("新人%s" % aid),
+                    "vod_pic": pic,
+                    "vod_remarks": " ".join(remarks),
+                    # 点头像 → categoryContent(ent:actress:id) 海报墙
+                    "vod_tag": "folder",
+                })
+                continue
+            wid = it.get("debut_work_id")
+            if wid not in (None, "") and name:
+                out.append({
+                    "vod_id": str(wid),
+                    "vod_name": name,
+                    "vod_pic": pic,
+                    "vod_remarks": " ".join(remarks),
+                })
+        total = _safe_int(data.get("total"), 0) if isinstance(data, dict) else 0
+        total = total or len(out)
+        if page > 1:
+            return {"list": [], "page": page, "pagecount": 1,
+                    "limit": 0, "total": total}
+        return {"list": out, "page": page, "pagecount": 1,
+                "limit": len(out), "total": total}
+
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         t = _to_text(tid)
         page = _safe_int(pg, 1)
@@ -2443,6 +2500,10 @@ class Spider:
         # 发售日历
         if t == "calendar":
             return self._calendar_list(fs, page)
+
+        # 新人（女优后；网页 newface-section 同源）
+        if t == "newface":
+            return self._newface_dir(page, fs)
 
         # 实体海报墙：folder 点击 / star 筛选选中 → ent:kind:id → 该实体作品网格
         #（对齐网页实体页；点海报 → detailContent 作品详情含 115离线）
@@ -4821,7 +4882,7 @@ if __name__ == "__main__":
     hc = sp.homeContent()
     print("classes", [c.get("type_id") for c in (hc.get("class") or [])],
           "filters", list((hc.get("filters") or {}).keys()))
-    for tid in ("av", "uncensored", "fc2", "actress", "maker", "calendar"):
+    for tid in ("av", "uncensored", "fc2", "actress", "newface", "maker", "calendar"):
         try:
             r = sp.categoryContent(tid, "1", {}, {}) or {}
             lst = r.get("list") or []
