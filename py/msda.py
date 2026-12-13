@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
-# 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 发售日历(/calendar)
-# 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 播放排行(ui/s/r)
+# 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
+# 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.3.0 新增女优/厂商分类：目录 GET /v1/ui/t/{actress|maker}（limit=48 offset 分页，maker 带 class=av|uncensored|fc2 筛选默认 av，对齐网页 seg-tabs）；详情 vod_id=ent:kind:id 实体页，作品选集按 全部/有磁链/可播 三播放源（class=primary_class），选集 id 为作品数字 id 走既有四级回退；页签文案 播放排行→排行榜（对齐 tabPlayRank）。
 # v1.2.0 域名轮换：站点前端 fanza.fastcdn.dpdns.org ↔ www.sukebei.cv、数据 API fanza-api.fastcdn.dpdns.org ↔ api.sukebei.cv；首次使用探测择优，请求失败自动切到另一个可连域名（ext.host/ext.api 显式指定时不切换）。
 # v1.1.8 在线兼容修复：保留 EXT-X-BYTERANGE 的 206 路径；播放器忽略 byte-range、整段请求时识别并去除 PNG 包装，输出纯 MPEG-TS + video/mp2t，避免伪装图片头导致部分播放器无法起播。
 # v1.1.7 在线播放修复：本机 HLS 服务同时代理嵌套列表、分片和 URI 资源，由本机补 Range 后回传；不再依赖 OK 影视向 CDN 透传自定义 Range。
@@ -138,7 +139,9 @@ LIST_HEADERS_PLAIN = {
 }
 
 # ============ 115 离线 ============
-DEFAULT_COOKIE_115 = ("UID=7090991_R1_1797055783; CID=fe719933f76f75268c521bcce00a22ad; SEID=b9f6f286b79fc83c51a612de1162318c0b1a7d7cb377d4b005100b625fd0b5663c04d1be944f3e02436773b1ff7d9df8ed88974a789563353e469b60; KID=7612121e7fa241ebf17fe13fc2df1d3a")
+DEFAULT_COOKIE_115 = ("UID=7090991_R1_1797055783; CID=fe719933f76f75268c521bcce00a22ad; "
+                      "SEID=b9f6f286b79fc83c51a612de1162318c0b1a7d7cb377d4b005100b625fd0b5663c04d1be944f3e02436773b1ff7d9df8ed88974a789563353e469b60; "
+                      "KID=7612121e7fa241ebf17fe13fc2df1d3a")
 
 OFF_PREFIX_115 = "http://115off/"
 OFF_TRACE_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_trace.txt")
@@ -1963,24 +1966,27 @@ class Spider:
     # ---------- 类别（对齐网页端导航） ----------
     @staticmethod
     def _classes():
-        # 网页导航顺序与用名：AV 档案 → FC2 档案 → 无码档案（带空格）
+        # 网页导航顺序与用名：AV 档案 → FC2 档案 → 无码档案 → 女优 → 厂商 → 发售日历
+        #（navref 实测 av/fc2/uncensored/actresses/makers/calendar）
         return [
             {"type_id": "av",         "type_name": "AV 档案"},
             {"type_id": "fc2",        "type_name": "FC2 档案"},
             {"type_id": "uncensored", "type_name": "无码档案"},
+            {"type_id": "actress",    "type_name": "女优"},
+            {"type_id": "maker",      "type_name": "厂商"},
             {"type_id": "calendar",   "type_name": "发售日历"},
         ]
 
     @staticmethod
     def _tab_group(init="links"):
-        """列表页签：有磁链 / 可播 / 全部新作 / 播放排行（对齐网页 filter-chip
-        顺序；play_rank 仅网页 URL 直达，保留为扩展页签）"""
+        """列表页签：有磁链 / 可播 / 全部新作 / 排行榜（对齐网页 filter-chip
+        顺序与 tabPlayRank 文案；play_rank 仅网页 URL 直达，保留为扩展页签）"""
         return {"key": "tab", "name": "页签", "init": init,
                 "value": [
                     {"n": "有磁链", "v": "links"},
                     {"n": "可播", "v": "playable"},
                     {"n": "全部新作", "v": "new"},
-                    {"n": "播放排行", "v": "play_rank"},
+                    {"n": "排行榜", "v": "play_rank"},
                 ]}
 
     @staticmethod
@@ -2072,6 +2078,16 @@ class Spider:
                 continue
             # 浅拷贝：各板块 filters 独立，避免 TVBox 改一处牵连全部
             filters[tid] = [dict(x) for x in tab_days]
+        # 厂商目录：板块筛选对齐网页 seg-tabs（有码 av / 无码 uncensored / FC2 fc2，默认 av）
+        # 女优目录：网页仅 q 搜索框、无板块页签 → 不注册筛选组
+        filters["maker"] = [
+            {"key": "class", "name": "板块", "init": "av",
+             "value": [
+                 {"n": "有码", "v": "av"},
+                 {"n": "无码", "v": "uncensored"},
+                 {"n": "FC2", "v": "fc2"},
+             ]},
+        ]
         # 发售日历：日期带 = 今日±15 连续 31 天（对齐网页 cal-strip）；
         # 筛选 = 全部/可播/有磁力/可播+有磁力（对齐网页 filter-chip 可叠加）
         today = _today()
@@ -2207,6 +2223,58 @@ class Spider:
                 "pagecount": max(1, (total + limit - 1) // limit),
                 "limit": len(out), "total": total}
 
+    # ---------- 女优 / 厂商目录 ----------
+    def _entity_dir(self, kind, page, fs):
+        """GET /v1/ui/t/{actress|maker}?limit=48&offset=（对齐网页目录页 size=48）。
+        actress：无 class 参数（网页仅 q 搜索框）；maker：class=av|uncensored|fc2
+        默认 av（对齐网页 seg-tabs 有码/无码/FC2）。vod_id=ent:{kind}:{id}
+        与作品数字 id 区分，详情走 _entity_detail。"""
+        limit = 48
+        offset = (page - 1) * limit
+        params = {"limit": limit, "offset": offset}
+        if kind == "maker":
+            cls = _to_text(fs.get("class") or "av").strip().lower()
+            if cls not in ("av", "uncensored", "fc2"):
+                cls = "av"
+            params["class"] = cls
+        q = _to_text(fs.get("q") or "").strip()
+        if q:
+            params["q"] = q
+        data = self._api_get("/v1/ui/t/" + kind, params)
+        items = data.get("items") or []
+        out = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            eid = it.get("id")
+            if eid in (None, ""):
+                continue
+            # 网页 entityName：name_zh ?? name_ja ?? name_en ?? name_kana（目录项无 name_zh）
+            name = _to_text(it.get("name_ja") or it.get("name_en")
+                            or it.get("name_kana") or "")
+            if not name:
+                name = "#%s" % eid
+            pic = self._proxy_pic(_to_text(it.get("image_url") or ""))
+            wc = _safe_int(it.get("work_count"), 0)
+            remarks = []
+            if wc:
+                remarks.append("%d部" % wc)
+            out.append({
+                "vod_id": "ent:%s:%s" % (kind, eid),
+                "vod_name": name,
+                "vod_pic": pic,
+                "vod_remarks": " ".join(remarks),
+                "type_name": _to_text(it.get("name_kana") or ""),
+            })
+        total = _safe_int(data.get("total"), 0)
+        pagecount = page + 1 if out else page
+        if total:
+            pc = (total + limit - 1) // limit
+            if pc > pagecount:
+                pagecount = pc
+        return {"list": out, "page": page, "pagecount": pagecount,
+                "limit": len(out), "total": total or len(out)}
+
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         t = _to_text(tid)
         page = _safe_int(pg, 1)
@@ -2220,6 +2288,10 @@ class Spider:
         # 发售日历
         if t == "calendar":
             return self._calendar_list(fs, page)
+
+        # 女优 / 厂商目录（对齐网页 /actresses /makers）
+        if t in ("actress", "maker"):
+            return self._entity_dir(t, page, fs)
 
         # 三大板块：av / uncensored / fc2
         if t not in ("av", "uncensored", "fc2"):
@@ -2531,11 +2603,150 @@ class Spider:
         except Exception:
             return ""
 
+    # ---------- 女优 / 厂商实体详情（作品选集） ----------
+    def _entity_works(self, kind, eid, tab="all", cls="", limit=200, offset=0):
+        """GET /v1/ui/t/{kind}/{id}/s?tab=all|links|playable&class=&limit=&offset=
+        → (items, total)。limit 上限实测 200；offset 分页有效。"""
+        params = {"limit": max(1, min(200, _safe_int(limit, 200) or 200)),
+                  "offset": max(0, _safe_int(offset, 0)),
+                  "tab": _to_text(tab) or "all"}
+        c = _to_text(cls)
+        if c in ("av", "uncensored", "fc2"):
+            params["class"] = c
+        data = self._api_get("/v1/ui/t/%s/%s/s" % (kind, eid), params)
+        items = data.get("items") if isinstance(data, dict) else None
+        total = _safe_int((data or {}).get("total"), 0)
+        return (items if isinstance(items, list) else []), total
+
+    def _entity_detail(self, ent_id):
+        """ent:{actress|maker}:{id} → 实体元数据 + 作品选集（对齐网页实体页）。
+        播放源映射网页 tab：全部 / 有磁链 / 可播；class 默认 primary_class
+        （网页进入实体页自动把板块筛选设为 primary_class）。
+        选集 id = 作品数字 id → playerContent 裸 id 分支四级回退
+        （115 → 磁力 → 预览 → 在线）。别名 pills 暂不映射（TVBox 无对应 UI）。"""
+        parts = _to_text(ent_id).split(":", 2)
+        if len(parts) != 3:
+            return {"list": []}
+        _, kind, eid = parts
+        if kind not in ("actress", "maker") or not eid:
+            return {"list": []}
+        now = time.time()
+        cache = getattr(self, "_ent_cache", None)
+        if cache is None:
+            self._ent_cache = {}
+            cache = self._ent_cache
+        hit = cache.get(ent_id)
+        meta = None
+        if hit and now - hit[0] < 300:
+            meta = hit[1]
+        if meta is None:
+            meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
+            if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
+                return {"list": []}
+            cache[ent_id] = (now, meta)
+            if len(cache) > 64:
+                cache.pop(next(iter(cache)), None)
+        # 网页 entityName：name_zh ?? name_ja ?? name_en ?? name_kana（实体项无 name_zh）
+        name = _to_text(meta.get("name_ja") or meta.get("name_en")
+                        or meta.get("name_kana") or "")
+        if not name:
+            name = "#%s" % eid
+        pic = self._proxy_pic(_to_text(meta.get("image_url") or ""))
+        primary = _to_text(meta.get("primary_class") or "av")
+        if primary not in CONTENT_CLASSES:
+            primary = "av"
+        cc = meta.get("class_counts") if isinstance(meta.get("class_counts"), dict) else {}
+        # maker 实体带 description / description_zh（对齐网页 p() 中文优先）
+        desc = _to_text(meta.get("description_zh") or meta.get("description") or "")
+        wraw = meta.get("works")
+        if isinstance(wraw, int):
+            works_n = wraw
+        elif isinstance(wraw, list):
+            works_n = len(wraw)
+        else:
+            works_n = 0
+        if not works_n and cc:
+            works_n = sum(_safe_int(v, 0) for v in cc.values())
+
+        play_from = []
+        play_url = []
+        for tab, label in (("all", "全部"), ("links", "有磁链"),
+                           ("playable", "可播")):
+            items, _total = self._entity_works(kind, eid, tab, primary)
+            eps = []
+            for w in items:
+                if not isinstance(w, dict):
+                    continue
+                wid = w.get("id")
+                if wid in (None, ""):
+                    continue
+                code = _to_text(w.get("code") or "")
+                title = _to_text(w.get("title") or "")
+                lab = ("%s %s" % (code, title)).strip() if code else title
+                if not lab:
+                    lab = str(wid)
+                eps.append("%s$%s" % (_sanitize_play(lab), wid))
+            if eps:
+                play_from.append(label)
+                play_url.append("#".join(eps))
+
+        class_name = {"av": "AV", "uncensored": "无码", "fc2": "FC2"}.get(
+            primary, primary)
+        info_lines = []
+        info_lines.append("作品: %s" % name)
+        if works_n:
+            info_lines.append("收录: %d部（板块 %s）" % (works_n, class_name))
+        if cc:
+            cc_bits = []
+            for k in ("av", "uncensored", "fc2"):
+                n = _safe_int(cc.get(k), 0)
+                if n:
+                    cn = {"av": "AV", "uncensored": "无码", "fc2": "FC2"}.get(k, k)
+                    cc_bits.append("%s %d" % (cn, n))
+            if cc_bits:
+                info_lines.append("分布: %s" % " / ".join(cc_bits))
+        aliases = meta.get("aliases") if isinstance(meta.get("aliases"), list) else []
+        alias_names = []
+        for a in aliases:
+            if not isinstance(a, dict):
+                continue
+            if _safe_int(a.get("works"), 0) <= 0:
+                continue    # 网页：仅 works>0 的名义可点
+            an = _to_text(a.get("name_ja") or a.get("name_en") or "")
+            if an and not a.get("is_primary"):
+                alias_names.append(an)
+        if alias_names:
+            info_lines.append("别名: %s" % "、".join(alias_names[:6]))
+        if desc:
+            info_lines.append(desc[:500])
+
+        vod = {
+            "vod_id": ent_id,
+            "vod_name": name,
+            "vod_pic": pic,
+            "vod_content": "\n".join(info_lines),
+            "vod_blurb": "%s | %d部" % (class_name, works_n) if works_n else class_name,
+            "vod_desc": "\n".join(info_lines),
+            "vod_year": "",
+            "vod_director": name if kind == "maker" else "",
+            "vod_actor": name if kind == "actress" else "",
+            "vod_genre": "女优" if kind == "actress" else "厂商",
+            "vod_remarks": ("%d部" % works_n) if works_n else "",
+            "vod_tag": "",
+            "vod_play_from": "$$$".join(play_from),
+            "vod_play_url": "$$$".join(play_url) if play_url else "",
+        }
+        return {"list": [vod]}
+
     # ---------- 详情 ----------
     def detailContent(self, ids):
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
         if not vid:
             return {"list": []}
+
+        # 女优/厂商实体（ent:kind:id）→ 作品选集详情
+        if vid.startswith("ent:"):
+            return self._entity_detail(vid)
 
         work = self._get_work(vid)
         cache = self._vid_meta.get(vid) or {}
@@ -4400,15 +4611,24 @@ if __name__ == "__main__":
     hc = sp.homeContent()
     print("classes", [c.get("type_id") for c in (hc.get("class") or [])],
           "filters", list((hc.get("filters") or {}).keys()))
-    for tid in ("av", "uncensored", "fc2", "calendar"):
+    for tid in ("av", "uncensored", "fc2", "actress", "maker", "calendar"):
         try:
             r = sp.categoryContent(tid, "1", {}, {}) or {}
             lst = r.get("list") or []
             print(tid, "n=%d" % len(lst),
                   "pagecount=%s" % r.get("pagecount"),
-                  "sample=%s" % ((lst[0] or {}).get("vod_name", "")[:40] if lst else ""))
+                  "sample=%s" % ((lst[0] or {}).get("vod_name", "")[:40] if lst else ""),
+                  "id0=%s" % ((lst[0] or {}).get("vod_id", "") if lst else ""))
         except Exception as e:
             print(tid, "ERR", type(e).__name__, str(e)[:80])
+    # maker 板块筛选（对齐网页 seg-tabs）
+    for mcls in ("av", "uncensored", "fc2"):
+        try:
+            r = sp.categoryContent("maker", "1", {"class": mcls}, {}) or {}
+            print("maker/%s" % mcls, "n=%d" % len(r.get("list") or []),
+                  "total=%s" % r.get("total"))
+        except Exception as e:
+            print("maker/%s" % mcls, "ERR", type(e).__name__, str(e)[:80])
     # tabs
     for tab in ("links", "playable"):
         try:
@@ -4452,4 +4672,34 @@ if __name__ == "__main__":
                     break
     except Exception as e:
         print("detail ERR", type(e).__name__, str(e)[:80])
+    # 实体详情（女优/厂商）+ 首集播放（裸作品 id → 四级回退）
+    for etid in ("actress", "maker"):
+        try:
+            r = sp.categoryContent(etid, "1", {}, {}) or {}
+            lst = r.get("list") or []
+            if not lst:
+                print("ent/%s EMPTY" % etid)
+                continue
+            evid = lst[0].get("vod_id") or ""
+            d = sp.detailContent([evid]) or {}
+            vod = (d.get("list") or [{}])[0]
+            froms = _to_text(vod.get("vod_play_from") or "").split("$$$")
+            plays = _to_text(vod.get("vod_play_url") or "").split("$$$")
+            print("ent/%s" % etid, evid, "name=", (vod.get("vod_name") or "")[:30],
+                  "sources=", [f for f in froms if f],
+                  "eps=", [len(p.split("#")) for p in plays if p])
+            # 取第一个源的第一集 → playerContent
+            for i, seg in enumerate(plays):
+                if not seg:
+                    continue
+                ep0 = seg.split("#")[0]
+                if "$" not in ep0:
+                    continue
+                _, ep_id = ep0.split("$", 1)
+                pr = sp.playerContent("", [ep_id])
+                print("  play ep", ep_id[:20], "url=",
+                      (pr.get("url") or "")[:50], "err=", pr.get("msg") or "")
+                break
+        except Exception as e:
+            print("ent/%s ERR" % etid, type(e).__name__, str(e)[:80])
     print("SELFTEST DONE")
