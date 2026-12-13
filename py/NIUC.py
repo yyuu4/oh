@@ -3866,10 +3866,12 @@ def build_detail(post):
     has_size = bool(re.search(r"\d\s*[VvGgTt]", size))
     mags = pick_magnets(body)
 
-    # 结构化简介（对齐 javdbui：info_lines → vod_content / vod_desc）
-    info_lines = []
+    # 番号属于标识信息，交给详情页备注位显示，不塞进简介正文
     if number:
-        info_lines.append("番号: %s" % number)
+        vod["vod_remarks"] = number
+
+    # 结构化信息（对齐 javdbui：info_lines → vod_content / vod_desc）
+    info_lines = []
     if date:
         info_lines.append("发行: %s" % date[:10])
     if has_size:
