@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.3"
+VERSION = "1.7.4"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.4 修复国产/欧美 115 离线漏拼磁力参数，磁力 hash 统一从 hash/uri 提取有效 btih；WebView 先载同源轻量根页再 fetch，只有仍遇挑战才加载目标 URL，减少新人/日历大响应重复渲染。
 # v1.7.3 电视/32 位优化：首页取消女优下拉预取（进分类后用当页数据生成）；详情预告探测延后到播放；新人本地 36 条分页；封面限 4 并发、480px、RGB_565、32 条内存缓存，缓存命中不排队；分类 Python 异常转诊断卡，避免穿透 Java 边界。
 # v1.7.2 针对新人/发售日历大 JSON 的 OK 闪退：evaluateJavascript 改为 8K 分块读取，规避原生大回调；域名探测遇 403/HTML 不再无效等待 WebView；挑战后复用 WebView UA + cf_clearance，后续分类优先走原生 OkHttp。
 # v1.7.1 WebView 回退覆盖全部请求后端（含 OkHttpUtil 初始化失败后的 requests），并接入 POW/登录/域名探测；诊断错误以 W: 前缀置于标题最前，标题/备注均优先显示错误，避免关键异常被省略。
@@ -1616,7 +1617,8 @@ class Spider:
             deadline = time.time() + max(15.0, float(timeout or self.timeout) + 8.0)
             state = {"view": None, "cookie_manager": None, "result": None,
                      "error": "", "cookies": "", "tasks": [],
-                     "result_offset": 0, "result_chunks": []}
+                     "result_offset": 0, "result_chunks": [],
+                     "target_challenge_loaded": False}
 
             def finish(error=""):
                 if done.is_set():
@@ -1742,6 +1744,12 @@ class Spider:
                 ctype = _to_text(payload.get("contentType")).lower()
                 if status == 403 or ctype.startswith("text/html"):
                     if time.time() < deadline:
+                        # 根页未能解除挑战时再加载目标 URL；避免每次请求都先把
+                        # 新人/日历的大 JSON 渲染一遍，随后又 fetch 一遍。
+                        view = state.get("view")
+                        if view is not None and not state["target_challenge_loaded"]:
+                            state["target_challenge_loaded"] = True
+                            view.loadUrl(full_url)
                         post(start_fetch, 1800)
                     else:
                         finish("WebView still receives 403/HTML")
@@ -1767,7 +1775,9 @@ class Spider:
                 for pair in cookie_text.split(";"):
                     if "=" in pair:
                         manager.setCookie(origin, pair.strip() + "; path=/")
-                view.loadUrl(full_url)
+                # 先在同源轻量根页建立挑战/Cookie 上下文，再 fetch 目标 API；
+                # 不再默认把目标大 JSON 作为 WebView 文档完整渲染一次。
+                view.loadUrl(origin + "/")
                 post(start_fetch, 1500)
 
             post(start)
@@ -3555,10 +3565,13 @@ class Spider:
         title = _to_text(data.get("title") or "").strip() or vid
         uri = _to_text(data.get("uri") or "")
         h = _to_text(data.get("hash") or "")
-        if not h and uri.startswith("magnet:"):
-            m = re.search(r"btih:([0-9a-fA-F]{32,40})", uri)
-            if m:
-                h = m.group(1).lower()
+        # 磁力专区 hash 可能带 btih: 前缀或与 uri 不一致；两个来源统一提取
+        # 40 位 hex / 32 位 base32，避免把整段 magnet 再拼进 xt=urn:btih:。
+        if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-zA-Z]{32})", h):
+            m = (re.search(r"btih:([0-9a-fA-F]{40}|[0-9a-zA-Z]{32})", h)
+                 or re.search(r"btih:([0-9a-fA-F]{40}|[0-9a-zA-Z]{32})", uri))
+            h = m.group(1) if m else ""
+        h = h.lower()
         size = _safe_int(data.get("size_bytes"), 0)
         seeders = _safe_int(data.get("seeders"), 0)
         leechers = _safe_int(data.get("leechers"), 0)
@@ -3615,9 +3628,9 @@ class Spider:
                 mag = "magnet:?xt=urn:btih:" + h
                 b64 = _off_id_encode(mag, title, _magnet_label(g, 0), "")
                 play_from.append("115离线")
-                play_url.append("%s$%s?t=%d" % (
+                play_url.append("%s$%s%s?t=%d" % (
                     _sanitize_play(_offline_episode_label(g, 0)),
-                    OFF_PREFIX_115, int(time.time())))
+                    OFF_PREFIX_115, b64, int(time.time())))
 
         vod = {
             "vod_id": vid,
