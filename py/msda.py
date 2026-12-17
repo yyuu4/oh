@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.6.3 OK 实机诊断：请求彻底失败且列表为空时显示诊断卡片，包含精简异常/HTTP 状态和接口路径；按线程记录，正常有数据时不改变首页，不输出账号、密码或 Cookie。
 # v1.6.2 首页空白修复：通过 java.jclass 调用 OK 影视内置 OkHttpUtil.defaultClient()，统一接管元数据 GET、域名探测、POW 与登录续期；支持查询参数、JSON POST、Cookie、超时及 HTTP 代理，无新增依赖；默认代理 http://192.168.1.8:7144，ext.proxy 仍可覆盖。
 # v1.6.1 分类改名与顺序对齐网页：「欧美磁链」→「欧美」、「国产磁链」→「国产」；无码档案之后为 国产 → 欧美（navref /cn 先于 /western）；homeContent 给 newface/cn/western 补空 filters 组，防客户端 filters[type_id] 取 undefined 崩首页聚合（OK影视实测 1.6.0 首页各分类空白）。
 # v1.6.0 新增磁力专区两分类「欧美」（type_id=western）「国产」（type_id=cn）：对接网页 magnet-board 同源 GET /v1/ui/m/{western|cn}?page=&limit=36（网页 l=36，无筛选 chip，登录态）；列表项 vod_id=mb:{cat}:{id}（与作品 id 隔离），remarks=大小+做种+tags+source；detailContent(mb:) 拉 /v1/ui/m/{cat}/{id} 出 磁力+115离线 源（与作品详情同构）；pagecount 按 total/36。
@@ -1244,6 +1245,7 @@ class Spider:
         self.auth_password = DEFAULT_FANZA_PASSWORD
         self._auth_lock = threading.Lock()
         self._auth_block_until = 0.0
+        self._diag_local = threading.local()
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1724,6 +1726,8 @@ class Spider:
         428 POW_REQUIRED：自动 tick/a+tick/b 换 fc_pow 后重试一次。
         401 LOGIN_REQUIRED：有账号配置时自动登录并携带新会话重试一次。"""
         t = timeout or self.timeout
+        self._diag_local.error = ""
+        self._diag_local.url = url
         base = self._api_headers()
         if _to_text(self.cookie):
             base["Cookie"] = self.cookie
@@ -1833,14 +1837,39 @@ class Spider:
                     if i < HTTP_RETRY:
                         time.sleep(HTTP_RETRY_DELAY)
                         continue
-                    return None, _to_text(e)
+                    return None, _to_text(e) or type(e).__name__
             return None, "retries_exhausted"
 
+        errors = []
         for hdrs in attempts_plan:
             data, _err = _do(hdrs)
             if data is not None:
+                self._diag_local.error = ""
                 return data if isinstance(data, dict) else {}
+            if _err and _err not in errors:
+                errors.append(_err)
+        self._diag_local.error = " / ".join(errors)[:500] or "empty_response"
         return {}
+
+    def _home_diagnostic(self, result, label):
+        if (result or {}).get("list"):
+            return result
+        error = _to_text(getattr(self._diag_local, "error", ""))
+        if not error:
+            return result
+        parts = urlsplit(_to_text(getattr(self._diag_local, "url", "")))
+        endpoint = (parts.netloc + parts.path)[:120]
+        out = dict(result or {})
+        out.update({
+            "list": [{
+                "vod_id": "diag:http",
+                "vod_name": ("MSDA %s：%s" % (label, error))[:240],
+                "vod_pic": "",
+                "vod_remarks": ("接口 %s · 请拍照发回" % endpoint)[:160],
+            }],
+            "page": 1, "pagecount": 1, "limit": 1, "total": 1,
+        })
+        return out
 
     def _base_alive(self, base):
         """域名连通性探测：拿到任意 <500 的 HTTP 响应即视为可连。"""
@@ -2263,7 +2292,7 @@ class Spider:
                                   "playable": 1})
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
-        return {"list": lst[:50]}
+        return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
 
     def _list_params(self, fs, page, limit=None):
         """筛选 → ui/s/n|s/m|s/p|s/r 查询参数"""
@@ -2685,6 +2714,10 @@ class Spider:
                 "limit": len(out), "total": total}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
+        result = self._category_content(tid, pg, filter, extend)
+        return self._home_diagnostic(result, _to_text(tid) or "分类")
+
+    def _category_content(self, tid, pg=1, filter=None, extend=None):
         t = _to_text(tid)
         page = _safe_int(pg, 1)
         if page < 1:
