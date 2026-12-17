@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
-# 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar) / 欧美磁链(/western) / 国产磁链(/cn)
+# 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.6.1 分类改名与顺序对齐网页：「欧美磁链」→「欧美」、「国产磁链」→「国产」；无码档案之后为 国产 → 欧美（navref /cn 先于 /western）；homeContent 给 newface/cn/western 补空 filters 组，防客户端 filters[type_id] 取 undefined 崩首页聚合（OK影视实测 1.6.0 首页各分类空白）。
 # v1.6.0 新增磁力专区两分类「欧美」（type_id=western）「国产」（type_id=cn）：对接网页 magnet-board 同源 GET /v1/ui/m/{western|cn}?page=&limit=36（网页 l=36，无筛选 chip，登录态）；列表项 vod_id=mb:{cat}:{id}（与作品 id 隔离），remarks=大小+做种+tags+source；detailContent(mb:) 拉 /v1/ui/m/{cat}/{id} 出 磁力+115离线 源（与作品详情同构）；pagecount 按 total/36。
 # v1.5.0 新增分类「新人」（type_id=newface，紧跟女优）：对接网页 newface-section 同源 API GET /v1/ui/t/newface（登录态，全量 ~88 人，limit/offset 实测不生效故单页返回）；列表项 folder → vod_id=ent:actress:{actress_id} 复用既有海报墙，vod_pic=image_url，remarks=出道日期+厂商+中文 catch；无 actress_id 且有 debut_work_id 时降级为作品详情条目。分类顺序：女优 → 新人 → 厂商。
 # v1.4.1 女优/厂商实体筛选三组对齐网页实体页：①筛选 tab=有磁链/可播放/全部（默认 links，对齐网页 actress/maker 实体默认）；②板块 class=全部/有码/无码/FC2（默认全部，网页 selectedClass 初值 null）；③名义 alias_id=全部名义+该实体 aliases(works>0)（网页 filterAliasLabel，仅 actress 且 >1 名义时展示；TVBox 静态 filters 无法按实体变 options，homeContent 仅「全部名义」，categoryContent 海报墙响应附带当前实体完整名义组供支持动态 filters 的客户端）。海报墙查询透传 tab/class/alias_id。
@@ -1972,18 +1973,18 @@ class Spider:
     # ---------- 类别（对齐网页端导航） ----------
     @staticmethod
     def _classes():
-        # 网页导航顺序与用名：AV 档案 → FC2 档案 → 无码档案 → 女优 → 厂商 → 发售日历 → 欧美 → 国产
-        #（navref 实测 av/fc2/uncensored/actresses/makers/calendar；欧美=/western 国产=/cn 磁力专区）
+        # 网页导航顺序与用名：AV 档案 → FC2 档案 → 无码档案 → 国产 → 欧美 → 女优 → 新人 → 厂商 → 发售日历
+        #（navref 实测 av/fc2/uncensored/cn/western/actresses/…；国产=/cn 欧美=/western 磁力专区）
         return [
             {"type_id": "av",         "type_name": "AV 档案"},
             {"type_id": "fc2",        "type_name": "FC2 档案"},
             {"type_id": "uncensored", "type_name": "无码档案"},
+            {"type_id": "cn",         "type_name": "国产"},
+            {"type_id": "western",    "type_name": "欧美"},
             {"type_id": "actress",    "type_name": "女优"},
             {"type_id": "newface",    "type_name": "新人"},
             {"type_id": "maker",      "type_name": "厂商"},
             {"type_id": "calendar",   "type_name": "发售日历"},
-            {"type_id": "western",    "type_name": "欧美磁链"},
-            {"type_id": "cn",         "type_name": "国产磁链"},
         ]
 
     @staticmethod
@@ -2117,6 +2118,11 @@ class Spider:
                  {"n": "可播+有磁力", "v": "both"},
              ]},
         ]
+        # 无筛选板块补空组：客户端 filters[type_id] 若取 undefined 会崩首页聚合
+        #（newface 1.5.0 起亦无 chip；western/cn 磁力专区网页同样无筛选）
+        filters["newface"] = []
+        filters["cn"] = []
+        filters["western"] = []
         return {"class": classes, "filters": filters}
 
     def homeVideoContent(self):
