@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.1 WebView 回退覆盖全部请求后端（含 OkHttpUtil 初始化失败后的 requests），并接入 POW/登录/域名探测；诊断错误以 W: 前缀置于标题最前，标题/备注均优先显示错误，避免关键异常被省略。
 # v1.7.0 Cloudflare 实机回退：原生 OkHttp 返回 403/HTML 时，使用 Android 系统 WebView 执行 JS 挑战，再在同源页面内 fetch 目标 API；通过 Chaquopy dynamic_proxy 实现主线程 Runnable 与 ValueCallback，CookieManager 同步登录/POW/CF Cookie，无新增依赖。仅元数据请求启用，播放链路不变。
 # v1.6.3 OK 实机诊断：请求彻底失败且列表为空时显示诊断卡片，包含精简异常/HTTP 状态和接口路径；按线程记录，正常有数据时不改变首页，不输出账号、密码或 Cookie。
 # v1.6.2 首页空白修复：通过 java.jclass 调用 OK 影视内置 OkHttpUtil.defaultClient()，统一接管元数据 GET、域名探测、POW 与登录续期；支持查询参数、JSON POST、Cookie、超时及 HTTP 代理，无新增依赖；默认代理 http://192.168.1.8:7144，ext.proxy 仍可覆盖。
@@ -1529,18 +1530,9 @@ class Spider:
             client = client_builder.build()
             response = client.newCall(request_builder.build()).execute()
             result = _AndroidResponse(response)
-            ctype = _to_text(result.headers.get("Content-Type")).lower()
-            if result.status_code == 403 or ctype.startswith("text/html"):
-                try:
-                    web_result = self._webview_request(
-                        method, url, params=params, headers=headers,
-                        timeout=timeout, json_body=json_body)
-                    if web_result is not None:
-                        return web_result
-                except Exception as e:
-                    self._diag_local.webview_error = (
-                        _to_text(e) or type(e).__name__)
-            return result
+            return self._webview_if_challenge(
+                method, url, result, params=params, headers=headers,
+                timeout=timeout, json_body=json_body)
         finally:
             if response is not None:
                 response.close()
@@ -1745,6 +1737,29 @@ class Spider:
                     self.cookie, state["cookies"])
             return _WebViewResponse(payload, state.get("cookies") or "")
 
+    def _webview_if_challenge(self, method, url, response, params=None,
+                              headers=None, timeout=None, json_body=None):
+        if response is None or getattr(response, "_webview_attempted", False):
+            return response
+        status = _safe_int(getattr(response, "status_code", 0), 0)
+        ctype = _to_text((getattr(response, "headers", None) or {}).get(
+            "Content-Type")).lower()
+        if status != 403 and not ctype.startswith("text/html"):
+            return response
+        if jclass is None:
+            return response
+        response._webview_attempted = True
+        try:
+            result = self._webview_request(
+                method, url, params=params, headers=headers,
+                timeout=timeout, json_body=json_body)
+            if result is not None:
+                result._webview_attempted = True
+                return result
+        except Exception as e:
+            self._diag_local.webview_error = _to_text(e) or type(e).__name__
+        return response
+
     def _has_impersonate(self):
         try:
             return (self._android_okhttp is None
@@ -1802,6 +1817,9 @@ class Spider:
 
             try:
                 r = _req("GET", api + "/v1/ui/tick/a")
+                r = self._webview_if_challenge(
+                    "GET", api + "/v1/ui/tick/a", r,
+                    headers=hdrs, timeout=15)
                 if r is None or getattr(r, "status_code", 0) != 200:
                     return False
                 ch = r.json()
@@ -1832,6 +1850,9 @@ class Spider:
                     "nonce": nonce,
                 }
                 r2 = _req("POST", api + "/v1/ui/tick/b", json=payload)
+                r2 = self._webview_if_challenge(
+                    "POST", api + "/v1/ui/tick/b", r2,
+                    headers=hdrs, timeout=15, json_body=payload)
                 if r2 is None or getattr(r2, "status_code", 0) not in (200, 204):
                     return False
                 token = None
@@ -1923,6 +1944,10 @@ class Spider:
                                       + "/v1/auth/login", **kwargs)
                 else:
                     return False
+                login_url = (self.api or API_BASE).rstrip("/") + "/v1/auth/login"
+                r = self._webview_if_challenge(
+                    "POST", login_url, r, headers=hdrs, timeout=15,
+                    json_body=kwargs["json"])
                 if getattr(r, "status_code", 0) not in (200, 204):
                     self._auth_block_until = time.time() + 60
                     return False
@@ -2010,6 +2035,9 @@ class Spider:
                                          timeout=t, verify=self.verify)
                     else:
                         return None, "no http backend"
+                    r = self._webview_if_challenge(
+                        "GET", url, r, params=params or {},
+                        headers=hdrs, timeout=t)
                     if r.status_code in HTTP_RETRY_STATUS and i < HTTP_RETRY:
                         time.sleep(HTTP_RETRY_DELAY)
                         continue
@@ -2083,7 +2111,7 @@ class Spider:
                 errors.append(_err)
         web_error = _to_text(getattr(self._diag_local, "webview_error", ""))
         if web_error:
-            errors.append("WebView: " + web_error)
+            errors.insert(0, "W:" + web_error)
         self._diag_local.error = " / ".join(errors)[:500] or "empty_response"
         return {}
 
@@ -2093,15 +2121,13 @@ class Spider:
         error = _to_text(getattr(self._diag_local, "error", ""))
         if not error:
             return result
-        parts = urlsplit(_to_text(getattr(self._diag_local, "url", "")))
-        endpoint = (parts.netloc + parts.path)[:120]
         out = dict(result or {})
         out.update({
             "list": [{
                 "vod_id": "diag:http",
-                "vod_name": ("MSDA %s：%s" % (label, error))[:240],
+                "vod_name": ("MSDA " + error)[:240],
                 "vod_pic": "",
-                "vod_remarks": ("接口 %s · 请拍照发回" % endpoint)[:160],
+                "vod_remarks": ("%s · %s" % (label, error))[:160],
             }],
             "page": 1, "pagecount": 1, "limit": 1, "total": 1,
         })
@@ -2118,6 +2144,8 @@ class Spider:
             else:
                 r = self.s.get(base + "/", timeout=min(8, self.timeout),
                                verify=self.verify, allow_redirects=True)
+            r = self._webview_if_challenge(
+                "GET", base + "/", r, timeout=min(8, self.timeout))
             code = _safe_int(getattr(r, "status_code", 0), 0)
             return 0 < code < 500
         except Exception:
