@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
-# 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
+# 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar) / 欧美磁链(/western) / 国产磁链(/cn)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# v1.6.0 新增磁力专区两分类「欧美」（type_id=western）「国产」（type_id=cn）：对接网页 magnet-board 同源 GET /v1/ui/m/{western|cn}?page=&limit=36（网页 l=36，无筛选 chip，登录态）；列表项 vod_id=mb:{cat}:{id}（与作品 id 隔离），remarks=大小+做种+tags+source；detailContent(mb:) 拉 /v1/ui/m/{cat}/{id} 出 磁力+115离线 源（与作品详情同构）；pagecount 按 total/36。
 # v1.5.0 新增分类「新人」（type_id=newface，紧跟女优）：对接网页 newface-section 同源 API GET /v1/ui/t/newface（登录态，全量 ~88 人，limit/offset 实测不生效故单页返回）；列表项 folder → vod_id=ent:actress:{actress_id} 复用既有海报墙，vod_pic=image_url，remarks=出道日期+厂商+中文 catch；无 actress_id 且有 debut_work_id 时降级为作品详情条目。分类顺序：女优 → 新人 → 厂商。
 # v1.4.1 女优/厂商实体筛选三组对齐网页实体页：①筛选 tab=有磁链/可播放/全部（默认 links，对齐网页 actress/maker 实体默认）；②板块 class=全部/有码/无码/FC2（默认全部，网页 selectedClass 初值 null）；③名义 alias_id=全部名义+该实体 aliases(works>0)（网页 filterAliasLabel，仅 actress 且 >1 名义时展示；TVBox 静态 filters 无法按实体变 options，homeContent 仅「全部名义」，categoryContent 海报墙响应附带当前实体完整名义组供支持动态 filters 的客户端）。海报墙查询透传 tab/class/alias_id。
 # v1.4.0 女优/厂商海报墙 + 筛选补齐：①目录项 vod_tag=folder，点头像/厂商进 categoryContent(ent:kind:id) 出作品海报墙（对齐网页实体页网格），点海报走作品详情（含 115离线 源）；②框架不支持 folder 时 detailContent(ent:) 兜底补「115离线」播放源（ms115:{work_id} 前缀，playerContent 现场取磁力提交 115）；③actress 注册 star 筛选（参考 javbus _build_star_filters：目录首页 ≤50 位热门女优下拉，选中即出该女优海报墙；网页仅 q 文本框、TVBox 无输入控件故用下拉近似）；maker 保留 class 板块组对齐网页 seg-tabs。
@@ -1971,8 +1972,8 @@ class Spider:
     # ---------- 类别（对齐网页端导航） ----------
     @staticmethod
     def _classes():
-        # 网页导航顺序与用名：AV 档案 → FC2 档案 → 无码档案 → 女优 → 厂商 → 发售日历
-        #（navref 实测 av/fc2/uncensored/actresses/makers/calendar）
+        # 网页导航顺序与用名：AV 档案 → FC2 档案 → 无码档案 → 女优 → 厂商 → 发售日历 → 欧美 → 国产
+        #（navref 实测 av/fc2/uncensored/actresses/makers/calendar；欧美=/western 国产=/cn 磁力专区）
         return [
             {"type_id": "av",         "type_name": "AV 档案"},
             {"type_id": "fc2",        "type_name": "FC2 档案"},
@@ -1981,6 +1982,8 @@ class Spider:
             {"type_id": "newface",    "type_name": "新人"},
             {"type_id": "maker",      "type_name": "厂商"},
             {"type_id": "calendar",   "type_name": "发售日历"},
+            {"type_id": "western",    "type_name": "欧美磁链"},
+            {"type_id": "cn",         "type_name": "国产磁链"},
         ]
 
     @staticmethod
@@ -2487,6 +2490,70 @@ class Spider:
         return {"list": out, "page": page, "pagecount": 1,
                 "limit": len(out), "total": total}
 
+    def _magnet_board_list(self, cat, page):
+        """欧美/国产磁力专区目录：GET /v1/ui/m/{western|cn}?page=&limit=36
+        （网页 magnet-board 同源：l=36 固定，无筛选 chip，登录态）。
+        item：id/title/uri/hash/size_bytes/seeders/source[/tags]。
+        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；无封面（列表不带 preview_images）。"""
+        if cat not in ("western", "cn"):
+            return {"list": [], "page": page, "pagecount": 1,
+                    "limit": 0, "total": 0}
+        limit = 36  # 网页 magnet-board l=36
+        data = self._api_get("/v1/ui/m/%s" % cat,
+                             {"page": page, "limit": limit})
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            items = []
+        out = []
+        seen = set()
+        tag_names = {"zh_sub": "中字", "cracked": "去码", "ltx": "LTX",
+                     "uncensored": "无码", "4k": "4K", "fhd": "FHD",
+                     "hd": "HD", "vr": "VR"}
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            mid = _to_text(m.get("id") or "")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            title = _to_text(m.get("title") or "").strip()
+            if not title:
+                continue
+            remarks = []
+            size = _safe_int(m.get("size_bytes"), 0)
+            if size > 0:
+                if size >= 1024 ** 3:
+                    remarks.append("%.1fG" % (size / float(1024 ** 3)))
+                else:
+                    remarks.append("%.0fM" % (size / float(1024 ** 2)))
+            seeders = _safe_int(m.get("seeders"), 0)
+            if seeders > 0:
+                remarks.append("做种%d" % seeders)
+            tags = m.get("tags")
+            if isinstance(tags, (list, tuple)):
+                for tg in tags:
+                    key = _to_text(tg)
+                    remarks.append(tag_names.get(key, key))
+            source = _to_text(m.get("source") or "")
+            if source:
+                remarks.append(source)
+            out.append({
+                "vod_id": "mb:%s:%s" % (cat, mid),
+                "vod_name": title,
+                "vod_pic": "",
+                "vod_remarks": " ".join(remarks),
+                "type_name": title[:20],
+            })
+        total = _safe_int(data.get("total"), 0) if isinstance(data, dict) else 0
+        total = total or len(out)
+        pagecount = page + 1 if out else page
+        if total and limit:
+            pc = (total + limit - 1) // limit
+            if pc > pagecount:
+                pagecount = pc
+        return {"list": out, "page": page, "pagecount": pagecount,
+                "limit": len(out), "total": total}
+
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         t = _to_text(tid)
         page = _safe_int(pg, 1)
@@ -2496,6 +2563,10 @@ class Spider:
         for src in (filter, extend):
             if isinstance(src, dict):
                 fs.update(src)
+
+        # 欧美/国产磁力专区（网页 /western /cn magnet-board，无筛选 chip）
+        if t in ("western", "cn"):
+            return self._magnet_board_list(t, page)
 
         # 发售日历
         if t == "calendar":
@@ -2986,6 +3057,103 @@ class Spider:
         }
         return {"list": [vod]}
 
+    def _magnet_board_detail(self, vid):
+        """磁力专区详情：mb:{western|cn}:{id} → GET /v1/ui/m/{cat}/{id}
+        （网页 magnet-detail 同源）。播放源：磁力（hash 重建）+ 115离线（若开）。"""
+        parts = vid.split(":", 2)
+        if len(parts) != 3 or parts[1] not in ("western", "cn") or not parts[2]:
+            return {"list": []}
+        cat, mid = parts[1], parts[2]
+        data = self._api_get("/v1/ui/m/%s/%s" % (cat, mid))
+        if not isinstance(data, dict) or not data:
+            return {"list": []}
+        title = _to_text(data.get("title") or "").strip() or vid
+        uri = _to_text(data.get("uri") or "")
+        h = _to_text(data.get("hash") or "")
+        if not h and uri.startswith("magnet:"):
+            m = re.search(r"btih:([0-9a-fA-F]{32,40})", uri)
+            if m:
+                h = m.group(1).lower()
+        size = _safe_int(data.get("size_bytes"), 0)
+        seeders = _safe_int(data.get("seeders"), 0)
+        leechers = _safe_int(data.get("leechers"), 0)
+        source = _to_text(data.get("source") or "")
+        source_url = _to_text(data.get("source_url") or "")
+        last_seen = _safe_int(data.get("last_seen_at"), 0)
+        files = data.get("files") if isinstance(data.get("files"), list) else []
+        tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+
+        info_lines = []
+        if size > 0:
+            if size >= 1024 ** 3:
+                info_lines.append("大小: %.1fGB" % (size / float(1024 ** 3)))
+            else:
+                info_lines.append("大小: %.0fMB" % (size / float(1024 ** 2)))
+        info_lines.append("做种/下载: %d/%d" % (seeders, leechers))
+        if source:
+            info_lines.append("来源: %s" % source)
+        if last_seen > 0:
+            info_lines.append("收录: %s" % time.strftime(
+                "%Y-%m-%d %H:%M", time.localtime(last_seen)))
+        if tags:
+            tag_names = {"zh_sub": "中字", "cracked": "去码", "ltx": "LTX",
+                         "uncensored": "无码", "4k": "4K", "fhd": "FHD",
+                         "hd": "HD", "vr": "VR"}
+            info_lines.append("标签: %s" % "、".join(
+                tag_names.get(_to_text(t), _to_text(t)) for t in tags))
+        if files:
+            names = []
+            for f in files[:8]:
+                if isinstance(f, dict):
+                    names.append(_to_text(f.get("path") or f.get("name") or ""))
+            names = [n for n in names if n]
+            if names:
+                info_lines.append("文件: %s" % "、".join(names))
+            if len(files) > 8:
+                info_lines.append("…共%d个文件" % len(files))
+        if source_url:
+            info_lines.append("源页: %s" % source_url)
+        if self.enable_offline_115:
+            info_lines.append("115离线：提交到115云端，完成后自动直连播放 (v%s)" % VERSION)
+
+        play_from = []
+        play_url = []
+        if h:
+            g = {"hash": h, "size": size, "size_bytes": size,
+                 "name": title, "tags": tags}
+            if self.enable_magnet:
+                play_from.append("磁力")
+                play_url.append("%s$%s" % (
+                    _sanitize_play(_magnet_label(g, 0)),
+                    _sanitize_play(_magnet_with_trackers(h))))
+            if self.enable_offline_115:
+                mag = "magnet:?xt=urn:btih:" + h
+                b64 = _off_id_encode(mag, title, _magnet_label(g, 0), "")
+                play_from.append("115离线")
+                play_url.append("%s$%s?t=%d" % (
+                    _sanitize_play(_offline_episode_label(g, 0)),
+                    OFF_PREFIX_115, int(time.time())))
+
+        vod = {
+            "vod_id": vid,
+            "vod_name": title,
+            "vod_pic": "",
+            "vod_content": "\n".join(info_lines),
+            "vod_blurb": " | ".join([b for b in (
+                source, ("%dB" % size) if size else "",
+                "做种%d" % seeders if seeders else "") if b]),
+            "vod_desc": "\n".join(info_lines),
+            "vod_year": "",
+            "vod_director": "",
+            "vod_actor": "",
+            "vod_genre": "磁力",
+            "vod_remarks": source or ("做种%d" % seeders if seeders else ""),
+            "vod_tag": "",
+            "vod_play_from": "$$$".join(play_from),
+            "vod_play_url": "$$$".join(play_url) if play_url else "",
+        }
+        return {"list": [vod]}
+
     # ---------- 详情 ----------
     def detailContent(self, ids):
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
@@ -2995,6 +3163,10 @@ class Spider:
         # 女优/厂商实体（ent:kind:id）→ 作品选集详情
         if vid.startswith("ent:"):
             return self._entity_detail(vid)
+
+        # 磁力专区条目（mb:western|cn:id）→ 网页 magnet-detail 同源
+        if vid.startswith("mb:"):
+            return self._magnet_board_detail(vid)
 
         work = self._get_work(vid)
         cache = self._vid_meta.get(vid) or {}
@@ -4882,7 +5054,8 @@ if __name__ == "__main__":
     hc = sp.homeContent()
     print("classes", [c.get("type_id") for c in (hc.get("class") or [])],
           "filters", list((hc.get("filters") or {}).keys()))
-    for tid in ("av", "uncensored", "fc2", "actress", "newface", "maker", "calendar"):
+    for tid in ("av", "uncensored", "fc2", "actress", "newface", "maker",
+                "calendar", "western", "cn"):
         try:
             r = sp.categoryContent(tid, "1", {}, {}) or {}
             lst = r.get("list") or []
@@ -4890,6 +5063,27 @@ if __name__ == "__main__":
                   "pagecount=%s" % r.get("pagecount"),
                   "sample=%s" % ((lst[0] or {}).get("vod_name", "")[:40] if lst else ""),
                   "id0=%s" % ((lst[0] or {}).get("vod_id", "") if lst else ""))
+            # 磁力专区：列表 → 详情 → 磁力播放结构
+            if tid in ("western", "cn") and lst:
+                vid = (lst[0] or {}).get("vod_id") or ""
+                if vid.startswith("mb:"):
+                    d = sp.detailContent([vid]) or {}
+                    vod = (d.get("list") or [{}])[0]
+                    froms = _to_text(vod.get("vod_play_from") or "").split("$$$")
+                    plays = _to_text(vod.get("vod_play_url") or "").split("$$$")
+                    print("  mb detail name=%s sources=%s" % (
+                        (vod.get("vod_name") or "")[:30],
+                        [f for f in froms if f]))
+                    for i, f in enumerate(froms):
+                        if f == "磁力" and i < len(plays) and plays[i]:
+                            mag = plays[i].split("#")[0].split("$", 1)[-1]
+                            pr = sp.playerContent("磁力", [mag])
+                            print("  mb play url=%s err=%s" % (
+                                (pr.get("url") or "")[:50], pr.get("msg") or ""))
+                            break
+                    # 分页第2页应仍有数据（total>>36）
+                    r2 = sp.categoryContent(tid, "2", {}, {}) or {}
+                    print("  %s page2 n=%d" % (tid, len(r2.get("list") or [])))
         except Exception as e:
             print(tid, "ERR", type(e).__name__, str(e)[:80])
     # maker 板块筛选（对齐网页 seg-tabs）
