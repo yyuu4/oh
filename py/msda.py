@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.5.0"
+VERSION = "1.6.2"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
-# 网页板块：AV档案(/) / 无码档案(/uncensored) / FC2档案(/fc2) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
+# 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
-# 说明：Cloudflare 对普通 requests + Chrome UA 直接 403；优先 curl_cffi 指纹，无指纹时改 okhttp 头兜底。
+# 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.6.2 首页空白修复：通过 java.jclass 调用 OK 影视内置 OkHttpUtil.defaultClient()，统一接管元数据 GET、域名探测、POW 与登录续期；支持查询参数、JSON POST、Cookie、超时及 HTTP 代理，无新增依赖；默认代理 http://192.168.1.8:7144，ext.proxy 仍可覆盖。
+# v1.6.1 分类改名与顺序对齐网页：「欧美磁链」→「欧美」、「国产磁链」→「国产」；无码档案之后为 国产 → 欧美（navref /cn 先于 /western）；homeContent 给 newface/cn/western 补空 filters 组，防客户端 filters[type_id] 取 undefined 崩首页聚合（OK影视实测 1.6.0 首页各分类空白）。
+# v1.6.0 新增磁力专区两分类「欧美」（type_id=western）「国产」（type_id=cn）：对接网页 magnet-board 同源 GET /v1/ui/m/{western|cn}?page=&limit=36（网页 l=36，无筛选 chip，登录态）；列表项 vod_id=mb:{cat}:{id}（与作品 id 隔离），remarks=大小+做种+tags+source；detailContent(mb:) 拉 /v1/ui/m/{cat}/{id} 出 磁力+115离线 源（与作品详情同构）；pagecount 按 total/36。
 # v1.5.0 新增分类「新人」（type_id=newface，紧跟女优）：对接网页 newface-section 同源 API GET /v1/ui/t/newface（登录态，全量 ~88 人，limit/offset 实测不生效故单页返回）；列表项 folder → vod_id=ent:actress:{actress_id} 复用既有海报墙，vod_pic=image_url，remarks=出道日期+厂商+中文 catch；无 actress_id 且有 debut_work_id 时降级为作品详情条目。分类顺序：女优 → 新人 → 厂商。
 # v1.4.1 女优/厂商实体筛选三组对齐网页实体页：①筛选 tab=有磁链/可播放/全部（默认 links，对齐网页 actress/maker 实体默认）；②板块 class=全部/有码/无码/FC2（默认全部，网页 selectedClass 初值 null）；③名义 alias_id=全部名义+该实体 aliases(works>0)（网页 filterAliasLabel，仅 actress 且 >1 名义时展示；TVBox 静态 filters 无法按实体变 options，homeContent 仅「全部名义」，categoryContent 海报墙响应附带当前实体完整名义组供支持动态 filters 的客户端）。海报墙查询透传 tab/class/alias_id。
 # v1.4.0 女优/厂商海报墙 + 筛选补齐：①目录项 vod_tag=folder，点头像/厂商进 categoryContent(ent:kind:id) 出作品海报墙（对齐网页实体页网格），点海报走作品详情（含 115离线 源）；②框架不支持 folder 时 detailContent(ent:) 兜底补「115离线」播放源（ms115:{work_id} 前缀，playerContent 现场取磁力提交 115）；③actress 注册 star 筛选（参考 javbus _build_star_filters：目录首页 ≤50 位热门女优下拉，选中即出该女优海报墙；网页仅 q 文本框、TVBox 无输入控件故用下拉近似）；maker 保留 class 板块组对齐网页 seg-tabs。
@@ -40,7 +43,7 @@ import html as html_mod
 import base64
 import hashlib
 import warnings
-from urllib.parse import quote, unquote, urljoin
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 try:
     import requests
@@ -53,6 +56,11 @@ except ImportError:
     creq = None
 
 try:
+    from java import jclass
+except ImportError:
+    jclass = None
+
+try:
     from urllib3.exceptions import InsecureRequestWarning
     warnings.simplefilter("ignore", InsecureRequestWarning)
 except Exception:
@@ -63,8 +71,8 @@ except Exception:
 # 配置区
 # ===========================================================================
 # (1) 网页代理：只管「爬虫抓网页/下图片」，播放地址由 App 自己去取。
-# 元数据接口直连可用，默认不强制走代理；若直连被 Cloudflare 拦可在 ext.proxy 覆盖。
-PROXY = ""
+# 默认走用户提供的局域网代理；ext.proxy 可覆盖，0/off 可切换直连。
+PROXY = "http://192.168.1.8:7144"
 # 图片专用回退代理：未设置 ext.proxy 时，在原图直连失败后启用；ext.picProxy 可覆盖，0/off 置空（自动探测仍保留）。
 PIC_PROXY = "http://192.168.1.8:7144"
 
@@ -331,6 +339,46 @@ def _norm_proxy(v):
     if "://" not in p:
         return "http://" + p
     return p
+
+
+class _AndroidCookies:
+    def __init__(self, set_cookies):
+        self._data = {}
+        for header in set_cookies:
+            pair = _to_text(header).split(";", 1)[0]
+            if "=" not in pair:
+                continue
+            key, value = pair.split("=", 1)
+            key = key.strip()
+            if key:
+                self._data[key] = value.strip()
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+    def get_dict(self):
+        return dict(self._data)
+
+
+class _AndroidResponse:
+    def __init__(self, response):
+        self.status_code = int(response.code())
+        cookie_headers = response.headers("Set-Cookie")
+        set_cookies = []
+        if cookie_headers is not None:
+            for i in range(cookie_headers.size()):
+                set_cookies.append(_to_text(cookie_headers.get(i)))
+        self.headers = {
+            "Content-Type": _to_text(response.header("Content-Type")),
+            "Set-Cookie": "\n".join(set_cookies),
+        }
+        self.cookies = _AndroidCookies(set_cookies)
+        body = response.body()
+        text = body.string() if body is not None else ""
+        self.text = str(text) if text is not None else ""
+
+    def json(self):
+        return json.loads(self.text)
 
 
 def _format_size_mb(mb):
@@ -1159,6 +1207,13 @@ class Spider:
     def __init__(self):
         self.s = None          # FANZA API 会话（curl_cffi 优先）
         self.s115 = None       # 115 接口会话
+        self._android_okhttp = None
+        if jclass is not None:
+            try:
+                self._android_okhttp = jclass(
+                    "com.github.catvod.utils.okhttp.OkHttpUtil").defaultClient()
+            except Exception:
+                self._android_okhttp = None
         self.api = API_BASE
         self.apis = list(APIS)
         self._api_idx = 0
@@ -1402,9 +1457,64 @@ class Spider:
             self.s.proxies = {}
 
     # ---------- FANZA API ----------
+    def _android_request(self, method, url, params=None, headers=None,
+                         timeout=None, json_body=None):
+        if self._android_okhttp is None:
+            return None
+        response = None
+        try:
+            http_url = jclass("okhttp3.HttpUrl").parse(url)
+            if http_url is None:
+                raise ValueError("invalid url")
+            url_builder = http_url.newBuilder()
+            for key, value in (params or {}).items():
+                values = value if isinstance(value, (list, tuple)) else [value]
+                for item in values:
+                    if item is not None:
+                        url_builder.addQueryParameter(str(key), str(item))
+            request_builder = jclass("okhttp3.Request$Builder")().url(
+                url_builder.build())
+            for key, value in (headers or {}).items():
+                request_builder.header(str(key), str(value))
+            method = (_to_text(method) or "GET").upper()
+            if method == "GET":
+                request_builder.get()
+            elif method == "POST":
+                media_type = jclass("okhttp3.MediaType").parse(
+                    "application/json; charset=utf-8")
+                text = (json.dumps(json_body, ensure_ascii=False,
+                                   separators=(",", ":"))
+                        if json_body is not None else "")
+                body = jclass("okhttp3.RequestBody").create(media_type, text)
+                request_builder.post(body)
+            else:
+                raise ValueError("unsupported method: " + method)
+
+            timeout_ms = max(1, int(float(timeout or self.timeout) * 1000))
+            time_unit = jclass("java.util.concurrent.TimeUnit").MILLISECONDS
+            client_builder = self._android_okhttp.newBuilder()
+            client_builder.connectTimeout(timeout_ms, time_unit)
+            client_builder.readTimeout(timeout_ms, time_unit)
+            client_builder.writeTimeout(timeout_ms, time_unit)
+            proxy = urlsplit(_norm_proxy(self.proxy)) if self.proxy else None
+            if proxy is not None and proxy.hostname:
+                proxy_type = jclass("java.net.Proxy$Type").HTTP
+                address = jclass("java.net.InetSocketAddress")(
+                    proxy.hostname, proxy.port or (
+                        443 if proxy.scheme == "https" else 80))
+                client_builder.proxy(jclass("java.net.Proxy")(
+                    proxy_type, address))
+            client = client_builder.build()
+            response = client.newCall(request_builder.build()).execute()
+            return _AndroidResponse(response)
+        finally:
+            if response is not None:
+                response.close()
+
     def _has_impersonate(self):
         try:
-            return (creq is not None
+            return (self._android_okhttp is None
+                    and creq is not None
                     and getattr(self.s, "impersonate", None) is not None)
         except Exception:
             return False
@@ -1433,6 +1543,10 @@ class Spider:
                 hdrs["Cookie"] = self.cookie
 
             def _req(method, url, **kw):
+                if self._android_okhttp is not None:
+                    return self._android_request(
+                        method, url, headers=hdrs, timeout=15,
+                        json_body=kw.get("json"))
                 if creq is not None and getattr(
                         self.s, "impersonate", None) is not None:
                     fn = self.s.get if method == "GET" else self.s.post
@@ -1548,9 +1662,8 @@ class Spider:
             if time.time() < self._auth_block_until:
                 return False
             host = (self.host or HOST).rstrip("/")
-            hdrs = (dict(LIST_HEADERS) if self._has_impersonate()
-                    else {"User-Agent": "Mozilla/5.0",
-                          "Accept": "application/json"})
+            hdrs = self._api_headers()
+            hdrs["Accept"] = "application/json"
             hdrs.update({"Content-Type": "application/json",
                          "Origin": host, "Referer": host + "/"})
             if _to_text(self.cookie):
@@ -1559,7 +1672,12 @@ class Spider:
                       "json": {"username": self.auth_username,
                                "password": self.auth_password}}
             try:
-                if self.s is not None:
+                if self._android_okhttp is not None:
+                    r = self._android_request(
+                        "POST", (self.api or API_BASE).rstrip("/")
+                        + "/v1/auth/login", headers=hdrs, timeout=15,
+                        json_body=kwargs["json"])
+                elif self.s is not None:
                     r = self.s.post((self.api or API_BASE).rstrip("/")
                                     + "/v1/auth/login", **kwargs)
                 elif creq is not None:
@@ -1580,7 +1698,7 @@ class Spider:
                         self._auth_block_until = time.time() + 60
                         return False
                 jars = [getattr(r, "cookies", None)]
-                if self.s is not None:
+                if self._android_okhttp is None and self.s is not None:
                     jars.append(getattr(self.s, "cookies", None))
                 pairs = {}
                 for jar in jars:
@@ -1601,8 +1719,8 @@ class Spider:
     def _http_get(self, url, params=None, headers=None, timeout=None,
                   as_json=True):
         """GET url → dict/list（失败返回 {} / []）。
-        FANZA 有 Cloudflare：优先 curl_cffi TLS 指纹；无指纹用 okhttp 头，
-        403/HTML 再换头重试一次，避免应用侧（无 curl_cffi）整页空列表。
+        OK/Chaquopy 优先宿主原生 OkHttp；PC 优先 curl_cffi TLS 指纹，
+        无指纹用 okhttp 头，403/HTML 再换头重试一次。
         428 POW_REQUIRED：自动 tick/a+tick/b 换 fc_pow 后重试一次。
         401 LOGIN_REQUIRED：有账号配置时自动登录并携带新会话重试一次。"""
         t = timeout or self.timeout
@@ -1635,7 +1753,11 @@ class Spider:
             #（HTTP_RETRY=1 时原 range(2) 若第 2 次才 428，解题后循环已尽）
             for i in range(HTTP_RETRY + 2):
                 try:
-                    if creq is not None and getattr(
+                    if self._android_okhttp is not None:
+                        r = self._android_request(
+                            "GET", url, params=params or {}, headers=hdrs,
+                            timeout=t)
+                    elif creq is not None and getattr(
                             self.s, "impersonate", None) is not None:
                         r = self.s.get(url, params=params or {}, headers=hdrs,
                                        timeout=t, verify=self.verify)
@@ -1722,11 +1844,15 @@ class Spider:
 
     def _base_alive(self, base):
         """域名连通性探测：拿到任意 <500 的 HTTP 响应即视为可连。"""
-        if self.s is None:
+        if self._android_okhttp is None and self.s is None:
             return False
         try:
-            r = self.s.get(base + "/", timeout=min(8, self.timeout),
-                           verify=self.verify, allow_redirects=True)
+            if self._android_okhttp is not None:
+                r = self._android_request(
+                    "GET", base + "/", timeout=min(8, self.timeout))
+            else:
+                r = self.s.get(base + "/", timeout=min(8, self.timeout),
+                               verify=self.verify, allow_redirects=True)
             code = _safe_int(getattr(r, "status_code", 0), 0)
             return 0 < code < 500
         except Exception:
@@ -1971,12 +2097,14 @@ class Spider:
     # ---------- 类别（对齐网页端导航） ----------
     @staticmethod
     def _classes():
-        # 网页导航顺序与用名：AV 档案 → FC2 档案 → 无码档案 → 女优 → 厂商 → 发售日历
-        #（navref 实测 av/fc2/uncensored/actresses/makers/calendar）
+        # 网页导航顺序与用名：AV 档案 → FC2 档案 → 无码档案 → 国产 → 欧美 → 女优 → 新人 → 厂商 → 发售日历
+        #（navref 实测 av/fc2/uncensored/cn/western/actresses/…；国产=/cn 欧美=/western 磁力专区）
         return [
             {"type_id": "av",         "type_name": "AV 档案"},
             {"type_id": "fc2",        "type_name": "FC2 档案"},
             {"type_id": "uncensored", "type_name": "无码档案"},
+            {"type_id": "cn",         "type_name": "国产"},
+            {"type_id": "western",    "type_name": "欧美"},
             {"type_id": "actress",    "type_name": "女优"},
             {"type_id": "newface",    "type_name": "新人"},
             {"type_id": "maker",      "type_name": "厂商"},
@@ -2114,6 +2242,11 @@ class Spider:
                  {"n": "可播+有磁力", "v": "both"},
              ]},
         ]
+        # 无筛选板块补空组：客户端 filters[type_id] 若取 undefined 会崩首页聚合
+        #（newface 1.5.0 起亦无 chip；western/cn 磁力专区网页同样无筛选）
+        filters["newface"] = []
+        filters["cn"] = []
+        filters["western"] = []
         return {"class": classes, "filters": filters}
 
     def homeVideoContent(self):
@@ -2487,6 +2620,70 @@ class Spider:
         return {"list": out, "page": page, "pagecount": 1,
                 "limit": len(out), "total": total}
 
+    def _magnet_board_list(self, cat, page):
+        """欧美/国产磁力专区目录：GET /v1/ui/m/{western|cn}?page=&limit=36
+        （网页 magnet-board 同源：l=36 固定，无筛选 chip，登录态）。
+        item：id/title/uri/hash/size_bytes/seeders/source[/tags]。
+        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；无封面（列表不带 preview_images）。"""
+        if cat not in ("western", "cn"):
+            return {"list": [], "page": page, "pagecount": 1,
+                    "limit": 0, "total": 0}
+        limit = 36  # 网页 magnet-board l=36
+        data = self._api_get("/v1/ui/m/%s" % cat,
+                             {"page": page, "limit": limit})
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            items = []
+        out = []
+        seen = set()
+        tag_names = {"zh_sub": "中字", "cracked": "去码", "ltx": "LTX",
+                     "uncensored": "无码", "4k": "4K", "fhd": "FHD",
+                     "hd": "HD", "vr": "VR"}
+        for m in items:
+            if not isinstance(m, dict):
+                continue
+            mid = _to_text(m.get("id") or "")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            title = _to_text(m.get("title") or "").strip()
+            if not title:
+                continue
+            remarks = []
+            size = _safe_int(m.get("size_bytes"), 0)
+            if size > 0:
+                if size >= 1024 ** 3:
+                    remarks.append("%.1fG" % (size / float(1024 ** 3)))
+                else:
+                    remarks.append("%.0fM" % (size / float(1024 ** 2)))
+            seeders = _safe_int(m.get("seeders"), 0)
+            if seeders > 0:
+                remarks.append("做种%d" % seeders)
+            tags = m.get("tags")
+            if isinstance(tags, (list, tuple)):
+                for tg in tags:
+                    key = _to_text(tg)
+                    remarks.append(tag_names.get(key, key))
+            source = _to_text(m.get("source") or "")
+            if source:
+                remarks.append(source)
+            out.append({
+                "vod_id": "mb:%s:%s" % (cat, mid),
+                "vod_name": title,
+                "vod_pic": "",
+                "vod_remarks": " ".join(remarks),
+                "type_name": title[:20],
+            })
+        total = _safe_int(data.get("total"), 0) if isinstance(data, dict) else 0
+        total = total or len(out)
+        pagecount = page + 1 if out else page
+        if total and limit:
+            pc = (total + limit - 1) // limit
+            if pc > pagecount:
+                pagecount = pc
+        return {"list": out, "page": page, "pagecount": pagecount,
+                "limit": len(out), "total": total}
+
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
         t = _to_text(tid)
         page = _safe_int(pg, 1)
@@ -2496,6 +2693,10 @@ class Spider:
         for src in (filter, extend):
             if isinstance(src, dict):
                 fs.update(src)
+
+        # 欧美/国产磁力专区（网页 /western /cn magnet-board，无筛选 chip）
+        if t in ("western", "cn"):
+            return self._magnet_board_list(t, page)
 
         # 发售日历
         if t == "calendar":
@@ -2986,6 +3187,103 @@ class Spider:
         }
         return {"list": [vod]}
 
+    def _magnet_board_detail(self, vid):
+        """磁力专区详情：mb:{western|cn}:{id} → GET /v1/ui/m/{cat}/{id}
+        （网页 magnet-detail 同源）。播放源：磁力（hash 重建）+ 115离线（若开）。"""
+        parts = vid.split(":", 2)
+        if len(parts) != 3 or parts[1] not in ("western", "cn") or not parts[2]:
+            return {"list": []}
+        cat, mid = parts[1], parts[2]
+        data = self._api_get("/v1/ui/m/%s/%s" % (cat, mid))
+        if not isinstance(data, dict) or not data:
+            return {"list": []}
+        title = _to_text(data.get("title") or "").strip() or vid
+        uri = _to_text(data.get("uri") or "")
+        h = _to_text(data.get("hash") or "")
+        if not h and uri.startswith("magnet:"):
+            m = re.search(r"btih:([0-9a-fA-F]{32,40})", uri)
+            if m:
+                h = m.group(1).lower()
+        size = _safe_int(data.get("size_bytes"), 0)
+        seeders = _safe_int(data.get("seeders"), 0)
+        leechers = _safe_int(data.get("leechers"), 0)
+        source = _to_text(data.get("source") or "")
+        source_url = _to_text(data.get("source_url") or "")
+        last_seen = _safe_int(data.get("last_seen_at"), 0)
+        files = data.get("files") if isinstance(data.get("files"), list) else []
+        tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+
+        info_lines = []
+        if size > 0:
+            if size >= 1024 ** 3:
+                info_lines.append("大小: %.1fGB" % (size / float(1024 ** 3)))
+            else:
+                info_lines.append("大小: %.0fMB" % (size / float(1024 ** 2)))
+        info_lines.append("做种/下载: %d/%d" % (seeders, leechers))
+        if source:
+            info_lines.append("来源: %s" % source)
+        if last_seen > 0:
+            info_lines.append("收录: %s" % time.strftime(
+                "%Y-%m-%d %H:%M", time.localtime(last_seen)))
+        if tags:
+            tag_names = {"zh_sub": "中字", "cracked": "去码", "ltx": "LTX",
+                         "uncensored": "无码", "4k": "4K", "fhd": "FHD",
+                         "hd": "HD", "vr": "VR"}
+            info_lines.append("标签: %s" % "、".join(
+                tag_names.get(_to_text(t), _to_text(t)) for t in tags))
+        if files:
+            names = []
+            for f in files[:8]:
+                if isinstance(f, dict):
+                    names.append(_to_text(f.get("path") or f.get("name") or ""))
+            names = [n for n in names if n]
+            if names:
+                info_lines.append("文件: %s" % "、".join(names))
+            if len(files) > 8:
+                info_lines.append("…共%d个文件" % len(files))
+        if source_url:
+            info_lines.append("源页: %s" % source_url)
+        if self.enable_offline_115:
+            info_lines.append("115离线：提交到115云端，完成后自动直连播放 (v%s)" % VERSION)
+
+        play_from = []
+        play_url = []
+        if h:
+            g = {"hash": h, "size": size, "size_bytes": size,
+                 "name": title, "tags": tags}
+            if self.enable_magnet:
+                play_from.append("磁力")
+                play_url.append("%s$%s" % (
+                    _sanitize_play(_magnet_label(g, 0)),
+                    _sanitize_play(_magnet_with_trackers(h))))
+            if self.enable_offline_115:
+                mag = "magnet:?xt=urn:btih:" + h
+                b64 = _off_id_encode(mag, title, _magnet_label(g, 0), "")
+                play_from.append("115离线")
+                play_url.append("%s$%s?t=%d" % (
+                    _sanitize_play(_offline_episode_label(g, 0)),
+                    OFF_PREFIX_115, int(time.time())))
+
+        vod = {
+            "vod_id": vid,
+            "vod_name": title,
+            "vod_pic": "",
+            "vod_content": "\n".join(info_lines),
+            "vod_blurb": " | ".join([b for b in (
+                source, ("%dB" % size) if size else "",
+                "做种%d" % seeders if seeders else "") if b]),
+            "vod_desc": "\n".join(info_lines),
+            "vod_year": "",
+            "vod_director": "",
+            "vod_actor": "",
+            "vod_genre": "磁力",
+            "vod_remarks": source or ("做种%d" % seeders if seeders else ""),
+            "vod_tag": "",
+            "vod_play_from": "$$$".join(play_from),
+            "vod_play_url": "$$$".join(play_url) if play_url else "",
+        }
+        return {"list": [vod]}
+
     # ---------- 详情 ----------
     def detailContent(self, ids):
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
@@ -2995,6 +3293,10 @@ class Spider:
         # 女优/厂商实体（ent:kind:id）→ 作品选集详情
         if vid.startswith("ent:"):
             return self._entity_detail(vid)
+
+        # 磁力专区条目（mb:western|cn:id）→ 网页 magnet-detail 同源
+        if vid.startswith("mb:"):
+            return self._magnet_board_detail(vid)
 
         work = self._get_work(vid)
         cache = self._vid_meta.get(vid) or {}
@@ -4882,7 +5184,8 @@ if __name__ == "__main__":
     hc = sp.homeContent()
     print("classes", [c.get("type_id") for c in (hc.get("class") or [])],
           "filters", list((hc.get("filters") or {}).keys()))
-    for tid in ("av", "uncensored", "fc2", "actress", "newface", "maker", "calendar"):
+    for tid in ("av", "uncensored", "fc2", "actress", "newface", "maker",
+                "calendar", "western", "cn"):
         try:
             r = sp.categoryContent(tid, "1", {}, {}) or {}
             lst = r.get("list") or []
@@ -4890,6 +5193,27 @@ if __name__ == "__main__":
                   "pagecount=%s" % r.get("pagecount"),
                   "sample=%s" % ((lst[0] or {}).get("vod_name", "")[:40] if lst else ""),
                   "id0=%s" % ((lst[0] or {}).get("vod_id", "") if lst else ""))
+            # 磁力专区：列表 → 详情 → 磁力播放结构
+            if tid in ("western", "cn") and lst:
+                vid = (lst[0] or {}).get("vod_id") or ""
+                if vid.startswith("mb:"):
+                    d = sp.detailContent([vid]) or {}
+                    vod = (d.get("list") or [{}])[0]
+                    froms = _to_text(vod.get("vod_play_from") or "").split("$$$")
+                    plays = _to_text(vod.get("vod_play_url") or "").split("$$$")
+                    print("  mb detail name=%s sources=%s" % (
+                        (vod.get("vod_name") or "")[:30],
+                        [f for f in froms if f]))
+                    for i, f in enumerate(froms):
+                        if f == "磁力" and i < len(plays) and plays[i]:
+                            mag = plays[i].split("#")[0].split("$", 1)[-1]
+                            pr = sp.playerContent("磁力", [mag])
+                            print("  mb play url=%s err=%s" % (
+                                (pr.get("url") or "")[:50], pr.get("msg") or ""))
+                            break
+                    # 分页第2页应仍有数据（total>>36）
+                    r2 = sp.categoryContent(tid, "2", {}, {}) or {}
+                    print("  %s page2 n=%d" % (tid, len(r2.get("list") or [])))
         except Exception as e:
             print(tid, "ERR", type(e).__name__, str(e)[:80])
     # maker 板块筛选（对齐网页 seg-tabs）
