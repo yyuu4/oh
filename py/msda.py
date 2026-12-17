@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.2 针对新人/发售日历大 JSON 的 OK 闪退：evaluateJavascript 改为 8K 分块读取，规避原生大回调；域名探测遇 403/HTML 不再无效等待 WebView；挑战后复用 WebView UA + cf_clearance，后续分类优先走原生 OkHttp。
 # v1.7.1 WebView 回退覆盖全部请求后端（含 OkHttpUtil 初始化失败后的 requests），并接入 POW/登录/域名探测；诊断错误以 W: 前缀置于标题最前，标题/备注均优先显示错误，避免关键异常被省略。
 # v1.7.0 Cloudflare 实机回退：原生 OkHttp 返回 403/HTML 时，使用 Android 系统 WebView 执行 JS 挑战，再在同源页面内 fetch 目标 API；通过 Chaquopy dynamic_proxy 实现主线程 Runnable 与 ValueCallback，CookieManager 同步登录/POW/CF Cookie，无新增依赖。仅元数据请求启用，播放链路不变。
 # v1.6.3 OK 实机诊断：请求彻底失败且列表为空时显示诊断卡片，包含精简异常/HTTP 状态和接口路径；按线程记录，正常有数据时不改变首页，不输出账号、密码或 Cookie。
@@ -1267,6 +1268,7 @@ class Spider:
         self._auth_block_until = 0.0
         self._diag_local = threading.local()
         self._webview_lock = threading.Lock()
+        self._webview_ua = ""
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1481,7 +1483,7 @@ class Spider:
 
     # ---------- FANZA API ----------
     def _android_request(self, method, url, params=None, headers=None,
-                         timeout=None, json_body=None):
+                         timeout=None, json_body=None, allow_webview=True):
         if self._android_okhttp is None:
             return None
         response = None
@@ -1530,6 +1532,8 @@ class Spider:
             client = client_builder.build()
             response = client.newCall(request_builder.build()).execute()
             result = _AndroidResponse(response)
+            if not allow_webview:
+                return result
             return self._webview_if_challenge(
                 method, url, result, params=params, headers=headers,
                 timeout=timeout, json_body=json_body)
@@ -1595,7 +1599,8 @@ class Spider:
             done = threading.Event()
             deadline = time.time() + max(15.0, float(timeout or self.timeout) + 8.0)
             state = {"view": None, "cookie_manager": None, "result": None,
-                     "error": "", "cookies": "", "tasks": []}
+                     "error": "", "cookies": "", "tasks": [],
+                     "result_offset": 0, "result_chunks": []}
 
             def finish(error=""):
                 if done.is_set():
@@ -1658,6 +1663,8 @@ class Spider:
                 if view is None:
                     finish("WebView was destroyed")
                     return
+                state["result_offset"] = 0
+                state["result_chunks"] = []
                 view.evaluateJavascript(fetch_script, None)
                 post(poll_result, 400)
 
@@ -1671,22 +1678,45 @@ class Spider:
                 if view is None:
                     finish("WebView was destroyed")
                     return
+                # evaluateJavascript 经 JNI/Binder 回调；整段回传新人/日历的
+                # 大 JSON 存在原生回调崩溃风险。每块最多 8192 个 JS UTF-16
+                # 单元且不拆 emoji 代理对，全部转义时也保持在小回调范围内。
+                offset = state["result_offset"]
+                script = (
+                    "(function(){var r=window.msdaResult;"
+                    "if(r===null||r===undefined)return null;"
+                    "var e=Math.min(r.length,%d);"
+                    "if(e<r.length&&e>%d&&r.charCodeAt(e-1)>=0xD800"
+                    "&&r.charCodeAt(e-1)<=0xDBFF)e--;"
+                    "return {text:r.slice(%d,e),next:e,done:e>=r.length};})()"
+                    % (offset + 8192, offset, offset)
+                )
                 callback = JsCallback(on_result)
                 state["tasks"].append(callback)
-                view.evaluateJavascript("window.msdaResult || null", callback)
+                view.evaluateJavascript(script, callback)
 
             def on_result(raw):
                 if done.is_set():
                     return
                 if raw is None or _to_text(raw) in ("", "null"):
+                    if state["result_offset"]:
+                        state["result_offset"] = 0
+                        state["result_chunks"] = []
                     post(poll_result, 350)
                     return
-                decoded = json.loads(str(raw))
-                if decoded is None:
+                part = json.loads(str(raw))
+                if part is None:
                     post(poll_result, 350)
                     return
-                payload = (json.loads(decoded) if isinstance(decoded, str)
-                           else decoded)
+                if not isinstance(part, dict) or not isinstance(
+                        part.get("text"), str):
+                    raise ValueError("bad WebView response chunk")
+                state["result_chunks"].append(part["text"])
+                state["result_offset"] = int(part.get("next"))
+                if not part.get("done"):
+                    post(poll_result)
+                    return
+                payload = json.loads("".join(state["result_chunks"]))
                 if not isinstance(payload, dict):
                     raise ValueError("bad WebView response")
                 if payload.get("error"):
@@ -1712,6 +1742,7 @@ class Spider:
                 settings.setDomStorageEnabled(True)
                 settings.setLoadsImagesAutomatically(False)
                 settings.setBlockNetworkImage(True)
+                self._webview_ua = _to_text(settings.getUserAgentString())
                 manager = cookie_manager_class.getInstance()
                 state["cookie_manager"] = manager
                 manager.setAcceptCookie(True)
@@ -1772,7 +1803,12 @@ class Spider:
         """有 TLS 指纹用 Chrome 头；无指纹用 okhttp 头（Chrome UA 会 403）。"""
         if self._has_impersonate():
             return dict(LIST_HEADERS)
-        return dict(LIST_HEADERS_PLAIN)
+        headers = dict(LIST_HEADERS_PLAIN)
+        # cf_clearance 与 UA 绑定；挑战成功后用同一 UA 走原生 OkHttp，
+        # 避免首页之后每个分类都重新创建 WebView、固定等待并回传大 JSON。
+        if "cf_clearance=" in _to_text(self.cookie) and self._webview_ua:
+            headers["User-Agent"] = self._webview_ua
+        return headers
 
     def _pow_refresh(self):
         """428 POW_REQUIRED：GET /v1/ui/tick/a → SHA256(salt:nonce) 前 bits 位为 0
@@ -2140,12 +2176,12 @@ class Spider:
         try:
             if self._android_okhttp is not None:
                 r = self._android_request(
-                    "GET", base + "/", timeout=min(8, self.timeout))
+                    "GET", base + "/", timeout=min(8, self.timeout),
+                    allow_webview=False)
             else:
                 r = self.s.get(base + "/", timeout=min(8, self.timeout),
                                verify=self.verify, allow_redirects=True)
-            r = self._webview_if_challenge(
-                "GET", base + "/", r, timeout=min(8, self.timeout))
+            # 探测只判断连通性：403/HTML 同样证明域名存活，无需执行挑战。
             code = _safe_int(getattr(r, "status_code", 0), 0)
             return 0 < code < 500
         except Exception:
