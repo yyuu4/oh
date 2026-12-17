@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.2"
+VERSION = "1.7.3"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.3 电视/32 位优化：首页取消女优下拉预取（进分类后用当页数据生成）；详情预告探测延后到播放；新人本地 36 条分页；封面限 4 并发、480px、RGB_565、32 条内存缓存，缓存命中不排队；分类 Python 异常转诊断卡，避免穿透 Java 边界。
 # v1.7.2 针对新人/发售日历大 JSON 的 OK 闪退：evaluateJavascript 改为 8K 分块读取，规避原生大回调；域名探测遇 403/HTML 不再无效等待 WebView；挑战后复用 WebView UA + cf_clearance，后续分类优先走原生 OkHttp。
 # v1.7.1 WebView 回退覆盖全部请求后端（含 OkHttpUtil 初始化失败后的 requests），并接入 POW/登录/域名探测；诊断错误以 W: 前缀置于标题最前，标题/备注均优先显示错误，避免关键异常被省略。
 # v1.7.0 Cloudflare 实机回退：原生 OkHttp 返回 403/HTML 时，使用 Android 系统 WebView 执行 JS 挑战，再在同源页面内 fetch 目标 API；通过 Chaquopy dynamic_proxy 实现主线程 Runnable 与 ValueCallback，CookieManager 同步登录/POW/CF Cookie，无新增依赖。仅元数据请求启用，播放链路不变。
@@ -688,12 +689,12 @@ def _set_cookie_text(set_cookie):
     return "; ".join(str(v).split(";")[0].strip() for v in set_cookie if str(v).split(";")[0].strip())
 
 
-def _shrink_pic(data, mime, max_w=720):
+def _shrink_pic(data, mime, max_w=480):
     """大封面降采样后再缓存/交付（Android 原生优先，Pillow 兜底）。
 
     实测 DMM pl.jpg 约 2184×1464 / ~1MB，盒子一屏十几张解码即白图。
-    Android（Chaquopy）用 BitmapFactory inSampleSize（2 的幂）；
-    非 Android（Linux 自检/服务端）用 Pillow 缩到 ≤720px JPEG q82。
+    Android 用 inSampleSize + RGB_565，非 Android 用 Pillow 缩到 ≤480px；
+    480px 足够电视海报/详情封面，可显著降低 32 位进程内存峰值。
     两边都失败则原样返回（不因降采样拖垮出图）。
     """
     if not data or not mime.startswith(("image/jpeg", "image/png",
@@ -713,13 +714,27 @@ def _shrink_pic(data, mime, max_w=720):
             sample *= 2
         opts = BitmapFactory.Options()
         opts.inSampleSize = sample
+        try:
+            # 海报不需要 Alpha；RGB_565 比默认 ARGB_8888 少一半位图内存。
+            opts.inPreferredConfig = Bitmap.Config.RGB_565
+        except Exception:
+            pass
         bmp = BitmapFactory.decodeByteArray(data, 0, len(data), opts)
         if bmp is None:
             return data, mime
         bos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos)
-        bmp.recycle()
-        raw_out = bos.toByteArray()
+        try:
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos)
+            raw_out = bos.toByteArray()
+        finally:
+            try:
+                bmp.recycle()
+            except Exception:
+                pass
+            try:
+                bos.close()
+            except Exception:
+                pass
         try:
             out = bytes(raw_out)
         except Exception:
@@ -1038,6 +1053,9 @@ _PIC_SRV_LOCK = threading.Lock()
 _PIC_AUTO_PROXY_PORTS = (7897, 7890, 10809, 10808, 1080)
 _PIC_AUTO_PROXY = {"active": "", "retry_after": 0.0}
 _PIC_PROXY_LOCK = threading.Lock()
+# ThreadingHTTPServer 会按图片数创建线程；最多 4 个下载/解码任务，
+# 防止 36～87 张封面同时占用原始字节、Java 位图和 Python 缓冲区。
+_PIC_FETCH_SLOTS = threading.BoundedSemaphore(4)
 
 
 def _pic_host(url):
@@ -1303,7 +1321,6 @@ class Spider:
         self._search_cache = {}   # "kw|class|page" -> (ts, list, total)
         self._search_last = 0.0
         self._search_block_until = 0.0
-        self._cache_filters = {}
         self._host_locked = False
         self._probed = False
         self._off_last = ""
@@ -1457,7 +1474,6 @@ class Spider:
         self._off_pp_base = None
         self._off_verified = {}
 
-        self._cache_filters = {}
         try:
             self._reap_pending_trash()
         except Exception:
@@ -2551,11 +2567,9 @@ class Spider:
                  {"n": "FC2", "v": "fc2"},
              ]},
         ] + self._entity_filter_groups("maker")
-        # 女优目录：网页仅 q 文本框（TVBox 筛选无输入控件）→ 参考 javbus
-        # _build_star_filters，用目录首页热门女优下拉近似；选中即出该女优海报墙
-        # + 实体页三组：筛选/板块/名义（对齐网页 entity-filters；名义静态仅「全部名义」）
-        filters["actress"] = self._build_actress_star_filters() + \
-            self._entity_filter_groups("actress")
+        # 女优下拉不在首页预取 50 人；进入女优分类后用当页目录动态补齐，
+        # 首页因此少一次完整 API/WebView 往返。实体页三组仍静态注册。
+        filters["actress"] = self._entity_filter_groups("actress")
         # 发售日历：日期带 = 今日±15 连续 31 天（对齐网页 cal-strip）；
         # 筛选 = 全部/可播/有磁力/可播+有磁力（对齐网页 filter-chip 可叠加）
         today = _today()
@@ -2697,39 +2711,25 @@ class Spider:
                 "limit": len(out), "total": total}
 
     # ---------- 女优 / 厂商目录 ----------
-    def _build_actress_star_filters(self):
-        """参考 javbus._build_star_filters：目录首页热门女优 → star 下拉。
-        网页女优页仅 q 文本框（TVBox 筛选无输入控件），用下拉近似；
-        选中后 categoryContent 直接出该女优海报墙。结果缓存 300s。"""
-        cache_key = "star:actress"
-        hit = self._cache_filters.get(cache_key)
-        if hit and time.time() - hit[0] < 300:
-            return hit[1]
+    def _build_actress_star_filters(self, items):
+        """用已进入的女优目录当页数据生成 star 下拉，不另发目录请求。"""
         values = [{"n": "全部", "v": ""}]
-        try:
-            data = self._api_get("/v1/ui/t/actress",
-                                 {"limit": STAR_FILTER_LIMIT, "offset": 0})
-            items = data.get("items") if isinstance(data, dict) else None
-            for it in items or []:
-                if not isinstance(it, dict):
-                    continue
-                eid = it.get("id")
-                if eid in (None, ""):
-                    continue
-                name = _to_text(it.get("name_ja") or it.get("name_en")
-                                or it.get("name_kana") or "")
-                if not name:
-                    name = "#%s" % eid
-                values.append({"n": name, "v": _to_text(eid)})
-                if len(values) > STAR_FILTER_LIMIT:
-                    break
-        except Exception:
-            pass
-        out = []
-        if len(values) > 1:
-            out = [{"key": "star", "name": "女优", "init": "", "value": values}]
-        self._cache_filters[cache_key] = (time.time(), out)
-        return out
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            eid = it.get("id")
+            if eid in (None, ""):
+                continue
+            name = _to_text(it.get("name_ja") or it.get("name_en")
+                            or it.get("name_kana") or "")
+            if not name:
+                name = "#%s" % eid
+            values.append({"n": name, "v": _to_text(eid)})
+            if len(values) > STAR_FILTER_LIMIT:
+                break
+        if len(values) <= 1:
+            return []
+        return [{"key": "star", "name": "女优", "init": "", "value": values}]
 
     def _entity_filter_groups(self, kind, meta=None):
         """网页实体页筛选组（entity-filters）：
@@ -2827,8 +2827,13 @@ class Spider:
             pc = (total + limit - 1) // limit
             if pc > pagecount:
                 pagecount = pc
-        return {"list": out, "page": page, "pagecount": pagecount,
-                "limit": len(out), "total": total or len(out)}
+        result = {"list": out, "page": page, "pagecount": pagecount,
+                  "limit": len(out), "total": total or len(out)}
+        if kind == "actress":
+            result["filters"] = {"actress": (
+                self._build_actress_star_filters(items)
+                + self._entity_filter_groups("actress"))}
+        return result
 
     def _entity_works_posters(self, kind, eid, page, fs=None):
         """实体作品海报墙：GET /v1/ui/t/{kind}/{id}/s → 作品网格卡片。
@@ -2898,11 +2903,18 @@ class Spider:
         """新人目录：GET /v1/ui/t/newface（网页 newface-section 同源，登录态）。
         items 含 actress_id → vod_id=ent:actress:{id} folder → 作品海报墙；
         无 actress_id 但有 debut_work_id → 出道作品详情条目（网页 modal 同源）。
-        limit/offset 实测不生效（全量 ~88 人一次返回）→ 恒单页，page>1 返回空防重复。"""
-        data = self._api_get("/v1/ui/t/newface")
-        items = data.get("items") if isinstance(data, dict) else None
-        if not isinstance(items, list):
-            items = []
+        limit/offset 实测不生效（全量 ~88 人一次返回）→ 本地 36 条分页。"""
+        now = time.time()
+        hit = getattr(self, "_newface_cache", None)
+        if hit and now - hit[0] < 300:
+            items = hit[1]
+        else:
+            data = self._api_get("/v1/ui/t/newface")
+            items = data.get("items") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                items = []
+            if items:
+                self._newface_cache = (now, items)
         out = []
         for it in items:
             if not isinstance(it, dict):
@@ -2941,13 +2953,15 @@ class Spider:
                     "vod_pic": pic,
                     "vod_remarks": " ".join(remarks),
                 })
-        total = _safe_int(data.get("total"), 0) if isinstance(data, dict) else 0
-        total = total or len(out)
-        if page > 1:
-            return {"list": [], "page": page, "pagecount": 1,
-                    "limit": 0, "total": total}
-        return {"list": out, "page": page, "pagecount": 1,
-                "limit": len(out), "total": total}
+        # 上游 limit/offset 无效，但客户端不能一次渲染 87 张高分辨率头像。
+        # 本地 36 条分页，降低 32 位 OK 的首屏列表与图片解码峰值。
+        total = len(out)
+        limit = 36
+        pagecount = max(1, (total + limit - 1) // limit)
+        start = (page - 1) * limit
+        chunk = out[start:start + limit]
+        return {"list": chunk, "page": page, "pagecount": pagecount,
+                "limit": len(chunk), "total": total}
 
     def _magnet_board_list(self, cat, page):
         """欧美/国产磁力专区目录：GET /v1/ui/m/{western|cn}?page=&limit=36
@@ -3014,7 +3028,15 @@ class Spider:
                 "limit": len(out), "total": total}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
-        result = self._category_content(tid, pg, filter, extend)
+        try:
+            result = self._category_content(tid, pg, filter, extend)
+        except Exception as e:
+            # 不再让 Python 异常穿过 Chaquopy/Java 边界直接带出 OK；
+            # 以诊断卡显示真实异常，便于区分数据问题与原生渲染崩溃。
+            self._diag_local.error = ("category=%s %s: %s" % (
+                _to_text(tid), type(e).__name__, _to_text(e)))[:500]
+            result = {"list": [], "page": 1, "pagecount": 1,
+                      "limit": 0, "total": 0}
         return self._home_diagnostic(result, _to_text(tid) or "分类")
 
     def _category_content(self, tid, pg=1, filter=None, extend=None):
@@ -3752,12 +3774,9 @@ class Spider:
         play_from = []
         play_url = []
 
-        # 预览（伪链，playerContent 探测）：DMM 候选或 work 自带样片
-        sample_mv = _to_text(work.get("sample_movie_url") or "")
-        sample_hls = _to_text(work.get("sample_hls_url") or "")
-        has_sample = bool(sample_mv.startswith(("http://", "https://"))
-                          or sample_hls.startswith(("http://", "https://")))
-        if number and (self._dmm_candidates(number) or has_sample):
+        # 预览与在线一样先挂伪链：是否存在、候选是否失效延后到点击播放时
+        # 探测。详情页不再为预览额外等待一次站点 API/WebView 往返。
+        if number:
             play_from.append("预览")
             play_url.append("预览$%s" % _sanitize_play(PREVIEW_PREFIX + number))
 
@@ -5299,6 +5318,16 @@ class Spider:
         return [404, "text/plain", b"Not Found", {}]
 
     def _fetch_pic(self, url, max_raw=0):
+        # 内存命中不排队，避免少量慢图床挡住已缓存封面的立即交付。
+        cache = getattr(self, "_pic_cache", None)
+        if isinstance(cache, dict):
+            hit = cache.get(url.split("?", 1)[0])
+            if hit and time.time() - hit[0] <= 1800:
+                return hit[1], hit[2]
+        with _PIC_FETCH_SLOTS:
+            return self._fetch_pic_download(url, max_raw=max_raw)
+
+    def _fetch_pic_download(self, url, max_raw=0):
         """下载、解码并降采样封面；直连失败自动回退到可用 HTTP 代理。"""
         if not url.startswith(("http://", "https://")) \
                 or (self.s is None and not requests):
@@ -5314,7 +5343,7 @@ class Spider:
             del cache[ckey]
             cache[ckey] = hit
             return hit[1], hit[2]
-        dkey = hashlib.md5((ckey + "|v3").encode("utf-8")).hexdigest()
+        dkey = hashlib.md5((ckey + "|v4").encode("utf-8")).hexdigest()
         dpath = os.path.join(PIC_DISK_DIR, dkey)
         try:
             if os.path.isfile(dpath):
@@ -5400,7 +5429,7 @@ class Spider:
         if body:
             body, mime = _shrink_pic(body, mime)
             cache[ckey] = (now, body, mime)
-            while len(cache) > 64:
+            while len(cache) > 32:
                 cache.pop(next(iter(cache)), None)
             try:
                 if not os.path.isdir(PIC_DISK_DIR):
