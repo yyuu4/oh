@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.4"
+VERSION = "1.7.5"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.5 海报兼容与耗时修复：OK/Chaquopy 优先用宿主原生 OkHttp 下载二进制封面，无 requests/curl_cffi 时还有 urllib 兜底；显式代理失败后不再扫描 5 个本机代理端口，所有兜底延续显式代理，避免自动直连。
 # v1.7.4 修复国产/欧美 115 离线漏拼磁力参数，磁力 hash 统一从 hash/uri 提取有效 btih；WebView 先载同源轻量根页再 fetch，只有仍遇挑战才加载目标 URL，减少新人/日历大响应重复渲染。
 # v1.7.3 电视/32 位优化：首页取消女优下拉预取（进分类后用当页数据生成）；详情预告探测延后到播放；新人本地 36 条分页；封面限 4 并发、480px、RGB_565、32 条内存缓存，缓存命中不排队；分类 Python 异常转诊断卡，避免穿透 Java 边界。
 # v1.7.2 针对新人/发售日历大 JSON 的 OK 闪退：evaluateJavascript 改为 8K 分块读取，规避原生大回调；域名探测遇 403/HTML 不再无效等待 WebView；挑战后复用 WebView UA + cf_clearance，后续分类优先走原生 OkHttp。
@@ -1212,15 +1213,15 @@ def _pic_local_url(url):
 
 
 def _pic_proxy_candidates(configured=""):
-    """显式代理 + 已验证线路优先；仅在冷却外追加常见本机代理候选。"""
+    """显式代理只走该线路；未配置时才在实际失败图片上探测本机代理。"""
+    explicit = _norm_proxy(configured) if configured else ""
+    if explicit:
+        return [explicit], False
     with _PIC_PROXY_LOCK:
         active = _PIC_AUTO_PROXY.get("active") or ""
         allow_auto = time.time() >= float(
             _PIC_AUTO_PROXY.get("retry_after") or 0)
-    out = []
-    for proxy in ([_norm_proxy(configured)] if configured else []) + [active]:
-        if proxy and proxy not in out:
-            out.append(proxy)
+    out = [active] if active else []
     if allow_auto:
         for port in _PIC_AUTO_PROXY_PORTS:
             proxy = "http://127.0.0.1:%d" % port
@@ -5330,6 +5331,49 @@ class Spider:
             }]
         return [404, "text/plain", b"Not Found", {}]
 
+    def _android_fetch_pic(self, url, headers, img_t):
+        """OK 影视无 Python HTTP 依赖时，用宿主 OkHttp 读取二进制封面。"""
+        if self._android_okhttp is None or jclass is None:
+            return b"", ""
+        response = None
+        try:
+            request_builder = jclass("okhttp3.Request$Builder")().url(url).get()
+            for key, value in (headers or {}).items():
+                request_builder.header(str(key), str(value))
+            unit = jclass("java.util.concurrent.TimeUnit").MILLISECONDS
+            builder = self._android_okhttp.newBuilder()
+            builder.connectTimeout(max(1, int(img_t[0] * 1000)), unit)
+            builder.readTimeout(max(1, int(img_t[1] * 1000)), unit)
+            builder.writeTimeout(max(1, int(img_t[0] * 1000)), unit)
+            proxy = urlsplit(_norm_proxy(self.proxy)) if self.proxy else None
+            if proxy is not None and proxy.hostname:
+                proxy_type = jclass("java.net.Proxy$Type").HTTP
+                address = jclass("java.net.InetSocketAddress")(
+                    proxy.hostname, proxy.port or (
+                        443 if proxy.scheme == "https" else 80))
+                builder.proxy(jclass("java.net.Proxy")(proxy_type, address))
+            response = builder.build().newCall(
+                request_builder.build()).execute()
+            if response.code() != 200:
+                return b"", ""
+            body = response.body()
+            if body is None:
+                return b"", ""
+            data = body.bytes()
+            try:
+                raw = bytes(data)
+            except Exception:
+                raw = bytes(bytearray(data))
+            return raw, _to_text(response.header("Content-Type") or "")
+        except Exception:
+            return b"", ""
+        finally:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+
     def _fetch_pic(self, url, max_raw=0):
         # 内存命中不排队，避免少量慢图床挡住已缓存封面的立即交付。
         cache = getattr(self, "_pic_cache", None)
@@ -5342,8 +5386,7 @@ class Spider:
 
     def _fetch_pic_download(self, url, max_raw=0):
         """下载、解码并降采样封面；直连失败自动回退到可用 HTTP 代理。"""
-        if not url.startswith(("http://", "https://")) \
-                or (self.s is None and not requests):
+        if not url.startswith(("http://", "https://")):
             return b"", ""
         cache = getattr(self, "_pic_cache", None)
         if not isinstance(cache, dict):
@@ -5380,15 +5423,37 @@ class Spider:
         # 连接快速失败、读取给慢图床留时间；两条线路独立，不再重复整页等待。
         img_t = (4.0, 12.0)
         raw, ctype = b"", ""
-        if not _pic_is_dead(url):
+        explicit_in_primary = False
+        if self._android_okhttp is not None:
+            raw, ctype = self._android_fetch_pic(url, headers, img_t)
+        if not raw and not _pic_is_dead(url):
             r = None
             try:
                 if self.s is not None:
+                    explicit_in_primary = bool(
+                        self.proxy and not self._has_impersonate())
                     r = self.s.get(url, headers=headers, timeout=img_t,
                                    verify=self.verify)
                 elif requests is not None:
+                    explicit_in_primary = bool(self.proxy)
+                    proxies = ({"http": self.proxy, "https": self.proxy}
+                               if self.proxy else None)
                     r = requests.get(url, headers=headers, timeout=img_t,
-                                     verify=self.verify)
+                                     verify=self.verify, proxies=proxies)
+                else:
+                    # 无 OkHttp/requests/curl_cffi 时仍可取图；显式代理由
+                    # ProxyHandler 强制执行，不在失败后自动切换直连。
+                    explicit_in_primary = bool(self.proxy)
+                    import urllib.request
+                    proxy_map = ({"http": self.proxy, "https": self.proxy}
+                                 if self.proxy else {})
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler(proxy_map))
+                    req = urllib.request.Request(url, headers=headers)
+                    with opener.open(req, timeout=img_t[1]) as ur:
+                        if ur.getcode() == 200:
+                            raw = ur.read()
+                            ctype = _to_text(ur.headers.get("Content-Type") or "")
             except Exception:
                 # curl_cffi 与 requests 的 TLS/重定向实现不同，可换一次后端；
                 # 显式代理必须延续到 fallback，不能在异常后偷偷变回直连。
@@ -5410,6 +5475,11 @@ class Spider:
         if not raw and (requests or creq):
             candidates, auto_tried = _pic_proxy_candidates(
                 self.proxy or self.pic_proxy)
+            if explicit_in_primary:
+                # requests/urllib 主请求已经走过显式代理，失败后不再用同一
+                # 后端、同一代理立即重复等待一轮连接/读取超时。
+                candidates = [p for p in candidates
+                              if _norm_proxy(p) != _norm_proxy(self.proxy)]
             for proxy in candidates:
                 r = None
                 try:
