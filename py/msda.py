@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.6.3"
+VERSION = "1.7.0"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.0 Cloudflare 实机回退：原生 OkHttp 返回 403/HTML 时，使用 Android 系统 WebView 执行 JS 挑战，再在同源页面内 fetch 目标 API；通过 Chaquopy dynamic_proxy 实现主线程 Runnable 与 ValueCallback，CookieManager 同步登录/POW/CF Cookie，无新增依赖。仅元数据请求启用，播放链路不变。
 # v1.6.3 OK 实机诊断：请求彻底失败且列表为空时显示诊断卡片，包含精简异常/HTTP 状态和接口路径；按线程记录，正常有数据时不改变首页，不输出账号、密码或 Cookie。
 # v1.6.2 首页空白修复：通过 java.jclass 调用 OK 影视内置 OkHttpUtil.defaultClient()，统一接管元数据 GET、域名探测、POW 与登录续期；支持查询参数、JSON POST、Cookie、超时及 HTTP 代理，无新增依赖；默认代理 http://192.168.1.8:7144，ext.proxy 仍可覆盖。
 # v1.6.1 分类改名与顺序对齐网页：「欧美磁链」→「欧美」、「国产磁链」→「国产」；无码档案之后为 国产 → 欧美（navref /cn 先于 /western）；homeContent 给 newface/cn/western 补空 filters 组，防客户端 filters[type_id] 取 undefined 崩首页聚合（OK影视实测 1.6.0 首页各分类空白）。
@@ -44,7 +45,8 @@ import html as html_mod
 import base64
 import hashlib
 import warnings
-from urllib.parse import quote, unquote, urljoin, urlsplit
+from urllib.parse import (quote, unquote, urljoin, urlsplit, urlunsplit,
+                          urlencode, parse_qsl)
 
 try:
     import requests
@@ -57,9 +59,10 @@ except ImportError:
     creq = None
 
 try:
-    from java import jclass
+    from java import jclass, dynamic_proxy
 except ImportError:
     jclass = None
+    dynamic_proxy = None
 
 try:
     from urllib3.exceptions import InsecureRequestWarning
@@ -377,6 +380,22 @@ class _AndroidResponse:
         body = response.body()
         text = body.string() if body is not None else ""
         self.text = str(text) if text is not None else ""
+
+    def json(self):
+        return json.loads(self.text)
+
+
+class _WebViewResponse:
+    def __init__(self, payload, cookie_header=""):
+        self.status_code = int(payload.get("status") or 0)
+        self.text = str(payload.get("text") or "")
+        self.headers = {
+            "Content-Type": _to_text(payload.get("contentType")),
+            "Set-Cookie": _to_text(cookie_header),
+        }
+        pairs = [part.strip() for part in _to_text(cookie_header).split(";")
+                 if "=" in part]
+        self.cookies = _AndroidCookies(pairs)
 
     def json(self):
         return json.loads(self.text)
@@ -1246,6 +1265,7 @@ class Spider:
         self._auth_lock = threading.Lock()
         self._auth_block_until = 0.0
         self._diag_local = threading.local()
+        self._webview_lock = threading.Lock()
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1508,10 +1528,222 @@ class Spider:
                     proxy_type, address))
             client = client_builder.build()
             response = client.newCall(request_builder.build()).execute()
-            return _AndroidResponse(response)
+            result = _AndroidResponse(response)
+            ctype = _to_text(result.headers.get("Content-Type")).lower()
+            if result.status_code == 403 or ctype.startswith("text/html"):
+                try:
+                    web_result = self._webview_request(
+                        method, url, params=params, headers=headers,
+                        timeout=timeout, json_body=json_body)
+                    if web_result is not None:
+                        return web_result
+                except Exception as e:
+                    self._diag_local.webview_error = (
+                        _to_text(e) or type(e).__name__)
+            return result
         finally:
             if response is not None:
                 response.close()
+
+    def _webview_request(self, method, url, params=None, headers=None,
+                         timeout=None, json_body=None):
+        if jclass is None or dynamic_proxy is None:
+            raise RuntimeError("WebView unavailable")
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("invalid WebView url")
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        for key, value in (params or {}).items():
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for item in values:
+                if item is not None:
+                    query.append((str(key), str(item)))
+        full_url = urlunsplit((parts.scheme, parts.netloc, parts.path,
+                               urlencode(query), parts.fragment))
+        origin = urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+        try:
+            app = jclass("android.app.ActivityThread").currentApplication()
+        except Exception:
+            app = None
+        if app is None:
+            try:
+                app = jclass("android.app.AppGlobals").getInitialApplication()
+            except Exception:
+                app = None
+        if app is None:
+            raise RuntimeError("WebView no application context")
+        handler = jclass("android.os.Handler")(
+            jclass("android.os.Looper").getMainLooper())
+        runnable_interface = jclass("java.lang.Runnable")
+        callback_interface = jclass("android.webkit.ValueCallback")
+        webview_class = jclass("android.webkit.WebView")
+        cookie_manager_class = jclass("android.webkit.CookieManager")
+        forbidden = {"user-agent", "cookie", "origin", "referer", "host",
+                     "connection", "content-length", "accept-encoding"}
+        js_headers = {str(key): str(value) for key, value in (headers or {}).items()
+                      if str(key).lower() not in forbidden}
+        options = {"method": method, "headers": js_headers,
+                   "credentials": "include", "cache": "no-store",
+                   "redirect": "follow"}
+        if method == "POST":
+            options["body"] = (json.dumps(json_body, ensure_ascii=False,
+                                          separators=(",", ":"))
+                               if json_body is not None else "")
+        fetch_script = (
+            "(function(){window.msdaResult=null;fetch("
+            + json.dumps(full_url, ensure_ascii=False) + ","
+            + json.dumps(options, ensure_ascii=False) + ").then(function(r){"
+            + "return r.text().then(function(t){window.msdaResult=JSON.stringify("
+            + "{status:r.status,contentType:r.headers.get('content-type')||'',text:t}"
+            + ");});}).catch(function(e){window.msdaResult=JSON.stringify("
+            + "{error:String(e)});});return 'started';})()"
+        )
+
+        with self._webview_lock:
+            done = threading.Event()
+            deadline = time.time() + max(15.0, float(timeout or self.timeout) + 8.0)
+            state = {"view": None, "cookie_manager": None, "result": None,
+                     "error": "", "cookies": "", "tasks": []}
+
+            def finish(error=""):
+                if done.is_set():
+                    return
+                state["error"] = _to_text(error)
+                view = state.get("view")
+                state["view"] = None
+                if view is not None:
+                    try:
+                        view.stopLoading()
+                        view.destroy()
+                    except Exception:
+                        pass
+                done.set()
+
+            class UiTask(dynamic_proxy(runnable_interface)):
+                def __init__(self, fn):
+                    super().__init__()
+                    self.fn = fn
+
+                def run(self):
+                    try:
+                        self.fn()
+                    except Exception as e:
+                        finish(_to_text(e) or type(e).__name__)
+
+            class JsCallback(dynamic_proxy(callback_interface)):
+                def __init__(self, fn):
+                    super().__init__()
+                    self.fn = fn
+
+                def onReceiveValue(self, value):
+                    try:
+                        self.fn(value)
+                    except Exception as e:
+                        finish(_to_text(e) or type(e).__name__)
+
+            def post(fn, delay=0):
+                task = UiTask(fn)
+                state["tasks"].append(task)
+                if delay:
+                    handler.postDelayed(task, int(delay))
+                else:
+                    handler.post(task)
+
+            def capture_cookies():
+                try:
+                    manager = state.get("cookie_manager")
+                    return _to_text(manager.getCookie(origin)) if manager else ""
+                except Exception:
+                    return ""
+
+            def start_fetch():
+                if done.is_set():
+                    return
+                if time.time() >= deadline:
+                    finish("WebView challenge timeout")
+                    return
+                view = state.get("view")
+                if view is None:
+                    finish("WebView was destroyed")
+                    return
+                view.evaluateJavascript(fetch_script, None)
+                post(poll_result, 400)
+
+            def poll_result():
+                if done.is_set():
+                    return
+                if time.time() >= deadline:
+                    finish("WebView challenge timeout")
+                    return
+                view = state.get("view")
+                if view is None:
+                    finish("WebView was destroyed")
+                    return
+                callback = JsCallback(on_result)
+                state["tasks"].append(callback)
+                view.evaluateJavascript("window.msdaResult || null", callback)
+
+            def on_result(raw):
+                if done.is_set():
+                    return
+                if raw is None or _to_text(raw) in ("", "null"):
+                    post(poll_result, 350)
+                    return
+                decoded = json.loads(str(raw))
+                if decoded is None:
+                    post(poll_result, 350)
+                    return
+                payload = (json.loads(decoded) if isinstance(decoded, str)
+                           else decoded)
+                if not isinstance(payload, dict):
+                    raise ValueError("bad WebView response")
+                if payload.get("error"):
+                    finish("WebView JS: " + _to_text(payload.get("error")))
+                    return
+                status = int(payload.get("status") or 0)
+                ctype = _to_text(payload.get("contentType")).lower()
+                if status == 403 or ctype.startswith("text/html"):
+                    if time.time() < deadline:
+                        post(start_fetch, 1800)
+                    else:
+                        finish("WebView still receives 403/HTML")
+                    return
+                state["result"] = payload
+                state["cookies"] = capture_cookies()
+                finish()
+
+            def start():
+                view = webview_class(app)
+                state["view"] = view
+                settings = view.getSettings()
+                settings.setJavaScriptEnabled(True)
+                settings.setDomStorageEnabled(True)
+                settings.setLoadsImagesAutomatically(False)
+                settings.setBlockNetworkImage(True)
+                manager = cookie_manager_class.getInstance()
+                state["cookie_manager"] = manager
+                manager.setAcceptCookie(True)
+                cookie_text = self._merge_auth_cookie(
+                    self.cookie, self._pow_cookie_full)
+                for pair in cookie_text.split(";"):
+                    if "=" in pair:
+                        manager.setCookie(origin, pair.strip() + "; path=/")
+                view.loadUrl(full_url)
+                post(start_fetch, 1500)
+
+            post(start)
+            if not done.wait(max(1.0, deadline - time.time() + 2.0)):
+                post(lambda: finish("WebView callback timeout"))
+                done.wait(2.0)
+            if state.get("error"):
+                raise RuntimeError(state["error"])
+            payload = state.get("result")
+            if not isinstance(payload, dict):
+                raise RuntimeError("WebView no result")
+            if state.get("cookies"):
+                self.cookie = self._merge_auth_cookie(
+                    self.cookie, state["cookies"])
+            return _WebViewResponse(payload, state.get("cookies") or "")
 
     def _has_impersonate(self):
         try:
@@ -1727,6 +1959,7 @@ class Spider:
         401 LOGIN_REQUIRED：有账号配置时自动登录并携带新会话重试一次。"""
         t = timeout or self.timeout
         self._diag_local.error = ""
+        self._diag_local.webview_error = ""
         self._diag_local.url = url
         base = self._api_headers()
         if _to_text(self.cookie):
@@ -1848,6 +2081,9 @@ class Spider:
                 return data if isinstance(data, dict) else {}
             if _err and _err not in errors:
                 errors.append(_err)
+        web_error = _to_text(getattr(self._diag_local, "webview_error", ""))
+        if web_error:
+            errors.append("WebView: " + web_error)
         self._diag_local.error = " / ".join(errors)[:500] or "empty_response"
         return {}
 
