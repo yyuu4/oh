@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.7"
+VERSION = "1.7.8"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.8 首页分类修复：移除 v1.7.7 引入的 429 全局 20s 冷却 fail-fast（单次限流会级联打空首页全部分类，冷缓存实测 8/9 分类只剩诊断卡）；429 仍不自动重试、按请求独立失败。修复 _calendar_list 把限流空结果缓存 300s 的问题（错误空列表不入缓存）。
 # v1.7.7 稳定性加固：①详情路径（ent:/mb:/work）失败改走诊断卡，不再静默空列表，_entity_detail meta 失败补写 diag；②homeContent 三板块 filters.value 深拷贝，修复板块间共享同一列表；③共享 dict 缓存（_pic/_cat/_ent/_star/_newface/_search/_cal 等）统一加 _cache_lock，消除封面服务并发写竞态；④429 命中后 20s 全局冷却，期间快速失败并写诊断（仍不自动重试）；⑤自检 star 改查 categoryContent 响应（按 v1.7.3 设计首页不预取），实体段失败打印 diag；⑥删 _movies_to_list 死代码、changelog v1.2.0 去重、search 缓存 LRU 淘汰替代 clear()。
 # v1.7.6.1 仅修磁力专区详情小标题的单位：size 由字节改为 MB（否则显示 1048576.00GB），115 标签改用种子文件名；不涉及网络/WebView。
 # v1.7.6 翻页与出图：分类页结果缓存 120s（翻回上一页/返回列表不再重新请求）；女优筛选下拉首屏缓存 300s，翻页不再每页下发不同人名；本机封面服务 backlog 由 5 提到 128（电视同时请求 30+ 张不再被拒），取图并发 4→6。
@@ -144,8 +145,6 @@ HTTP_RETRY = 1
 HTTP_RETRY_DELAY = 0.5
 # 429 不自动重试（对齐网页端「HTTP 429 · 不自动重试」），避免限流时反复打接口
 HTTP_RETRY_STATUS = (500, 502, 503, 504)
-# 命中 429 后全局短冷却：期间请求快速失败并写诊断，不再连环打空列表
-RATE_BLOCK_SECONDS = 20
 
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -1340,7 +1339,6 @@ class Spider:
         self._cache_lock = threading.Lock()
         self._search_last = 0.0
         self._search_block_until = 0.0
-        self._rate_block_until = 0.0   # 429 全局冷却截止时间戳
         self._host_locked = False
         self._probed = False
         self._off_last = ""
@@ -2067,10 +2065,6 @@ class Spider:
         self._diag_local.error = ""
         self._diag_local.webview_error = ""
         self._diag_local.url = url
-        # 429 冷却期内快速失败：写诊断后直接返回，不再发请求
-        if time.time() < getattr(self, "_rate_block_until", 0.0):
-            self._diag_local.error = "rate_limited(429 cooldown)"
-            return {} if as_json else {"status_code": 429, "text": ""}
         base = self._api_headers()
         if _to_text(self.cookie):
             base["Cookie"] = self.cookie
@@ -2161,10 +2155,9 @@ class Spider:
                                 hdrs = self._merge_pow_cookie(hdrs)
                                 continue
                         return None, "login_required"
-                    # 429：不重试（对齐网页），记全局短冷却，后续请求快速失败
+                    # 429：不重试（对齐网页），按请求独立失败，不设全局冷却
+                    #（全局冷却会级联打空首页全部分类，见 v1.7.8）
                     if r.status_code == 429:
-                        self._rate_block_until = (
-                            time.time() + RATE_BLOCK_SECONDS)
                         return None, "rate_limited_429"
                     # Cloudflare 挑战页 / 非 JSON：换头重试信号
                     ctype = _to_text(
@@ -2294,10 +2287,7 @@ class Spider:
         """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）。"""
         data = self._http_get(self._api_base() + path, params=params,
                               timeout=timeout)
-        # 429 冷却期内跳过 failover：冷却按 IP 生效，换域无益，且探活本身
-        # 也是对上游的请求；冷却结束后自然恢复换域。
-        if not data and time.time() >= getattr(
-                self, "_rate_block_until", 0.0):
+        if not data:
             alt = self._base_failover("api")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2315,9 +2305,7 @@ class Spider:
         """GET HOST + path（预览/resolve 等站点相对接口）。"""
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout)
-        # 429 冷却期内跳过 failover 探活（与 _api_get 同理）
-        if not data and time.time() >= getattr(
-                self, "_rate_block_until", 0.0):
+        if not data:
             alt = self._base_failover("host")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2329,9 +2317,7 @@ class Spider:
         供需要 HTTP 状态码判定的调用方（如 _dmm_candidates 负缓存）。"""
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout, as_json=False)
-        # 429 冷却期内跳过 failover 探活（与 _api_get 同理）
-        if not data and time.time() >= getattr(
-                self, "_rate_block_until", 0.0):
+        if not data:
             alt = self._base_failover("host")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2746,10 +2732,13 @@ class Spider:
                 elif cal == "links":
                     extra["links"] = 1
                 works, total = self._calendar_fetch(date, extra)
-            with self._cache_lock:
-                self._cal_cache[cache_key] = (now, works, total)
-                if len(self._cal_cache) > 16:
-                    self._cal_cache.pop(next(iter(self._cal_cache)), None)
+            # 错误空结果不入缓存：限流/失败被钉 300s 会连累后续翻页与重进
+            if works or not _to_text(
+                    getattr(self._diag_local, "error", "")):
+                with self._cache_lock:
+                    self._cal_cache[cache_key] = (now, works, total)
+                    if len(self._cal_cache) > 16:
+                        self._cal_cache.pop(next(iter(self._cal_cache)), None)
         start = (page - 1) * limit
         chunk = works[start:start + limit]
         out = self._works_to_list(chunk)
