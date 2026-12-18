@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.6.1"
+VERSION = "1.7.7"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.7 稳定性加固：①详情路径（ent:/mb:/work）失败改走诊断卡，不再静默空列表，_entity_detail meta 失败补写 diag；②homeContent 三板块 filters.value 深拷贝，修复板块间共享同一列表；③共享 dict 缓存（_pic/_cat/_ent/_star/_newface/_search/_cal 等）统一加 _cache_lock，消除封面服务并发写竞态；④429 命中后 20s 全局冷却，期间快速失败并写诊断（仍不自动重试）；⑤自检 star 改查 categoryContent 响应（按 v1.7.3 设计首页不预取），实体段失败打印 diag；⑥删 _movies_to_list 死代码、changelog v1.2.0 去重、search 缓存 LRU 淘汰替代 clear()。
 # v1.7.6.1 仅修磁力专区详情小标题的单位：size 由字节改为 MB（否则显示 1048576.00GB），115 标签改用种子文件名；不涉及网络/WebView。
 # v1.7.6 翻页与出图：分类页结果缓存 120s（翻回上一页/返回列表不再重新请求）；女优筛选下拉首屏缓存 300s，翻页不再每页下发不同人名；本机封面服务 backlog 由 5 提到 128（电视同时请求 30+ 张不再被拒），取图并发 4→6。
 # v1.7.5 海报兼容与耗时修复：OK/Chaquopy 优先用宿主原生 OkHttp 下载二进制封面，无 requests/curl_cffi 时还有 urllib 兜底；显式代理失败后不再扫描 5 个本机代理端口，所有兜底延续显式代理，避免自动直连。
@@ -103,7 +104,6 @@ IMG_PROXY = ""
 #   }
 
 # FANZA 元数据索引：前端 SPA + 独立数据 API
-# v1.2.0 双域名镜像按顺序探测：哪个能连上用哪个，请求失败自动切下一个。
 HOSTS = ("https://fanza.fastcdn.dpdns.org",
          "https://www.sukebei.cv")
 HOST = HOSTS[0]
@@ -144,6 +144,8 @@ HTTP_RETRY = 1
 HTTP_RETRY_DELAY = 0.5
 # 429 不自动重试（对齐网页端「HTTP 429 · 不自动重试」），避免限流时反复打接口
 HTTP_RETRY_STATUS = (500, 502, 503, 504)
+# 命中 429 后全局短冷却：期间请求快速失败并写诊断，不再连环打空列表
+RATE_BLOCK_SECONDS = 20
 
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -1332,8 +1334,13 @@ class Spider:
         self._star_filter_cache = (0.0, [])   # 女优下拉首屏 → TTL 300s
         self._newface_cache = (0.0, [])       # 新人目录全量 → TTL 300s
         self._search_cache = {}   # "kw|class|page" -> (ts, list, total)
+        # 共享 dict 缓存的读改写锁：封面服务 ThreadingHTTPServer 与主请求并发
+        # 触达 _pic_cache/_cat_cache 等，裸 pop+reinsert 竞态可致丢更新或
+        # dict changed size。单锁足够（临界区均为内存操作，无网络）。
+        self._cache_lock = threading.Lock()
         self._search_last = 0.0
         self._search_block_until = 0.0
+        self._rate_block_until = 0.0   # 429 全局冷却截止时间戳
         self._host_locked = False
         self._probed = False
         self._off_last = ""
@@ -2060,6 +2067,10 @@ class Spider:
         self._diag_local.error = ""
         self._diag_local.webview_error = ""
         self._diag_local.url = url
+        # 429 冷却期内快速失败：写诊断后直接返回，不再发请求
+        if time.time() < getattr(self, "_rate_block_until", 0.0):
+            self._diag_local.error = "rate_limited(429 cooldown)"
+            return {} if as_json else {"status_code": 429, "text": ""}
         base = self._api_headers()
         if _to_text(self.cookie):
             base["Cookie"] = self.cookie
@@ -2150,6 +2161,11 @@ class Spider:
                                 hdrs = self._merge_pow_cookie(hdrs)
                                 continue
                         return None, "login_required"
+                    # 429：不重试（对齐网页），记全局短冷却，后续请求快速失败
+                    if r.status_code == 429:
+                        self._rate_block_until = (
+                            time.time() + RATE_BLOCK_SECONDS)
+                        return None, "rate_limited_429"
                     # Cloudflare 挑战页 / 非 JSON：换头重试信号
                     ctype = _to_text(
                         (getattr(r, "headers", None) or {}).get(
@@ -2278,7 +2294,10 @@ class Spider:
         """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）。"""
         data = self._http_get(self._api_base() + path, params=params,
                               timeout=timeout)
-        if not data:
+        # 429 冷却期内跳过 failover：冷却按 IP 生效，换域无益，且探活本身
+        # 也是对上游的请求；冷却结束后自然恢复换域。
+        if not data and time.time() >= getattr(
+                self, "_rate_block_until", 0.0):
             alt = self._base_failover("api")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2296,7 +2315,9 @@ class Spider:
         """GET HOST + path（预览/resolve 等站点相对接口）。"""
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout)
-        if not data:
+        # 429 冷却期内跳过 failover 探活（与 _api_get 同理）
+        if not data and time.time() >= getattr(
+                self, "_rate_block_until", 0.0):
             alt = self._base_failover("host")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2308,7 +2329,9 @@ class Spider:
         供需要 HTTP 状态码判定的调用方（如 _dmm_candidates 负缓存）。"""
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout, as_json=False)
-        if not data:
+        # 429 冷却期内跳过 failover 探活（与 _api_get 同理）
+        if not data and time.time() >= getattr(
+                self, "_rate_block_until", 0.0):
             alt = self._base_failover("host")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2335,23 +2358,25 @@ class Spider:
     def _vid_meta_put(self, vid, meta):
         """写 vid→meta：先删后写保证键序=访问序（dict 保序，首键即最旧）；
         超 128 条淘汰最旧 1/4，防长会话浏览时无界增长。"""
-        self._vid_meta.pop(vid, None)
-        self._vid_meta[vid] = meta
-        if len(self._vid_meta) > 128:
-            for _ in range(max(1, len(self._vid_meta) // 4)):
-                if not self._vid_meta:
-                    break
-                self._vid_meta.pop(next(iter(self._vid_meta)), None)
+        with self._cache_lock:
+            self._vid_meta.pop(vid, None)
+            self._vid_meta[vid] = meta
+            if len(self._vid_meta) > 128:
+                for _ in range(max(1, len(self._vid_meta) // 4)):
+                    if not self._vid_meta:
+                        break
+                    self._vid_meta.pop(next(iter(self._vid_meta)), None)
 
     def _lru_put(self, cache, key, val, cap=256):
         """通用 LRU 写：先删后写（dict 保序，首键即最旧）；超 cap 淘汰最旧 1/4。"""
-        cache.pop(key, None)
-        cache[key] = val
-        if len(cache) > cap:
-            for _ in range(max(1, len(cache) // 4)):
-                if not cache:
-                    break
-                cache.pop(next(iter(cache)), None)
+        with self._cache_lock:
+            cache.pop(key, None)
+            cache[key] = val
+            if len(cache) > cap:
+                for _ in range(max(1, len(cache) // 4)):
+                    if not cache:
+                        break
+                    cache.pop(next(iter(cache)), None)
 
     def _movie_item(self, m):
         if not isinstance(m, dict):
@@ -2457,9 +2482,6 @@ class Spider:
 
     def _site_key(self):
         return _to_text(getattr(self, "_ext_site_key", "") or "")
-
-    def _movies_to_list(self, works):
-        return self._works_to_list(works)
 
     # ---------- 类别（对齐网页端导航） ----------
     @staticmethod
@@ -2577,8 +2599,11 @@ class Spider:
         for tid in ("av", "fc2", "uncensored"):
             if tid == "uncensored" and not self.enable_uncensored:
                 continue
-            # 浅拷贝：各板块 filters 独立，避免 TVBox 改一处牵连全部
-            filters[tid] = [dict(x) for x in tab_days]
+            # 深拷贝组与 value：各板块 filters 完全独立，避免 TVBox 改一处牵连全部
+            filters[tid] = [
+                dict(x, value=[dict(v) for v in (x.get("value") or [])])
+                for x in tab_days
+            ]
         # 厂商目录：板块筛选对齐网页 seg-tabs（有码 av / 无码 uncensored / FC2 fc2，默认 av）
         # + 实体页「筛选」tab 组（网页 worksByEntity tab=links|playable|all，默认 links）
         filters["maker"] = [
@@ -2699,7 +2724,8 @@ class Spider:
         limit = 36
         cache_key = "%s|%s" % (date, cal)
         now = time.time()
-        hit = self._cal_cache.get(cache_key)
+        with self._cache_lock:
+            hit = self._cal_cache.get(cache_key)
         if hit and now - hit[0] < 300:
             works, total = hit[1], hit[2]
         else:
@@ -2720,9 +2746,10 @@ class Spider:
                 elif cal == "links":
                     extra["links"] = 1
                 works, total = self._calendar_fetch(date, extra)
-            self._cal_cache[cache_key] = (now, works, total)
-            if len(self._cal_cache) > 16:
-                self._cal_cache.pop(next(iter(self._cal_cache)), None)
+            with self._cache_lock:
+                self._cal_cache[cache_key] = (now, works, total)
+                if len(self._cal_cache) > 16:
+                    self._cal_cache.pop(next(iter(self._cal_cache)), None)
         start = (page - 1) * limit
         chunk = works[start:start + limit]
         out = self._works_to_list(chunk)
@@ -2738,7 +2765,8 @@ class Spider:
         下拉选项缓存 300s：翻页时不再每页下发一组不同的人名，客户端
         筛选栏保持稳定（每页重刷 50 项在电视上会明显拖慢翻页）。"""
         now = time.time()
-        hit = getattr(self, "_star_filter_cache", None)
+        with self._cache_lock:
+            hit = getattr(self, "_star_filter_cache", None)
         if hit and now - hit[0] < 300 and len(hit[1]) > 1:
             return [{"key": "star", "name": "女优", "init": "",
                      "value": list(hit[1])}]
@@ -2758,7 +2786,8 @@ class Spider:
                 break
         if len(values) <= 1:
             return []
-        self._star_filter_cache = (now, values)
+        with self._cache_lock:
+            self._star_filter_cache = (now, values)
         return [{"key": "star", "name": "女优", "init": "", "value": values}]
 
     def _entity_filter_groups(self, kind, meta=None):
@@ -2874,12 +2903,13 @@ class Spider:
         filters 的客户端刷新筛选栏。"""
         fs = fs if isinstance(fs, dict) else {}
         now = time.time()
-        cache = getattr(self, "_ent_cache", None)
-        if cache is None:
-            self._ent_cache = {}
-            cache = self._ent_cache
-        ent_id = "ent:%s:%s" % (kind, eid)
-        hit = cache.get(ent_id)
+        with self._cache_lock:
+            cache = getattr(self, "_ent_cache", None)
+            if cache is None:
+                cache = {}
+                self._ent_cache = cache
+            ent_id = "ent:%s:%s" % (kind, eid)
+            hit = cache.get(ent_id)
         meta = None
         if hit and now - hit[0] < 300:
             meta = hit[1]
@@ -2888,9 +2918,10 @@ class Spider:
             if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
                 return {"list": [], "page": page, "pagecount": 1,
                         "limit": 0, "total": 0}
-            cache[ent_id] = (now, meta)
-            if len(cache) > 64:
-                cache.pop(next(iter(cache)), None)
+            with self._cache_lock:
+                cache[ent_id] = (now, meta)
+                if len(cache) > 64:
+                    cache.pop(next(iter(cache)), None)
         # tab：网页 me=actress|maker→links；未传/非法 → links
         tab = _to_text(fs.get("tab") or "").strip().lower()
         if tab not in ("links", "playable", "all"):
@@ -2935,7 +2966,8 @@ class Spider:
         无 actress_id 但有 debut_work_id → 出道作品详情条目（网页 modal 同源）。
         limit/offset 实测不生效（全量 ~88 人一次返回）→ 本地 36 条分页。"""
         now = time.time()
-        hit = getattr(self, "_newface_cache", None)
+        with self._cache_lock:
+            hit = getattr(self, "_newface_cache", None)
         if hit and now - hit[0] < 300:
             items = hit[1]
         else:
@@ -2944,7 +2976,8 @@ class Spider:
             if not isinstance(items, list):
                 items = []
             if items:
-                self._newface_cache = (now, items)
+                with self._cache_lock:
+                    self._newface_cache = (now, items)
         out = []
         for it in items:
             if not isinstance(it, dict):
@@ -3097,15 +3130,16 @@ class Spider:
         cache = getattr(self, "_cat_cache", None)
         if not isinstance(cache, dict) or not key:
             return None
-        hit = cache.get(key)
-        if not hit:
-            return None
-        if time.time() - hit[0] > 120:
-            cache.pop(key, None)
-            return None
-        cache.pop(key, None)     # 先删后写维持「首键最旧」
-        cache[key] = hit
-        return self._cat_copy(hit[1])
+        with self._cache_lock:
+            hit = cache.get(key)
+            if not hit:
+                return None
+            if time.time() - hit[0] > 120:
+                cache.pop(key, None)
+                return None
+            cache.pop(key, None)     # 先删后写维持「首键最旧」
+            cache[key] = hit
+            return self._cat_copy(hit[1])
 
     @staticmethod
     def _cat_copy(result):
@@ -3120,14 +3154,16 @@ class Spider:
     def _cat_page_put(self, key, result, cap=32):
         if not key or not isinstance(result, dict):
             return
-        cache = getattr(self, "_cat_cache", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            self._cat_cache = cache
-        cache.pop(key, None)
-        cache[key] = (time.time(), self._cat_copy(result))
-        while len(cache) > cap:
-            cache.pop(next(iter(cache)), None)
+        copied = self._cat_copy(result)
+        with self._cache_lock:
+            cache = getattr(self, "_cat_cache", None)
+            if not isinstance(cache, dict):
+                cache = {}
+                self._cat_cache = cache
+            cache.pop(key, None)
+            cache[key] = (time.time(), copied)
+            while len(cache) > cap:
+                cache.pop(next(iter(cache)), None)
 
     def _category_content(self, tid, pg=1, filter=None, extend=None):
         t = _to_text(tid)
@@ -3511,21 +3547,29 @@ class Spider:
         if kind not in ("actress", "maker") or not eid:
             return {"list": []}
         now = time.time()
-        cache = getattr(self, "_ent_cache", None)
-        if cache is None:
-            self._ent_cache = {}
-            cache = self._ent_cache
-        hit = cache.get(ent_id)
+        with self._cache_lock:
+            cache = getattr(self, "_ent_cache", None)
+            if cache is None:
+                cache = {}
+                self._ent_cache = cache
+            hit = cache.get(ent_id)
         meta = None
         if hit and now - hit[0] < 300:
             meta = hit[1]
         if meta is None:
             meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
             if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
+                # HTTP 失败时 _http_get 已写 diag；JSON error/缺 id 补写，避免静默空详情
+                if not _to_text(getattr(self._diag_local, "error", "")):
+                    self._diag_local.error = ("entity %s: %s" % (
+                        ent_id,
+                        _to_text(meta.get("error")) if isinstance(meta, dict)
+                        else "meta_failed"))[:500]
                 return {"list": []}
-            cache[ent_id] = (now, meta)
-            if len(cache) > 64:
-                cache.pop(next(iter(cache)), None)
+            with self._cache_lock:
+                cache[ent_id] = (now, meta)
+                if len(cache) > 64:
+                    cache.pop(next(iter(cache)), None)
         # 网页 entityName：name_zh ?? name_ja ?? name_en ?? name_kana（实体项无 name_zh）
         name = _to_text(meta.get("name_ja") or meta.get("name_en")
                         or meta.get("name_kana") or "")
@@ -3750,16 +3794,18 @@ class Spider:
 
         # 女优/厂商实体（ent:kind:id）→ 作品选集详情
         if vid.startswith("ent:"):
-            return self._entity_detail(vid)
+            return self._home_diagnostic(self._entity_detail(vid), "实体详情")
 
         # 磁力专区条目（mb:western|cn:id）→ 网页 magnet-detail 同源
         if vid.startswith("mb:"):
-            return self._magnet_board_detail(vid)
+            return self._home_diagnostic(
+                self._magnet_board_detail(vid), "磁力详情")
 
         work = self._get_work(vid)
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
-            return {"list": []}
+            # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页
+            return self._home_diagnostic({"list": []}, "详情")
 
         number = _to_text(work.get("code") or cache.get("number") or "")
         title = _to_text(work.get("title") or cache.get("title") or number or vid)
@@ -3961,7 +4007,8 @@ class Spider:
 
         ck = "%s|%d" % (keyword, page)
         now = time.time()
-        hit = self._search_cache.get(ck)
+        with self._cache_lock:
+            hit = self._search_cache.get(ck)
         if hit and now - hit[0] < 300:
             lst, total, pagecount = hit[1], hit[2], hit[3]
             return {"list": lst, "page": page, "pagecount": pagecount,
@@ -4007,9 +4054,11 @@ class Spider:
         # 空 chunk = 没有下一页数据（fetch 触顶 500 或上游已空）→ 收口 pagecount，
         # 否则 total 仍是全量估计、深页会一直报 page+1
         pagecount = self._search_pagecount(total, page) if chunk else page
-        if len(self._search_cache) > 64:
-            self._search_cache.clear()
-        self._search_cache[ck] = (now, lst, total, pagecount)
+        with self._cache_lock:
+            # 超 cap 淘汰最旧若干条，而非 clear 全清（避免整缓存抖动）
+            while len(self._search_cache) > 64:
+                self._search_cache.pop(next(iter(self._search_cache)), None)
+            self._search_cache[ck] = (now, lst, total, pagecount)
         return {"list": lst, "page": page,
                 "pagecount": pagecount,
                 "limit": len(lst), "total": total}
@@ -5465,11 +5514,13 @@ class Spider:
 
     def _fetch_pic(self, url, max_raw=0):
         # 内存命中不排队，避免少量慢图床挡住已缓存封面的立即交付。
+        ckey = url.split("?", 1)[0]
         cache = getattr(self, "_pic_cache", None)
         if isinstance(cache, dict):
-            hit = cache.get(url.split("?", 1)[0])
-            if hit and time.time() - hit[0] <= 1800:
-                return hit[1], hit[2]
+            with self._cache_lock:
+                hit = cache.get(ckey)
+                if hit and time.time() - hit[0] <= 1800:
+                    return hit[1], hit[2]
         with _PIC_FETCH_SLOTS:
             return self._fetch_pic_download(url, max_raw=max_raw)
 
@@ -5477,17 +5528,18 @@ class Spider:
         """下载、解码并降采样封面；直连失败自动回退到可用 HTTP 代理。"""
         if not url.startswith(("http://", "https://")):
             return b"", ""
-        cache = getattr(self, "_pic_cache", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            self._pic_cache = cache
         ckey = url.split("?", 1)[0]
-        hit = cache.get(ckey)
         now = time.time()
-        if hit and now - hit[0] <= 1800:
-            del cache[ckey]
-            cache[ckey] = hit
-            return hit[1], hit[2]
+        with self._cache_lock:
+            cache = getattr(self, "_pic_cache", None)
+            if not isinstance(cache, dict):
+                cache = {}
+                self._pic_cache = cache
+            hit = cache.get(ckey)
+            if hit and now - hit[0] <= 1800:
+                del cache[ckey]
+                cache[ckey] = hit
+                return hit[1], hit[2]
         dkey = hashlib.md5((ckey + "|v4").encode("utf-8")).hexdigest()
         dpath = os.path.join(PIC_DISK_DIR, dkey)
         try:
@@ -5499,7 +5551,8 @@ class Spider:
                     mime = blob[1:1 + mlen].decode("ascii", "ignore")
                     body = blob[1 + mlen:]
                     if body:
-                        cache[ckey] = (now, body, mime)
+                        with self._cache_lock:
+                            cache[ckey] = (now, body, mime)
                         return body, mime
         except Exception:
             pass
@@ -5600,9 +5653,10 @@ class Spider:
         body, mime = self._decode_pic(raw, ctype)
         if body:
             body, mime = _shrink_pic(body, mime)
-            cache[ckey] = (now, body, mime)
-            while len(cache) > 32:
-                cache.pop(next(iter(cache)), None)
+            with self._cache_lock:
+                cache[ckey] = (now, body, mime)
+                while len(cache) > 32:
+                    cache.pop(next(iter(cache)), None)
             try:
                 if not os.path.isdir(PIC_DISK_DIR):
                     os.makedirs(PIC_DISK_DIR, exist_ok=True)
@@ -5815,9 +5869,10 @@ if __name__ == "__main__":
             # categoryContent(ent:...) → 作品海报墙
             r2 = sp.categoryContent(evid, "1", {}, {}) or {}
             posters = r2.get("list") or []
-            print("ent/%s posters n=%d id0=%s" % (
+            print("ent/%s posters n=%d id0=%s diag=%s" % (
                 etid, len(posters),
-                (posters[0] or {}).get("vod_id", "") if posters else ""))
+                (posters[0] or {}).get("vod_id", "") if posters else "",
+                repr(getattr(sp._diag_local, "error", ""))[:80]))
             # detailContent(ent:) 兜底：应含 115离线 源
             d = sp.detailContent([evid]) or {}
             vod = (d.get("list") or [{}])[0]
@@ -5825,7 +5880,8 @@ if __name__ == "__main__":
             plays = _to_text(vod.get("vod_play_url") or "").split("$$$")
             print("ent/%s" % etid, evid, "name=", (vod.get("vod_name") or "")[:30],
                   "sources=", [f for f in froms if f],
-                  "eps=", [len(p.split("#")) for p in plays if p])
+                  "eps=", [len(p.split("#")) for p in plays if p],
+                  "diag=", repr(getattr(sp._diag_local, "error", ""))[:80])
             # 115离线 源存在且首集是 ms115: 前缀
             has_115 = False
             for i, f in enumerate(froms):
@@ -5860,9 +5916,11 @@ if __name__ == "__main__":
             print("ent/%s ERR" % etid, type(e).__name__, str(e)[:80])
     # actress star 筛选（参考 javbus）
     try:
-        af = (sp.homeContent().get("filters") or {}).get("actress") or []
+        # star 下拉按设计只在分类响应里（v1.7.3 起首页不预取），查 category 而非 home
+        cat_r = sp.categoryContent("actress", "1", {}, {}) or {}
+        af = (cat_r.get("filters") or {}).get("actress") or []
         keys = [g.get("key") for g in af]
-        print("actress/filter keys=%s" % keys)
+        print("actress/cat filter keys=%s" % keys)
         for need, label in (("tab", "筛选"), ("class", "板块"),
                             ("alias_id", "名义")):
             g = next((x for x in af if x.get("key") == need), None)
@@ -5874,6 +5932,9 @@ if __name__ == "__main__":
                     g.get("init")))
                 if g.get("name") != label:
                     print("actress/%s name mismatch want=%s" % (need, label))
+        home_af = (sp.homeContent().get("filters") or {}).get("actress") or []
+        home_keys = [g.get("key") for g in home_af]
+        print("actress/home filter keys=%s" % home_keys)
         mf = (sp.homeContent().get("filters") or {}).get("maker") or []
         mkeys = [g.get("key") for g in mf]
         print("maker/filter keys=%s" % mkeys)
@@ -5893,7 +5954,7 @@ if __name__ == "__main__":
                 star_group = g
                 break
         if not star_group:
-            print("actress/star MISSING")
+            print("actress/star MISSING in category filters")
         else:
             vals = star_group.get("value") or []
             print("actress/star n=%d" % len(vals))
