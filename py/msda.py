@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.10"
+VERSION = "1.7.11"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.11 默认关闭 WebView 过挑战：本机 OK 上 Chaquopy 动态代理会在主线程抛 DynamicProxy._chaquopyGetType 抽象方法错误直接闪退（onReceiveValue 回调），该路径改为 opt-in（ext.webview=1），失败只显示诊断卡不再崩。
 # v1.7.10 首页偶发空白：推荐接口依次回退 s/n → s/m → s/p → 搜索，全失败用上次成功结果（内存 + 7 天磁盘缓存），不再整块空白。
 # v1.7.9 国产/欧美预览图与翻页：预览图域 fastcdn.dpdns.org 对完整 Chrome UA 返回 403（实测），改简洁 UA 并在其它图床 403 时同线路重试；磁力专区翻页失败重试一次，仍失败显示上游真实原因而非当成最后一页。
 # v1.7.8 修复 OK 主线程崩溃 PyProxy._chaquopyGetDict：WebView 挑战的 Runnable/ValueCallback 代理改为每次请求只创建一次并复用，创建过程不再发生在 Java 回调内部；代理对象有界保活并在结束时撤销未执行的主线程消息，避免 Java 回调落在已回收的 Python 对象上。
@@ -1318,6 +1319,10 @@ class Spider:
         self._diag_local = threading.local()
         self._webview_lock = threading.Lock()
         self._webview_ua = ""
+        # WebView 过 Cloudflare 依赖 Chaquopy 的 Java 动态代理，本机 OK 实测
+        # 会在主线程抛 PyProxy/DynamicProxy 抽象方法错误（未捕获 → 闪退），
+        # 因此默认关闭；确需时用 ext.webview=1 显式开启。
+        self.webview_enabled = False
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1438,6 +1443,10 @@ class Spider:
                 self.calendar_span = max(1, min(90, int(extend["calendarSpan"])))
             except Exception:
                 pass
+        if "webview" in extend:
+            self.webview_enabled = _to_text(
+                extend.get("webview")).strip().lower() in (
+                    "1", "true", "yes", "on")
         if extend.get("key") or extend.get("siteKey"):
             self._ext_site_key = str(
                 extend.get("key") or extend.get("siteKey") or "").strip()
@@ -1871,7 +1880,9 @@ class Spider:
             "Content-Type")).lower()
         if status != 403 and not ctype.startswith("text/html"):
             return response
-        if jclass is None:
+        if jclass is None or not getattr(self, "webview_enabled", False):
+            # 默认不启用：该路径的 Java 动态代理在本机 OK/Chaquopy 上会
+            # 在主线程抛抽象方法错误直接闪退（见 1.7.8/1.7.11 说明）。
             return response
         response._webview_attempted = True
         try:
