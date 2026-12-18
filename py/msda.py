@@ -1,17 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.12"
+VERSION = "1.7.6.1"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.7.12 WebView 结果改走 document.title + getTitle() 纯 Java 读取，彻底移除 ValueCallback（其在 chromium 内被重包装，Chaquopy 映射失败会闪退）；WebView 恢复默认开启，ext.webview=0 可关闭。
-# v1.7.11 默认关闭 WebView 过挑战：本机 OK 上 Chaquopy 动态代理会在主线程抛 DynamicProxy._chaquopyGetType 抽象方法错误直接闪退（onReceiveValue 回调），该路径改为 opt-in（ext.webview=1），失败只显示诊断卡不再崩。
-# v1.7.10 首页偶发空白：推荐接口依次回退 s/n → s/m → s/p → 搜索，全失败用上次成功结果（内存 + 7 天磁盘缓存），不再整块空白。
-# v1.7.9 国产/欧美预览图与翻页：预览图域 fastcdn.dpdns.org 对完整 Chrome UA 返回 403（实测），改简洁 UA 并在其它图床 403 时同线路重试；磁力专区翻页失败重试一次，仍失败显示上游真实原因而非当成最后一页。
-# v1.7.8 修复 OK 主线程崩溃 PyProxy._chaquopyGetDict：WebView 挑战的 Runnable/ValueCallback 代理改为每次请求只创建一次并复用，创建过程不再发生在 Java 回调内部；代理对象有界保活并在结束时撤销未执行的主线程消息，避免 Java 回调落在已回收的 Python 对象上。
-# v1.7.7 国产/欧美详情对齐 AV 档案：播放小标题补文件大小（size 由字节改 MB，_format_size_mb 才能出「5.60GB」），115 标签用种子文件名；两分类列表/详情支持 preview_images 预览图（国产多数有、欧美多数无，无则留空）。
+# v1.7.6.1 仅修磁力专区详情小标题的单位：size 由字节改为 MB（否则显示 1048576.00GB），115 标签改用种子文件名；不涉及网络/WebView。
 # v1.7.6 翻页与出图：分类页结果缓存 120s（翻回上一页/返回列表不再重新请求）；女优筛选下拉首屏缓存 300s，翻页不再每页下发不同人名；本机封面服务 backlog 由 5 提到 128（电视同时请求 30+ 张不再被拒），取图并发 4→6。
 # v1.7.5 海报兼容与耗时修复：OK/Chaquopy 优先用宿主原生 OkHttp 下载二进制封面，无 requests/curl_cffi 时还有 urllib 兜底；显式代理失败后不再扫描 5 个本机代理端口，所有兜底延续显式代理，避免自动直连。
 # v1.7.4 修复国产/欧美 115 离线漏拼磁力参数，磁力 hash 统一从 hash/uri 提取有效 btih；WebView 先载同源轻量根页再 fetch，只有仍遇挑战才加载目标 URL，减少新人/日历大响应重复渲染。
@@ -175,8 +170,6 @@ DEFAULT_COOKIE_115 = ("UID=7090991_R1_1797055783; CID=fe719933f76f75268c521bcce0
 OFF_PREFIX_115 = "http://115off/"
 OFF_TRACE_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_trace.txt")
 OFF_PENDING_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_pending.json")
-# 首页成功结果落盘：接口偶发失败时首页仍能出图（7 天过期）
-HOME_CACHE_FILE = os.path.join(os.path.expanduser("~"), ".msda_home_cache.json")
 # AI 封面解码成品磁盘缓存（跨重启，避免冷启动重解密；键=去 auth_key 后 URL 的 md5）
 PIC_DISK_DIR = os.path.join(os.path.expanduser("~"), ".javdbui_pic_cache")
 
@@ -1258,27 +1251,6 @@ def _pic_proxy_mark(proxy="", success=False):
             _PIC_AUTO_PROXY["retry_after"] = time.time() + 60
 
 
-# WebView 挑战用的 Java 动态代理对象必须在 Java 消息执行完之前一直存活：
-# 一旦 Python 侧引用被回收，主线程再回调 run()/onReceiveValue() 时，
-# Chaquopy 会尝试重建代理对象并抛 PyProxy._chaquopyGetDict 抽象方法错误
-# （主线程未捕获 → OK 直接崩溃）。这里做有界保活。
-_WEBVIEW_PROXY_KEEP = []
-# WebView 结果回传：JS 写 document.title，Python 用 getTitle() 读取。
-# 不用 evaluateJavascript 回调（ValueCallback 会被 chromium 重包装后回调，
-# Chaquopy 映射失败会在主线程抛抽象方法错误 → 闪退）。
-WEBVIEW_TITLE_MARK = "MSDA::"
-WEBVIEW_TITLE_NONE = "MSDA::NONE"
-
-
-def _webview_keep(obj):
-    try:
-        _WEBVIEW_PROXY_KEEP.append(obj)
-        if len(_WEBVIEW_PROXY_KEEP) > 16:
-            del _WEBVIEW_PROXY_KEEP[:len(_WEBVIEW_PROXY_KEEP) - 16]
-    except Exception:
-        pass
-
-
 # ==================== Spider ====================
 
 class Spider:
@@ -1325,10 +1297,6 @@ class Spider:
         self._diag_local = threading.local()
         self._webview_lock = threading.Lock()
         self._webview_ua = ""
-        # WebView 过 Cloudflare：结果经 document.title 回传，不注册
-        # ValueCallback（该回调会被 chromium 重包装，Chaquopy 映射失败会在
-        # 主线程抛抽象方法错误直接闪退）。ext.webview=0 可彻底关闭。
-        self.webview_enabled = True
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1449,10 +1417,6 @@ class Spider:
                 self.calendar_span = max(1, min(90, int(extend["calendarSpan"])))
             except Exception:
                 pass
-        if "webview" in extend:
-            self.webview_enabled = _to_text(
-                extend.get("webview")).strip().lower() not in (
-                    "0", "false", "off", "no", "disable")
         if extend.get("key") or extend.get("siteKey"):
             self._ext_site_key = str(
                 extend.get("key") or extend.get("siteKey") or "").strip()
@@ -1636,6 +1600,7 @@ class Spider:
         handler = jclass("android.os.Handler")(
             jclass("android.os.Looper").getMainLooper())
         runnable_interface = jclass("java.lang.Runnable")
+        callback_interface = jclass("android.webkit.ValueCallback")
         webview_class = jclass("android.webkit.WebView")
         cookie_manager_class = jclass("android.webkit.CookieManager")
         forbidden = {"user-agent", "cookie", "origin", "referer", "host",
@@ -1663,22 +1628,14 @@ class Spider:
             done = threading.Event()
             deadline = time.time() + max(15.0, float(timeout or self.timeout) + 8.0)
             state = {"view": None, "cookie_manager": None, "result": None,
-                     "error": "", "cookies": "",
-                     "target_challenge_loaded": False,
-                     "pending": [], "ui_task": None}
+                     "error": "", "cookies": "", "tasks": [],
+                     "result_offset": 0, "result_chunks": [],
+                     "target_challenge_loaded": False}
 
             def finish(error=""):
                 if done.is_set():
                     return
                 state["error"] = _to_text(error)
-                # 先撤销还没执行的主线程消息：回调晚到会落在已结束的请求上
-                try:
-                    task = state.get("ui_task")
-                    if task is not None:
-                        handler.removeCallbacks(task)
-                except Exception:
-                    pass
-                state["pending"] = []
                 view = state.get("view")
                 state["view"] = None
                 if view is not None:
@@ -1700,25 +1657,20 @@ class Spider:
                     except Exception as e:
                         finish(_to_text(e) or type(e).__name__)
 
-            def dispatch():
-                if done.is_set():
-                    return
-                pending = state["pending"]
-                if not pending:
-                    return
-                pending.pop(0)()
+            class JsCallback(dynamic_proxy(callback_interface)):
+                def __init__(self, fn):
+                    super().__init__()
+                    self.fn = fn
 
-            # 代理实例只在发起线程创建一次并复用；绝不能在 Java 回调里 new
-            # 代理对象——实测会在 PyInvocationHandler 内重建对象并抛
-            # PyProxy._chaquopyGetDict 抽象方法错误，崩在主线程。
-            state["ui_task"] = UiTask(dispatch)
-            _webview_keep(state["ui_task"])
+                def onReceiveValue(self, value):
+                    try:
+                        self.fn(value)
+                    except Exception as e:
+                        finish(_to_text(e) or type(e).__name__)
 
             def post(fn, delay=0):
-                state["pending"].append(fn)
-                task = state.get("ui_task")
-                if task is None:
-                    return
+                task = UiTask(fn)
+                state["tasks"].append(task)
                 if delay:
                     handler.postDelayed(task, int(delay))
                 else:
@@ -1741,17 +1693,12 @@ class Spider:
                 if view is None:
                     finish("WebView was destroyed")
                     return
+                state["result_offset"] = 0
+                state["result_chunks"] = []
                 view.evaluateJavascript(fetch_script, None)
-                post(read_step, 500)
+                post(poll_result, 400)
 
-            def read_step():
-                """不用 evaluateJavascript 回调取结果：让页面把结果写进
-                document.title，下一轮在本代理线程用纯 Java 的 getTitle() 读回。
-
-                ValueCallback 由 chromium 重新包装后再回调，Chaquopy 无法把
-                该 Java 对象映射回 Python，会在主线程抛
-                DynamicProxy._chaquopyGetType 抽象方法错误 → OK 直接闪退。
-                """
+            def poll_result():
                 if done.is_set():
                     return
                 if time.time() >= deadline:
@@ -1761,39 +1708,47 @@ class Spider:
                 if view is None:
                     finish("WebView was destroyed")
                     return
-                try:
-                    raw = _to_text(view.getTitle())
-                except Exception:
-                    raw = ""
-                if raw.startswith(WEBVIEW_TITLE_MARK):
-                    text = raw[len(WEBVIEW_TITLE_MARK):]
-                    # 只有真正的 JSON 结果才处理；NONE 表示 fetch 还没回来，
-                    # 下面继续让页面刷新 title，避免拿到旧结果死循环。
-                    if text and text != "NONE":
-                        handle_payload(text)
-                        return
-                try:
-                    view.evaluateJavascript(
-                        "(function(){var r=window.msdaResult;"
-                        "document.title=(r===null||r===undefined)"
-                        "?'" + WEBVIEW_TITLE_NONE + "':('"
-                        + WEBVIEW_TITLE_MARK + "'+r);})()", None)
-                except Exception:
-                    finish("WebView title write failed")
-                    return
-                post(read_step, 600)
+                # evaluateJavascript 经 JNI/Binder 回调；整段回传新人/日历的
+                # 大 JSON 存在原生回调崩溃风险。每块最多 8192 个 JS UTF-16
+                # 单元且不拆 emoji 代理对，全部转义时也保持在小回调范围内。
+                offset = state["result_offset"]
+                script = (
+                    "(function(){var r=window.msdaResult;"
+                    "if(r===null||r===undefined)return null;"
+                    "var e=Math.min(r.length,%d);"
+                    "if(e<r.length&&e>%d&&r.charCodeAt(e-1)>=0xD800"
+                    "&&r.charCodeAt(e-1)<=0xDBFF)e--;"
+                    "return {text:r.slice(%d,e),next:e,done:e>=r.length};})()"
+                    % (offset + 8192, offset, offset)
+                )
+                callback = JsCallback(on_result)
+                state["tasks"].append(callback)
+                view.evaluateJavascript(script, callback)
 
-            def handle_payload(text):
+            def on_result(raw):
                 if done.is_set():
                     return
-                try:
-                    payload = json.loads(text)
-                except Exception:
-                    post(read_step, 350)
+                if raw is None or _to_text(raw) in ("", "null"):
+                    if state["result_offset"]:
+                        state["result_offset"] = 0
+                        state["result_chunks"] = []
+                    post(poll_result, 350)
                     return
+                part = json.loads(str(raw))
+                if part is None:
+                    post(poll_result, 350)
+                    return
+                if not isinstance(part, dict) or not isinstance(
+                        part.get("text"), str):
+                    raise ValueError("bad WebView response chunk")
+                state["result_chunks"].append(part["text"])
+                state["result_offset"] = int(part.get("next"))
+                if not part.get("done"):
+                    post(poll_result)
+                    return
+                payload = json.loads("".join(state["result_chunks"]))
                 if not isinstance(payload, dict):
-                    post(read_step, 350)
-                    return
+                    raise ValueError("bad WebView response")
                 if payload.get("error"):
                     finish("WebView JS: " + _to_text(payload.get("error")))
                     return
@@ -1807,15 +1762,6 @@ class Spider:
                         if view is not None and not state["target_challenge_loaded"]:
                             state["target_challenge_loaded"] = True
                             view.loadUrl(full_url)
-                        # 清掉旧结果，防止把上一次的 403 当成新结果反复重试
-                        try:
-                            if view is not None:
-                                view.evaluateJavascript(
-                                    "(function(){window.msdaResult=null;"
-                                    "document.title='" + WEBVIEW_TITLE_NONE
-                                    + "';})()", None)
-                        except Exception:
-                            pass
                         post(start_fetch, 1800)
                     else:
                         finish("WebView still receives 403/HTML")
@@ -1858,11 +1804,7 @@ class Spider:
             if state.get("cookies"):
                 self.cookie = self._merge_auth_cookie(
                     self.cookie, state["cookies"])
-            response = _WebViewResponse(payload, state.get("cookies") or "")
-            # 代理实例会做保活，这里释放大字符串，避免 32 位设备长期驻留
-            state["result"] = None
-            state["pending"] = []
-            return response
+            return _WebViewResponse(payload, state.get("cookies") or "")
 
     def _webview_if_challenge(self, method, url, response, params=None,
                               headers=None, timeout=None, json_body=None):
@@ -1873,7 +1815,7 @@ class Spider:
             "Content-Type")).lower()
         if status != 403 and not ctype.startswith("text/html"):
             return response
-        if jclass is None or not getattr(self, "webview_enabled", True):
+        if jclass is None:
             return response
         response._webview_attempted = True
         try:
@@ -2673,60 +2615,20 @@ class Spider:
         return {"class": classes, "filters": filters}
 
     def homeVideoContent(self):
-        # 首页推荐：AV 板块最新新作。单接口偶发 403/超时会让整块首页空白，
-        # 依次换「有磁链」「可播」「搜索兜底」，全失败再用上次成功结果。
-        attempts = (
-            ("/v1/ui/s/n", {"class": "av", "limit": 50, "page": 1}),
-            ("/v1/ui/s/m", {"class": "av", "limit": 50, "page": 1}),
-            ("/v1/ui/s/p", {"class": "av", "limit": 50, "page": 1}),
-            # 空 q 直接 400（需 playable=1 才能浏览）
-            ("/v1/ui/q", {"q": "", "class": "av", "limit": 50,
-                          "playable": 1}),
-        )
-        for path, params in attempts:
-            data = self._api_get(path, params)
+        # 首页推荐：AV 板块最新新作
+        data = self._api_get("/v1/ui/s/n",
+                             {"class": "av", "limit": 50, "page": 1})
+        works = data.get("items") or data.get("works") or []
+        lst = self._works_to_list(works)
+        if not lst:
+            # 空 q 直接 400（"q must be at least 2 characters (or use
+            # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
+            data = self._api_get("/v1/ui/q",
+                                 {"q": "", "class": "av", "limit": 50,
+                                  "playable": 1})
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
-            if lst:
-                self._home_save(lst[:50])
-                return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
-        cached = self._home_load()
-        if cached:
-            return {"list": cached}
-        return self._home_diagnostic({"list": []}, "首页推荐")
-
-    def _home_save(self, lst):
-        """记下首页成功结果：内存即时用，磁盘供重启后仍能出图。"""
-        try:
-            self._home_cache = (time.time(), lst)
-        except Exception:
-            pass
-        try:
-            with open(HOME_CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump({"ts": int(time.time()), "list": lst}, f,
-                          ensure_ascii=False)
-        except Exception:
-            pass
-
-    def _home_load(self):
-        """上次成功的首页（内存 → 磁盘），超过 7 天视为过期。"""
-        ttl = 7 * 86400
-        now = time.time()
-        hit = getattr(self, "_home_cache", None)
-        if hit and hit[1] and now - hit[0] <= ttl:
-            self._home_cache = (now, hit[1])
-            return hit[1]
-        try:
-            with open(HOME_CACHE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            lst = data.get("list") if isinstance(data, dict) else None
-            ts = _safe_int(data.get("ts"), 0) if isinstance(data, dict) else 0
-            if isinstance(lst, list) and lst and now - ts <= ttl:
-                self._home_cache = (now, lst)
-                return lst
-        except Exception:
-            pass
-        return []
+        return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
 
     def _list_params(self, fs, page, limit=None):
         """筛选 → ui/s/n|s/m|s/p|s/r 查询参数"""
@@ -3091,23 +2993,11 @@ class Spider:
         return {"list": chunk, "page": page, "pagecount": pagecount,
                 "limit": len(chunk), "total": total}
 
-    @staticmethod
-    def _mb_preview_image(obj):
-        """磁力专区封面：preview_images[] 里首个 http 地址（国产多数有，欧美多数无）。"""
-        pics = obj.get("preview_images") if isinstance(obj, dict) else None
-        if isinstance(pics, (list, tuple)):
-            for p in pics:
-                text = _to_text(p)
-                if text.startswith(("http://", "https://")):
-                    return text
-        return ""
-
     def _magnet_board_list(self, cat, page):
         """欧美/国产磁力专区目录：GET /v1/ui/m/{western|cn}?page=&limit=36
         （网页 magnet-board 同源：l=36 固定，无筛选 chip，登录态）。
-        item：id/title/uri/hash/size_bytes/seeders/source[/tags][/preview_images]。
-        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；国产多数带 preview_images，
-        欧美部分不带 → 有则出封面，无则留空。"""
+        item：id/title/uri/hash/size_bytes/seeders/source[/tags]。
+        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；列表不带封面。"""
         if cat not in ("western", "cn"):
             return {"list": [], "page": page, "pagecount": 1,
                     "limit": 0, "total": 0}
@@ -3117,17 +3007,6 @@ class Spider:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list):
             items = []
-        # 翻页请求失败（_api_get 兜底成 {}）与「真的没有下一页」（items=[]）
-        # 必须区分：失败时重试一次，仍失败则保留 _api_get 记下的真实原因，
-        # 由 _home_diagnostic 显示诊断卡，而不是静默当成最后一页。
-        if page > 1 and not items and (
-                not isinstance(data, dict) or "items" not in data):
-            time.sleep(0.25)
-            data = self._api_get("/v1/ui/m/%s" % cat,
-                                 {"page": page, "limit": limit})
-            items = data.get("items") if isinstance(data, dict) else None
-            if not isinstance(items, list):
-                items = []
         out = []
         seen = set()
         tag_names = {"zh_sub": "中字", "cracked": "去码", "ltx": "LTX",
@@ -3164,7 +3043,7 @@ class Spider:
             out.append({
                 "vod_id": "mb:%s:%s" % (cat, mid),
                 "vod_name": title,
-                "vod_pic": self._proxy_pic(self._mb_preview_image(m)),
+                "vod_pic": "",
                 "vod_remarks": " ".join(remarks),
                 "type_name": title[:20],
             })
@@ -3764,7 +3643,6 @@ class Spider:
         if not isinstance(data, dict) or not data:
             return {"list": []}
         title = _to_text(data.get("title") or "").strip() or vid
-        pic = self._proxy_pic(self._mb_preview_image(data))
         uri = _to_text(data.get("uri") or "")
         h = _to_text(data.get("hash") or "")
         # 磁力专区 hash 可能带 btih: 前缀或与 uri 不一致；两个来源统一提取
@@ -3819,8 +3697,8 @@ class Spider:
         play_from = []
         play_url = []
         if h:
-            # 与 AV 档案对齐：size 统一成 MB（_format_size_mb 约定），size_bytes
-            # 保留原始字节给 115 标签；name 取种子文件名，和 AV 的 file_name 同源。
+            # 对齐 AV 档案：size 以 MB 计（_format_size_mb 约定），size_bytes 保留
+            # 原始字节给 115 标签；name 取种子文件名，与 AV 的 file_name 同源。
             fname = ""
             for f in files:
                 if isinstance(f, dict):
@@ -3847,7 +3725,7 @@ class Spider:
         vod = {
             "vod_id": vid,
             "vod_name": title,
-            "vod_pic": pic,
+            "vod_pic": "",
             "vod_content": "\n".join(info_lines),
             "vod_blurb": " | ".join([b for b in (
                 source, ("%dB" % size) if size else "",
@@ -5631,22 +5509,12 @@ class Spider:
             "Referer": self.host + "/",
             "Accept": "image/webp,image/*,*/*",
         }
-        # 实测 fastcdn 图床（国产/欧美 preview_images 所在域）对完整 Chrome UA
-        # 直接 403，只认 okhttp 这类简洁 UA → 这类域名直接用简洁 UA。
-        plain_ua = _to_text(LIST_HEADERS_PLAIN.get("User-Agent"))
-        if _pic_host(url).endswith("fastcdn.dpdns.org") and plain_ua:
-            headers["User-Agent"] = plain_ua
         # 连接快速失败、读取给慢图床留时间；两条线路独立，不再重复整页等待。
         img_t = (4.0, 12.0)
         raw, ctype = b"", ""
         explicit_in_primary = False
         if self._android_okhttp is not None:
             raw, ctype = self._android_fetch_pic(url, headers, img_t)
-        if not raw and plain_ua and headers.get("User-Agent") != plain_ua:
-            # 其它图床同样可能因 Chrome UA 被拒：换简洁 UA 在同一线路上再试一次
-            headers["User-Agent"] = plain_ua
-            if self._android_okhttp is not None:
-                raw, ctype = self._android_fetch_pic(url, headers, img_t)
         if not raw and not _pic_is_dead(url):
             r = None
             try:
