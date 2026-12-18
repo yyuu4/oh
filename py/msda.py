@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.8"
+VERSION = "1.7.9"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.9 国产/欧美预览图与翻页：预览图域 fastcdn.dpdns.org 对完整 Chrome UA 返回 403（实测），改简洁 UA 并在其它图床 403 时同线路重试；磁力专区翻页失败重试一次，仍失败显示上游真实原因而非当成最后一页。
 # v1.7.8 修复 OK 主线程崩溃 PyProxy._chaquopyGetDict：WebView 挑战的 Runnable/ValueCallback 代理改为每次请求只创建一次并复用，创建过程不再发生在 Java 回调内部；代理对象有界保活并在结束时撤销未执行的主线程消息，避免 Java 回调落在已回收的 Python 对象上。
 # v1.7.7 国产/欧美详情对齐 AV 档案：播放小标题补文件大小（size 由字节改 MB，_format_size_mb 才能出「5.60GB」），115 标签用种子文件名；两分类列表/详情支持 preview_images 预览图（国产多数有、欧美多数无，无则留空）。
 # v1.7.6 翻页与出图：分类页结果缓存 120s（翻回上一页/返回列表不再重新请求）；女优筛选下拉首屏缓存 300s，翻页不再每页下发不同人名；本机封面服务 backlog 由 5 提到 128（电视同时请求 30+ 张不再被拒），取图并发 4→6。
@@ -3071,6 +3072,17 @@ class Spider:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list):
             items = []
+        # 翻页请求失败（_api_get 兜底成 {}）与「真的没有下一页」（items=[]）
+        # 必须区分：失败时重试一次，仍失败则保留 _api_get 记下的真实原因，
+        # 由 _home_diagnostic 显示诊断卡，而不是静默当成最后一页。
+        if page > 1 and not items and (
+                not isinstance(data, dict) or "items" not in data):
+            time.sleep(0.25)
+            data = self._api_get("/v1/ui/m/%s" % cat,
+                                 {"page": page, "limit": limit})
+            items = data.get("items") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                items = []
         out = []
         seen = set()
         tag_names = {"zh_sub": "中字", "cracked": "去码", "ltx": "LTX",
@@ -5574,12 +5586,22 @@ class Spider:
             "Referer": self.host + "/",
             "Accept": "image/webp,image/*,*/*",
         }
+        # 实测 fastcdn 图床（国产/欧美 preview_images 所在域）对完整 Chrome UA
+        # 直接 403，只认 okhttp 这类简洁 UA → 这类域名直接用简洁 UA。
+        plain_ua = _to_text(LIST_HEADERS_PLAIN.get("User-Agent"))
+        if _pic_host(url).endswith("fastcdn.dpdns.org") and plain_ua:
+            headers["User-Agent"] = plain_ua
         # 连接快速失败、读取给慢图床留时间；两条线路独立，不再重复整页等待。
         img_t = (4.0, 12.0)
         raw, ctype = b"", ""
         explicit_in_primary = False
         if self._android_okhttp is not None:
             raw, ctype = self._android_fetch_pic(url, headers, img_t)
+        if not raw and plain_ua and headers.get("User-Agent") != plain_ua:
+            # 其它图床同样可能因 Chrome UA 被拒：换简洁 UA 在同一线路上再试一次
+            headers["User-Agent"] = plain_ua
+            if self._android_okhttp is not None:
+                raw, ctype = self._android_fetch_pic(url, headers, img_t)
         if not raw and not _pic_is_dead(url):
             r = None
             try:
