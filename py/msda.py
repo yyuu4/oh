@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.8"
+VERSION = "1.7.9"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.9 首页入口异常兜底：homeContent/homeVideoContent/detailContent/searchContent 补 try/except（对齐 categoryContent v1.7.3），Python 异常不再穿 Chaquopy/Java 边界打崩首页——homeContent 失败回最小 class/filters，其余回诊断卡/空 list；_entity_works_posters meta 失败（JSON error/缺 id）补写 diag，消除静默空列表。
 # v1.7.8 首页分类修复：移除 v1.7.7 引入的 429 全局 20s 冷却 fail-fast（单次限流会级联打空首页全部分类，冷缓存实测 8/9 分类只剩诊断卡）；429 仍不自动重试、按请求独立失败。修复 _calendar_list 把限流空结果缓存 300s 的问题（错误空列表不入缓存）。
 # v1.7.7 稳定性加固：①详情路径（ent:/mb:/work）失败改走诊断卡，不再静默空列表，_entity_detail meta 失败补写 diag；②homeContent 三板块 filters.value 深拷贝，修复板块间共享同一列表；③共享 dict 缓存（_pic/_cat/_ent/_star/_newface/_search/_cal 等）统一加 _cache_lock，消除封面服务并发写竞态；④429 命中后 20s 全局冷却，期间快速失败并写诊断（仍不自动重试）；⑤自检 star 改查 categoryContent 响应（按 v1.7.3 设计首页不预取），实体段失败打印 diag；⑥删 _movies_to_list 死代码、changelog v1.2.0 去重、search 缓存 LRU 淘汰替代 clear()。
 # v1.7.6.1 仅修磁力专区详情小标题的单位：size 由字节改为 MB（否则显示 1048576.00GB），115 标签改用种子文件名；不涉及网络/WebView。
@@ -2573,73 +2574,86 @@ class Spider:
         return vals
 
     def homeContent(self, filter=None):
-        classes = []
-        for c in self._classes():
-            if c["type_id"] == "uncensored" and not self.enable_uncensored:
-                continue
-            classes.append(dict(c))
-        tab_days = [self._tab_group("links"), self._days_group(),
-                    self._tags_group(), self._ltx_group(),
-                    self._period_group()]
-        filters = {}
-        for tid in ("av", "fc2", "uncensored"):
-            if tid == "uncensored" and not self.enable_uncensored:
-                continue
-            # 深拷贝组与 value：各板块 filters 完全独立，避免 TVBox 改一处牵连全部
-            filters[tid] = [
-                dict(x, value=[dict(v) for v in (x.get("value") or [])])
-                for x in tab_days
+        # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）：
+        # 失败回最小 class/filters，保证首页板块标签仍可渲染。
+        try:
+            classes = []
+            for c in self._classes():
+                if c["type_id"] == "uncensored" and not self.enable_uncensored:
+                    continue
+                classes.append(dict(c))
+            tab_days = [self._tab_group("links"), self._days_group(),
+                        self._tags_group(), self._ltx_group(),
+                        self._period_group()]
+            filters = {}
+            for tid in ("av", "fc2", "uncensored"):
+                if tid == "uncensored" and not self.enable_uncensored:
+                    continue
+                # 深拷贝组与 value：各板块 filters 完全独立，避免 TVBox 改一处牵连全部
+                filters[tid] = [
+                    dict(x, value=[dict(v) for v in (x.get("value") or [])])
+                    for x in tab_days
+                ]
+            # 厂商目录：板块筛选对齐网页 seg-tabs（有码 av / 无码 uncensored / FC2 fc2，默认 av）
+            # + 实体页「筛选」tab 组（网页 worksByEntity tab=links|playable|all，默认 links）
+            filters["maker"] = [
+                {"key": "class", "name": "板块", "init": "av",
+                 "value": [
+                     {"n": "有码", "v": "av"},
+                     {"n": "无码", "v": "uncensored"},
+                     {"n": "FC2", "v": "fc2"},
+                 ]},
+            ] + self._entity_filter_groups("maker")
+            # 女优下拉不在首页预取 50 人；进入女优分类后用当页目录动态补齐，
+            # 首页因此少一次完整 API/WebView 往返。实体页三组仍静态注册。
+            filters["actress"] = self._entity_filter_groups("actress")
+            # 发售日历：日期带 = 今日±15 连续 31 天（对齐网页 cal-strip）；
+            # 筛选 = 全部/可播/有磁力/可播+有磁力（对齐网页 filter-chip 可叠加）
+            today = _today()
+            date_vals = self._calendar_days(today)
+            filters["calendar"] = [
+                {"key": "date", "name": "日期", "init": today,
+                 "value": date_vals},
+                {"key": "cal", "name": "筛选", "init": "all",
+                 "value": [
+                     {"n": "全部", "v": "all"},
+                     {"n": "可播", "v": "playable"},
+                     {"n": "有磁力", "v": "links"},
+                     {"n": "可播+有磁力", "v": "both"},
+                 ]},
             ]
-        # 厂商目录：板块筛选对齐网页 seg-tabs（有码 av / 无码 uncensored / FC2 fc2，默认 av）
-        # + 实体页「筛选」tab 组（网页 worksByEntity tab=links|playable|all，默认 links）
-        filters["maker"] = [
-            {"key": "class", "name": "板块", "init": "av",
-             "value": [
-                 {"n": "有码", "v": "av"},
-                 {"n": "无码", "v": "uncensored"},
-                 {"n": "FC2", "v": "fc2"},
-             ]},
-        ] + self._entity_filter_groups("maker")
-        # 女优下拉不在首页预取 50 人；进入女优分类后用当页目录动态补齐，
-        # 首页因此少一次完整 API/WebView 往返。实体页三组仍静态注册。
-        filters["actress"] = self._entity_filter_groups("actress")
-        # 发售日历：日期带 = 今日±15 连续 31 天（对齐网页 cal-strip）；
-        # 筛选 = 全部/可播/有磁力/可播+有磁力（对齐网页 filter-chip 可叠加）
-        today = _today()
-        date_vals = self._calendar_days(today)
-        filters["calendar"] = [
-            {"key": "date", "name": "日期", "init": today,
-             "value": date_vals},
-            {"key": "cal", "name": "筛选", "init": "all",
-             "value": [
-                 {"n": "全部", "v": "all"},
-                 {"n": "可播", "v": "playable"},
-                 {"n": "有磁力", "v": "links"},
-                 {"n": "可播+有磁力", "v": "both"},
-             ]},
-        ]
-        # 无筛选板块补空组：客户端 filters[type_id] 若取 undefined 会崩首页聚合
-        #（newface 1.5.0 起亦无 chip；western/cn 磁力专区网页同样无筛选）
-        filters["newface"] = []
-        filters["cn"] = []
-        filters["western"] = []
-        return {"class": classes, "filters": filters}
+            # 无筛选板块补空组：客户端 filters[type_id] 若取 undefined 会崩首页聚合
+            #（newface 1.5.0 起亦无 chip；western/cn 磁力专区网页同样无筛选）
+            filters["newface"] = []
+            filters["cn"] = []
+            filters["western"] = []
+            return {"class": classes, "filters": filters}
+        except Exception as e:
+            self._diag_local.error = ("homeContent %s: %s" % (
+                type(e).__name__, _to_text(e)))[:500]
+            return {"class": [dict(c) for c in self._classes()],
+                    "filters": {}}
 
     def homeVideoContent(self):
-        # 首页推荐：AV 板块最新新作
-        data = self._api_get("/v1/ui/s/n",
-                             {"class": "av", "limit": 50, "page": 1})
-        works = data.get("items") or data.get("works") or []
-        lst = self._works_to_list(works)
-        if not lst:
-            # 空 q 直接 400（"q must be at least 2 characters (or use
-            # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
-            data = self._api_get("/v1/ui/q",
-                                 {"q": "", "class": "av", "limit": 50,
-                                  "playable": 1})
+        # 首页推荐：AV 板块最新新作；异常不得穿 Chaquopy/Java 边界
+        try:
+            data = self._api_get("/v1/ui/s/n",
+                                 {"class": "av", "limit": 50, "page": 1})
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
-        return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
+            if not lst:
+                # 空 q 直接 400（"q must be at least 2 characters (or use
+                # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
+                data = self._api_get("/v1/ui/q",
+                                     {"q": "", "class": "av", "limit": 50,
+                                      "playable": 1})
+                works = data.get("items") or data.get("works") or []
+                lst = self._works_to_list(works)
+            return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
+        except Exception as e:
+            self._diag_local.error = ("homeVideo %s: %s" % (
+                type(e).__name__, _to_text(e)))[:500]
+            return self._home_diagnostic({"list": []}, "首页推荐")
 
     def _list_params(self, fs, page, limit=None):
         """筛选 → ui/s/n|s/m|s/p|s/r 查询参数"""
@@ -2905,6 +2919,13 @@ class Spider:
         if meta is None:
             meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
             if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
+                # HTTP 失败时 _http_get 已写 diag；JSON error/缺 id 补写，
+                # 避免静默空列表（对齐 _entity_detail v1.7.7 同款守卫）
+                if not _to_text(getattr(self._diag_local, "error", "")):
+                    self._diag_local.error = ("entity works %s:%s: %s" % (
+                        kind, eid,
+                        _to_text(meta.get("error")) if isinstance(meta, dict)
+                        else "meta_failed"))[:500]
                 return {"list": [], "page": page, "pagecount": 1,
                         "limit": 0, "total": 0}
             with self._cache_lock:
@@ -3777,19 +3798,25 @@ class Spider:
 
     # ---------- 详情 ----------
     def detailContent(self, ids):
-        vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
-        if not vid:
-            return {"list": []}
+        # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
+        try:
+            vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
+            if not vid:
+                return {"list": []}
+            # 女优/厂商实体（ent:kind:id）→ 作品选集详情
+            if vid.startswith("ent:"):
+                return self._home_diagnostic(self._entity_detail(vid), "实体详情")
+            # 磁力专区条目（mb:western|cn:id）→ 网页 magnet-detail 同源
+            if vid.startswith("mb:"):
+                return self._home_diagnostic(
+                    self._magnet_board_detail(vid), "磁力详情")
+            return self._detail_work(vid)
+        except Exception as e:
+            self._diag_local.error = ("detail %s: %s" % (
+                type(e).__name__, _to_text(e)))[:500]
+            return self._home_diagnostic({"list": []}, "详情")
 
-        # 女优/厂商实体（ent:kind:id）→ 作品选集详情
-        if vid.startswith("ent:"):
-            return self._home_diagnostic(self._entity_detail(vid), "实体详情")
-
-        # 磁力专区条目（mb:western|cn:id）→ 网页 magnet-detail 同源
-        if vid.startswith("mb:"):
-            return self._home_diagnostic(
-                self._magnet_board_detail(vid), "磁力详情")
-
+    def _detail_work(self, vid):
         work = self._get_work(vid)
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
@@ -3986,6 +4013,17 @@ class Spider:
 
     # ---------- 搜索（对齐网页：多 class 合并；上游无 offset → 客户端切片分页） ----------
     def searchContent(self, key, quick=False, pg="1"):
+        # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
+        try:
+            return self._search_content(key, quick, pg)
+        except Exception as e:
+            self._diag_local.error = ("search %s: %s" % (
+                type(e).__name__, _to_text(e)))[:500]
+            page = max(1, _safe_int(pg, 1) or 1)
+            return {"list": [], "page": page, "pagecount": 1,
+                    "limit": self.search_limit, "total": 0}
+
+    def _search_content(self, key, quick=False, pg="1"):
         page = _safe_int(pg, 1)
         if page < 1:
             page = 1
