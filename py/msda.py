@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.11"
+VERSION = "1.7.12"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.12 WebView 结果改走 document.title + getTitle() 纯 Java 读取，彻底移除 ValueCallback（其在 chromium 内被重包装，Chaquopy 映射失败会闪退）；WebView 恢复默认开启，ext.webview=0 可关闭。
 # v1.7.11 默认关闭 WebView 过挑战：本机 OK 上 Chaquopy 动态代理会在主线程抛 DynamicProxy._chaquopyGetType 抽象方法错误直接闪退（onReceiveValue 回调），该路径改为 opt-in（ext.webview=1），失败只显示诊断卡不再崩。
 # v1.7.10 首页偶发空白：推荐接口依次回退 s/n → s/m → s/p → 搜索，全失败用上次成功结果（内存 + 7 天磁盘缓存），不再整块空白。
 # v1.7.9 国产/欧美预览图与翻页：预览图域 fastcdn.dpdns.org 对完整 Chrome UA 返回 403（实测），改简洁 UA 并在其它图床 403 时同线路重试；磁力专区翻页失败重试一次，仍失败显示上游真实原因而非当成最后一页。
@@ -1262,6 +1263,11 @@ def _pic_proxy_mark(proxy="", success=False):
 # Chaquopy 会尝试重建代理对象并抛 PyProxy._chaquopyGetDict 抽象方法错误
 # （主线程未捕获 → OK 直接崩溃）。这里做有界保活。
 _WEBVIEW_PROXY_KEEP = []
+# WebView 结果回传：JS 写 document.title，Python 用 getTitle() 读取。
+# 不用 evaluateJavascript 回调（ValueCallback 会被 chromium 重包装后回调，
+# Chaquopy 映射失败会在主线程抛抽象方法错误 → 闪退）。
+WEBVIEW_TITLE_MARK = "MSDA::"
+WEBVIEW_TITLE_NONE = "MSDA::NONE"
 
 
 def _webview_keep(obj):
@@ -1319,10 +1325,10 @@ class Spider:
         self._diag_local = threading.local()
         self._webview_lock = threading.Lock()
         self._webview_ua = ""
-        # WebView 过 Cloudflare 依赖 Chaquopy 的 Java 动态代理，本机 OK 实测
-        # 会在主线程抛 PyProxy/DynamicProxy 抽象方法错误（未捕获 → 闪退），
-        # 因此默认关闭；确需时用 ext.webview=1 显式开启。
-        self.webview_enabled = False
+        # WebView 过 Cloudflare：结果经 document.title 回传，不注册
+        # ValueCallback（该回调会被 chromium 重包装，Chaquopy 映射失败会在
+        # 主线程抛抽象方法错误直接闪退）。ext.webview=0 可彻底关闭。
+        self.webview_enabled = True
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1445,8 +1451,8 @@ class Spider:
                 pass
         if "webview" in extend:
             self.webview_enabled = _to_text(
-                extend.get("webview")).strip().lower() in (
-                    "1", "true", "yes", "on")
+                extend.get("webview")).strip().lower() not in (
+                    "0", "false", "off", "no", "disable")
         if extend.get("key") or extend.get("siteKey"):
             self._ext_site_key = str(
                 extend.get("key") or extend.get("siteKey") or "").strip()
@@ -1630,7 +1636,6 @@ class Spider:
         handler = jclass("android.os.Handler")(
             jclass("android.os.Looper").getMainLooper())
         runnable_interface = jclass("java.lang.Runnable")
-        callback_interface = jclass("android.webkit.ValueCallback")
         webview_class = jclass("android.webkit.WebView")
         cookie_manager_class = jclass("android.webkit.CookieManager")
         forbidden = {"user-agent", "cookie", "origin", "referer", "host",
@@ -1659,9 +1664,8 @@ class Spider:
             deadline = time.time() + max(15.0, float(timeout or self.timeout) + 8.0)
             state = {"view": None, "cookie_manager": None, "result": None,
                      "error": "", "cookies": "",
-                     "result_offset": 0, "result_chunks": [],
                      "target_challenge_loaded": False,
-                     "pending": [], "ui_task": None, "js_cb": None}
+                     "pending": [], "ui_task": None}
 
             def finish(error=""):
                 if done.is_set():
@@ -1693,17 +1697,6 @@ class Spider:
                 def run(self):
                     try:
                         self.fn()
-                    except Exception as e:
-                        finish(_to_text(e) or type(e).__name__)
-
-            class JsCallback(dynamic_proxy(callback_interface)):
-                def __init__(self, fn):
-                    super().__init__()
-                    self.fn = fn
-
-                def onReceiveValue(self, value):
-                    try:
-                        self.fn(value)
                     except Exception as e:
                         finish(_to_text(e) or type(e).__name__)
 
@@ -1748,12 +1741,17 @@ class Spider:
                 if view is None:
                     finish("WebView was destroyed")
                     return
-                state["result_offset"] = 0
-                state["result_chunks"] = []
                 view.evaluateJavascript(fetch_script, None)
-                post(poll_result, 400)
+                post(read_step, 500)
 
-            def poll_result():
+            def read_step():
+                """不用 evaluateJavascript 回调取结果：让页面把结果写进
+                document.title，下一轮在本代理线程用纯 Java 的 getTitle() 读回。
+
+                ValueCallback 由 chromium 重新包装后再回调，Chaquopy 无法把
+                该 Java 对象映射回 Python，会在主线程抛
+                DynamicProxy._chaquopyGetType 抽象方法错误 → OK 直接闪退。
+                """
                 if done.is_set():
                     return
                 if time.time() >= deadline:
@@ -1763,49 +1761,39 @@ class Spider:
                 if view is None:
                     finish("WebView was destroyed")
                     return
-                # evaluateJavascript 经 JNI/Binder 回调；整段回传新人/日历的
-                # 大 JSON 存在原生回调崩溃风险。每块最多 8192 个 JS UTF-16
-                # 单元且不拆 emoji 代理对，全部转义时也保持在小回调范围内。
-                offset = state["result_offset"]
-                script = (
-                    "(function(){var r=window.msdaResult;"
-                    "if(r===null||r===undefined)return null;"
-                    "var e=Math.min(r.length,%d);"
-                    "if(e<r.length&&e>%d&&r.charCodeAt(e-1)>=0xD800"
-                    "&&r.charCodeAt(e-1)<=0xDBFF)e--;"
-                    "return {text:r.slice(%d,e),next:e,done:e>=r.length};})()"
-                    % (offset + 8192, offset, offset)
-                )
-                callback = state.get("js_cb")
-                if callback is None:
-                    finish("WebView callback missing")
+                try:
+                    raw = _to_text(view.getTitle())
+                except Exception:
+                    raw = ""
+                if raw.startswith(WEBVIEW_TITLE_MARK):
+                    text = raw[len(WEBVIEW_TITLE_MARK):]
+                    # 只有真正的 JSON 结果才处理；NONE 表示 fetch 还没回来，
+                    # 下面继续让页面刷新 title，避免拿到旧结果死循环。
+                    if text and text != "NONE":
+                        handle_payload(text)
+                        return
+                try:
+                    view.evaluateJavascript(
+                        "(function(){var r=window.msdaResult;"
+                        "document.title=(r===null||r===undefined)"
+                        "?'" + WEBVIEW_TITLE_NONE + "':('"
+                        + WEBVIEW_TITLE_MARK + "'+r);})()", None)
+                except Exception:
+                    finish("WebView title write failed")
                     return
-                view.evaluateJavascript(script, callback)
+                post(read_step, 600)
 
-            def on_result(raw):
+            def handle_payload(text):
                 if done.is_set():
                     return
-                if raw is None or _to_text(raw) in ("", "null"):
-                    if state["result_offset"]:
-                        state["result_offset"] = 0
-                        state["result_chunks"] = []
-                    post(poll_result, 350)
+                try:
+                    payload = json.loads(text)
+                except Exception:
+                    post(read_step, 350)
                     return
-                part = json.loads(str(raw))
-                if part is None:
-                    post(poll_result, 350)
-                    return
-                if not isinstance(part, dict) or not isinstance(
-                        part.get("text"), str):
-                    raise ValueError("bad WebView response chunk")
-                state["result_chunks"].append(part["text"])
-                state["result_offset"] = int(part.get("next"))
-                if not part.get("done"):
-                    post(poll_result)
-                    return
-                payload = json.loads("".join(state["result_chunks"]))
                 if not isinstance(payload, dict):
-                    raise ValueError("bad WebView response")
+                    post(read_step, 350)
+                    return
                 if payload.get("error"):
                     finish("WebView JS: " + _to_text(payload.get("error")))
                     return
@@ -1819,6 +1807,15 @@ class Spider:
                         if view is not None and not state["target_challenge_loaded"]:
                             state["target_challenge_loaded"] = True
                             view.loadUrl(full_url)
+                        # 清掉旧结果，防止把上一次的 403 当成新结果反复重试
+                        try:
+                            if view is not None:
+                                view.evaluateJavascript(
+                                    "(function(){window.msdaResult=null;"
+                                    "document.title='" + WEBVIEW_TITLE_NONE
+                                    + "';})()", None)
+                        except Exception:
+                            pass
                         post(start_fetch, 1800)
                     else:
                         finish("WebView still receives 403/HTML")
@@ -1826,9 +1823,6 @@ class Spider:
                 state["result"] = payload
                 state["cookies"] = capture_cookies()
                 finish()
-
-            state["js_cb"] = JsCallback(lambda value: on_result(value))
-            _webview_keep(state["js_cb"])
 
             def start():
                 view = webview_class(app)
@@ -1865,8 +1859,7 @@ class Spider:
                 self.cookie = self._merge_auth_cookie(
                     self.cookie, state["cookies"])
             response = _WebViewResponse(payload, state.get("cookies") or "")
-            # 代理实例会做保活，这里释放分块缓冲，避免 32 位设备长期驻留大字符串
-            state["result_chunks"] = []
+            # 代理实例会做保活，这里释放大字符串，避免 32 位设备长期驻留
             state["result"] = None
             state["pending"] = []
             return response
@@ -1880,9 +1873,7 @@ class Spider:
             "Content-Type")).lower()
         if status != 403 and not ctype.startswith("text/html"):
             return response
-        if jclass is None or not getattr(self, "webview_enabled", False):
-            # 默认不启用：该路径的 Java 动态代理在本机 OK/Chaquopy 上会
-            # 在主线程抛抽象方法错误直接闪退（见 1.7.8/1.7.11 说明）。
+        if jclass is None or not getattr(self, "webview_enabled", True):
             return response
         response._webview_attempted = True
         try:
