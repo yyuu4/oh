@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.5"
+VERSION = "1.7.6"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.6 翻页与出图：分类页结果缓存 120s（翻回上一页/返回列表不再重新请求）；女优筛选下拉首屏缓存 300s，翻页不再每页下发不同人名；本机封面服务 backlog 由 5 提到 128（电视同时请求 30+ 张不再被拒），取图并发 4→6。
 # v1.7.5 海报兼容与耗时修复：OK/Chaquopy 优先用宿主原生 OkHttp 下载二进制封面，无 requests/curl_cffi 时还有 urllib 兜底；显式代理失败后不再扫描 5 个本机代理端口，所有兜底延续显式代理，避免自动直连。
 # v1.7.4 修复国产/欧美 115 离线漏拼磁力参数，磁力 hash 统一从 hash/uri 提取有效 btih；WebView 先载同源轻量根页再 fetch，只有仍遇挑战才加载目标 URL，减少新人/日历大响应重复渲染。
 # v1.7.3 电视/32 位优化：首页取消女优下拉预取（进分类后用当页数据生成）；详情预告探测延后到播放；新人本地 36 条分页；封面限 4 并发、480px、RGB_565、32 条内存缓存，缓存命中不排队；分类 Python 异常转诊断卡，避免穿透 Java 边界。
@@ -1055,9 +1056,10 @@ _PIC_SRV_LOCK = threading.Lock()
 _PIC_AUTO_PROXY_PORTS = (7897, 7890, 10809, 10808, 1080)
 _PIC_AUTO_PROXY = {"active": "", "retry_after": 0.0}
 _PIC_PROXY_LOCK = threading.Lock()
-# ThreadingHTTPServer 会按图片数创建线程；最多 4 个下载/解码任务，
+# ThreadingHTTPServer 会按图片数创建线程；限制同时下载/解码的任务数，
 # 防止 36～87 张封面同时占用原始字节、Java 位图和 Python 缓冲区。
-_PIC_FETCH_SLOTS = threading.BoundedSemaphore(4)
+# 6 路在 32 位电视上仍属有界占用（单张解码约 0.4MP），但比 4 路更快铺满一屏。
+_PIC_FETCH_SLOTS = threading.BoundedSemaphore(6)
 
 
 def _pic_host(url):
@@ -1175,8 +1177,13 @@ def _pic_server_base():
                 def do_HEAD(self):
                     self._serve(False)
 
-            httpd = ThreadingHTTPServer(("127.0.0.1", 0), _PicHandler)
-            httpd.daemon_threads = True
+            # 电视端一次翻页会同时请求 30+ 张封面；TCPServer 默认 backlog=5，
+            # 超出后新连接直接被拒（表现为白图/延迟重试），这里放大排队。
+            class _PicHTTPServer(ThreadingHTTPServer):
+                daemon_threads = True
+                request_queue_size = 128
+
+            httpd = _PicHTTPServer(("127.0.0.1", 0), _PicHandler)
             t = threading.Thread(target=httpd.serve_forever,
                                  kwargs={"poll_interval": 0.2})
             t.daemon = True
@@ -1320,6 +1327,9 @@ class Spider:
         self._magnets_cache = {}  # code -> (ts, [link])
         self._dmm_cache = {}      # number -> (ts, [candidate])；空列表=确定无预览
         self._cal_cache = {}      # date -> (ts, norm list)；TTL 300s，翻页复用
+        self._cat_cache = {}      # 分类页 -> (ts, result)；TTL 120s，翻回/返回复用
+        self._star_filter_cache = (0.0, [])   # 女优下拉首屏 → TTL 300s
+        self._newface_cache = (0.0, [])       # 新人目录全量 → TTL 300s
         self._search_cache = {}   # "kw|class|page" -> (ts, list, total)
         self._search_last = 0.0
         self._search_block_until = 0.0
@@ -2723,7 +2733,14 @@ class Spider:
 
     # ---------- 女优 / 厂商目录 ----------
     def _build_actress_star_filters(self, items):
-        """用已进入的女优目录当页数据生成 star 下拉，不另发目录请求。"""
+        """用已进入的女优目录首屏数据生成 star 下拉，不另发目录请求。
+        下拉选项缓存 300s：翻页时不再每页下发一组不同的人名，客户端
+        筛选栏保持稳定（每页重刷 50 项在电视上会明显拖慢翻页）。"""
+        now = time.time()
+        hit = getattr(self, "_star_filter_cache", None)
+        if hit and now - hit[0] < 300 and len(hit[1]) > 1:
+            return [{"key": "star", "name": "女优", "init": "",
+                     "value": list(hit[1])}]
         values = [{"n": "全部", "v": ""}]
         for it in items or []:
             if not isinstance(it, dict):
@@ -2740,6 +2757,7 @@ class Spider:
                 break
         if len(values) <= 1:
             return []
+        self._star_filter_cache = (now, values)
         return [{"key": "star", "name": "女优", "init": "", "value": values}]
 
     def _entity_filter_groups(self, kind, meta=None):
@@ -3039,6 +3057,10 @@ class Spider:
                 "limit": len(out), "total": total}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
+        key = self._cat_page_key(tid, pg, filter, extend)
+        hit = self._cat_page_get(key)
+        if hit is not None:
+            return self._home_diagnostic(hit, _to_text(tid) or "分类")
         try:
             result = self._category_content(tid, pg, filter, extend)
         except Exception as e:
@@ -3048,7 +3070,63 @@ class Spider:
                 _to_text(tid), type(e).__name__, _to_text(e)))[:500]
             result = {"list": [], "page": 1, "pagecount": 1,
                       "limit": 0, "total": 0}
-        return self._home_diagnostic(result, _to_text(tid) or "分类")
+        out = self._home_diagnostic(result, _to_text(tid) or "分类")
+        # 只缓存真正拿到列表的结果：翻回上一页/返回列表可立即出图，
+        # 失败或诊断卡不缓存，避免把错误钉住两分钟。
+        if (out.get("list") and not _to_text(
+                getattr(self._diag_local, "error", ""))):
+            self._cat_page_put(key, out)
+        return out
+
+    def _cat_page_key(self, tid, pg, filter, extend):
+        """分类页缓存键：板块 + 页码 + 生效筛选；筛选顺序不同不影响命中。"""
+        fs = {}
+        for src in (filter, extend):
+            if isinstance(src, dict):
+                for k, v in src.items():
+                    if isinstance(v, (str, int, float, bool)) or v is None:
+                        fs[_to_text(k)] = _to_text(v)
+        try:
+            sig = json.dumps(fs, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            sig = ""
+        return "%s|%s|%s" % (_to_text(tid), _safe_int(pg, 1), sig)
+
+    def _cat_page_get(self, key):
+        cache = getattr(self, "_cat_cache", None)
+        if not isinstance(cache, dict) or not key:
+            return None
+        hit = cache.get(key)
+        if not hit:
+            return None
+        if time.time() - hit[0] > 120:
+            cache.pop(key, None)
+            return None
+        cache.pop(key, None)     # 先删后写维持「首键最旧」
+        cache[key] = hit
+        return self._cat_copy(hit[1])
+
+    @staticmethod
+    def _cat_copy(result):
+        """浅拷贝 list/filters：客户端原地改动不污染分类页缓存。"""
+        out = dict(result or {})
+        out["list"] = list(out.get("list") or [])
+        flt = out.get("filters")
+        if isinstance(flt, dict):
+            out["filters"] = dict(flt)
+        return out
+
+    def _cat_page_put(self, key, result, cap=32):
+        if not key or not isinstance(result, dict):
+            return
+        cache = getattr(self, "_cat_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._cat_cache = cache
+        cache.pop(key, None)
+        cache[key] = (time.time(), self._cat_copy(result))
+        while len(cache) > cap:
+            cache.pop(next(iter(cache)), None)
 
     def _category_content(self, tid, pg=1, filter=None, extend=None):
         t = _to_text(tid)
