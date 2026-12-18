@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.9"
+VERSION = "1.7.10"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.10 首页偶发空白：推荐接口依次回退 s/n → s/m → s/p → 搜索，全失败用上次成功结果（内存 + 7 天磁盘缓存），不再整块空白。
 # v1.7.9 国产/欧美预览图与翻页：预览图域 fastcdn.dpdns.org 对完整 Chrome UA 返回 403（实测），改简洁 UA 并在其它图床 403 时同线路重试；磁力专区翻页失败重试一次，仍失败显示上游真实原因而非当成最后一页。
 # v1.7.8 修复 OK 主线程崩溃 PyProxy._chaquopyGetDict：WebView 挑战的 Runnable/ValueCallback 代理改为每次请求只创建一次并复用，创建过程不再发生在 Java 回调内部；代理对象有界保活并在结束时撤销未执行的主线程消息，避免 Java 回调落在已回收的 Python 对象上。
 # v1.7.7 国产/欧美详情对齐 AV 档案：播放小标题补文件大小（size 由字节改 MB，_format_size_mb 才能出「5.60GB」），115 标签用种子文件名；两分类列表/详情支持 preview_images 预览图（国产多数有、欧美多数无，无则留空）。
@@ -172,6 +173,8 @@ DEFAULT_COOKIE_115 = ("UID=7090991_R1_1797055783; CID=fe719933f76f75268c521bcce0
 OFF_PREFIX_115 = "http://115off/"
 OFF_TRACE_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_trace.txt")
 OFF_PENDING_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_pending.json")
+# 首页成功结果落盘：接口偶发失败时首页仍能出图（7 天过期）
+HOME_CACHE_FILE = os.path.join(os.path.expanduser("~"), ".msda_home_cache.json")
 # AI 封面解码成品磁盘缓存（跨重启，避免冷启动重解密；键=去 auth_key 后 URL 的 md5）
 PIC_DISK_DIR = os.path.join(os.path.expanduser("~"), ".javdbui_pic_cache")
 
@@ -2668,20 +2671,60 @@ class Spider:
         return {"class": classes, "filters": filters}
 
     def homeVideoContent(self):
-        # 首页推荐：AV 板块最新新作
-        data = self._api_get("/v1/ui/s/n",
-                             {"class": "av", "limit": 50, "page": 1})
-        works = data.get("items") or data.get("works") or []
-        lst = self._works_to_list(works)
-        if not lst:
-            # 空 q 直接 400（"q must be at least 2 characters (or use
-            # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
-            data = self._api_get("/v1/ui/q",
-                                 {"q": "", "class": "av", "limit": 50,
-                                  "playable": 1})
+        # 首页推荐：AV 板块最新新作。单接口偶发 403/超时会让整块首页空白，
+        # 依次换「有磁链」「可播」「搜索兜底」，全失败再用上次成功结果。
+        attempts = (
+            ("/v1/ui/s/n", {"class": "av", "limit": 50, "page": 1}),
+            ("/v1/ui/s/m", {"class": "av", "limit": 50, "page": 1}),
+            ("/v1/ui/s/p", {"class": "av", "limit": 50, "page": 1}),
+            # 空 q 直接 400（需 playable=1 才能浏览）
+            ("/v1/ui/q", {"q": "", "class": "av", "limit": 50,
+                          "playable": 1}),
+        )
+        for path, params in attempts:
+            data = self._api_get(path, params)
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
-        return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
+            if lst:
+                self._home_save(lst[:50])
+                return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
+        cached = self._home_load()
+        if cached:
+            return {"list": cached}
+        return self._home_diagnostic({"list": []}, "首页推荐")
+
+    def _home_save(self, lst):
+        """记下首页成功结果：内存即时用，磁盘供重启后仍能出图。"""
+        try:
+            self._home_cache = (time.time(), lst)
+        except Exception:
+            pass
+        try:
+            with open(HOME_CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump({"ts": int(time.time()), "list": lst}, f,
+                          ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _home_load(self):
+        """上次成功的首页（内存 → 磁盘），超过 7 天视为过期。"""
+        ttl = 7 * 86400
+        now = time.time()
+        hit = getattr(self, "_home_cache", None)
+        if hit and hit[1] and now - hit[0] <= ttl:
+            self._home_cache = (now, hit[1])
+            return hit[1]
+        try:
+            with open(HOME_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            lst = data.get("list") if isinstance(data, dict) else None
+            ts = _safe_int(data.get("ts"), 0) if isinstance(data, dict) else 0
+            if isinstance(lst, list) and lst and now - ts <= ttl:
+                self._home_cache = (now, lst)
+                return lst
+        except Exception:
+            pass
+        return []
 
     def _list_params(self, fs, page, limit=None):
         """筛选 → ui/s/n|s/m|s/p|s/r 查询参数"""
