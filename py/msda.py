@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.6"
+VERSION = "1.7.7"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.7 国产/欧美详情对齐 AV 档案：播放小标题补文件大小（size 由字节改 MB，_format_size_mb 才能出「5.60GB」），115 标签用种子文件名；两分类列表/详情支持 preview_images 预览图（国产多数有、欧美多数无，无则留空）。
 # v1.7.6 翻页与出图：分类页结果缓存 120s（翻回上一页/返回列表不再重新请求）；女优筛选下拉首屏缓存 300s，翻页不再每页下发不同人名；本机封面服务 backlog 由 5 提到 128（电视同时请求 30+ 张不再被拒），取图并发 4→6。
 # v1.7.5 海报兼容与耗时修复：OK/Chaquopy 优先用宿主原生 OkHttp 下载二进制封面，无 requests/curl_cffi 时还有 urllib 兜底；显式代理失败后不再扫描 5 个本机代理端口，所有兜底延续显式代理，避免自动直连。
 # v1.7.4 修复国产/欧美 115 离线漏拼磁力参数，磁力 hash 统一从 hash/uri 提取有效 btih；WebView 先载同源轻量根页再 fetch，只有仍遇挑战才加载目标 URL，减少新人/日历大响应重复渲染。
@@ -2992,11 +2993,23 @@ class Spider:
         return {"list": chunk, "page": page, "pagecount": pagecount,
                 "limit": len(chunk), "total": total}
 
+    @staticmethod
+    def _mb_preview_image(obj):
+        """磁力专区封面：preview_images[] 里首个 http 地址（国产多数有，欧美多数无）。"""
+        pics = obj.get("preview_images") if isinstance(obj, dict) else None
+        if isinstance(pics, (list, tuple)):
+            for p in pics:
+                text = _to_text(p)
+                if text.startswith(("http://", "https://")):
+                    return text
+        return ""
+
     def _magnet_board_list(self, cat, page):
         """欧美/国产磁力专区目录：GET /v1/ui/m/{western|cn}?page=&limit=36
         （网页 magnet-board 同源：l=36 固定，无筛选 chip，登录态）。
-        item：id/title/uri/hash/size_bytes/seeders/source[/tags]。
-        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；无封面（列表不带 preview_images）。"""
+        item：id/title/uri/hash/size_bytes/seeders/source[/tags][/preview_images]。
+        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；国产多数带 preview_images，
+        欧美部分不带 → 有则出封面，无则留空。"""
         if cat not in ("western", "cn"):
             return {"list": [], "page": page, "pagecount": 1,
                     "limit": 0, "total": 0}
@@ -3042,7 +3055,7 @@ class Spider:
             out.append({
                 "vod_id": "mb:%s:%s" % (cat, mid),
                 "vod_name": title,
-                "vod_pic": "",
+                "vod_pic": self._proxy_pic(self._mb_preview_image(m)),
                 "vod_remarks": " ".join(remarks),
                 "type_name": title[:20],
             })
@@ -3642,6 +3655,7 @@ class Spider:
         if not isinstance(data, dict) or not data:
             return {"list": []}
         title = _to_text(data.get("title") or "").strip() or vid
+        pic = self._proxy_pic(self._mb_preview_image(data))
         uri = _to_text(data.get("uri") or "")
         h = _to_text(data.get("hash") or "")
         # 磁力专区 hash 可能带 btih: 前缀或与 uri 不一致；两个来源统一提取
@@ -3696,8 +3710,18 @@ class Spider:
         play_from = []
         play_url = []
         if h:
-            g = {"hash": h, "size": size, "size_bytes": size,
-                 "name": title, "tags": tags}
+            # 与 AV 档案对齐：size 统一成 MB（_format_size_mb 约定），size_bytes
+            # 保留原始字节给 115 标签；name 取种子文件名，和 AV 的 file_name 同源。
+            fname = ""
+            for f in files:
+                if isinstance(f, dict):
+                    fname = _to_text(f.get("path") or f.get("name") or "")
+                    if fname:
+                        break
+            g = {"hash": h,
+                 "size": (size / (1024.0 * 1024)) if size > 0 else 0,
+                 "size_bytes": size,
+                 "name": fname or title, "tags": tags}
             if self.enable_magnet:
                 play_from.append("磁力")
                 play_url.append("%s$%s" % (
@@ -3714,7 +3738,7 @@ class Spider:
         vod = {
             "vod_id": vid,
             "vod_name": title,
-            "vod_pic": "",
+            "vod_pic": pic,
             "vod_content": "\n".join(info_lines),
             "vod_blurb": " | ".join([b for b in (
                 source, ("%dB" % size) if size else "",
