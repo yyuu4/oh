@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.7"
+VERSION = "1.7.8"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.8 修复 OK 主线程崩溃 PyProxy._chaquopyGetDict：WebView 挑战的 Runnable/ValueCallback 代理改为每次请求只创建一次并复用，创建过程不再发生在 Java 回调内部；代理对象有界保活并在结束时撤销未执行的主线程消息，避免 Java 回调落在已回收的 Python 对象上。
 # v1.7.7 国产/欧美详情对齐 AV 档案：播放小标题补文件大小（size 由字节改 MB，_format_size_mb 才能出「5.60GB」），115 标签用种子文件名；两分类列表/详情支持 preview_images 预览图（国产多数有、欧美多数无，无则留空）。
 # v1.7.6 翻页与出图：分类页结果缓存 120s（翻回上一页/返回列表不再重新请求）；女优筛选下拉首屏缓存 300s，翻页不再每页下发不同人名；本机封面服务 backlog 由 5 提到 128（电视同时请求 30+ 张不再被拒），取图并发 4→6。
 # v1.7.5 海报兼容与耗时修复：OK/Chaquopy 优先用宿主原生 OkHttp 下载二进制封面，无 requests/curl_cffi 时还有 urllib 兜底；显式代理失败后不再扫描 5 个本机代理端口，所有兜底延续显式代理，避免自动直连。
@@ -1251,6 +1252,22 @@ def _pic_proxy_mark(proxy="", success=False):
             _PIC_AUTO_PROXY["retry_after"] = time.time() + 60
 
 
+# WebView 挑战用的 Java 动态代理对象必须在 Java 消息执行完之前一直存活：
+# 一旦 Python 侧引用被回收，主线程再回调 run()/onReceiveValue() 时，
+# Chaquopy 会尝试重建代理对象并抛 PyProxy._chaquopyGetDict 抽象方法错误
+# （主线程未捕获 → OK 直接崩溃）。这里做有界保活。
+_WEBVIEW_PROXY_KEEP = []
+
+
+def _webview_keep(obj):
+    try:
+        _WEBVIEW_PROXY_KEEP.append(obj)
+        if len(_WEBVIEW_PROXY_KEEP) > 16:
+            del _WEBVIEW_PROXY_KEEP[:len(_WEBVIEW_PROXY_KEEP) - 16]
+    except Exception:
+        pass
+
+
 # ==================== Spider ====================
 
 class Spider:
@@ -1628,14 +1645,23 @@ class Spider:
             done = threading.Event()
             deadline = time.time() + max(15.0, float(timeout or self.timeout) + 8.0)
             state = {"view": None, "cookie_manager": None, "result": None,
-                     "error": "", "cookies": "", "tasks": [],
+                     "error": "", "cookies": "",
                      "result_offset": 0, "result_chunks": [],
-                     "target_challenge_loaded": False}
+                     "target_challenge_loaded": False,
+                     "pending": [], "ui_task": None, "js_cb": None}
 
             def finish(error=""):
                 if done.is_set():
                     return
                 state["error"] = _to_text(error)
+                # 先撤销还没执行的主线程消息：回调晚到会落在已结束的请求上
+                try:
+                    task = state.get("ui_task")
+                    if task is not None:
+                        handler.removeCallbacks(task)
+                except Exception:
+                    pass
+                state["pending"] = []
                 view = state.get("view")
                 state["view"] = None
                 if view is not None:
@@ -1668,9 +1694,25 @@ class Spider:
                     except Exception as e:
                         finish(_to_text(e) or type(e).__name__)
 
+            def dispatch():
+                if done.is_set():
+                    return
+                pending = state["pending"]
+                if not pending:
+                    return
+                pending.pop(0)()
+
+            # 代理实例只在发起线程创建一次并复用；绝不能在 Java 回调里 new
+            # 代理对象——实测会在 PyInvocationHandler 内重建对象并抛
+            # PyProxy._chaquopyGetDict 抽象方法错误，崩在主线程。
+            state["ui_task"] = UiTask(dispatch)
+            _webview_keep(state["ui_task"])
+
             def post(fn, delay=0):
-                task = UiTask(fn)
-                state["tasks"].append(task)
+                state["pending"].append(fn)
+                task = state.get("ui_task")
+                if task is None:
+                    return
                 if delay:
                     handler.postDelayed(task, int(delay))
                 else:
@@ -1721,8 +1763,10 @@ class Spider:
                     "return {text:r.slice(%d,e),next:e,done:e>=r.length};})()"
                     % (offset + 8192, offset, offset)
                 )
-                callback = JsCallback(on_result)
-                state["tasks"].append(callback)
+                callback = state.get("js_cb")
+                if callback is None:
+                    finish("WebView callback missing")
+                    return
                 view.evaluateJavascript(script, callback)
 
             def on_result(raw):
@@ -1770,6 +1814,9 @@ class Spider:
                 state["cookies"] = capture_cookies()
                 finish()
 
+            state["js_cb"] = JsCallback(lambda value: on_result(value))
+            _webview_keep(state["js_cb"])
+
             def start():
                 view = webview_class(app)
                 state["view"] = view
@@ -1804,7 +1851,12 @@ class Spider:
             if state.get("cookies"):
                 self.cookie = self._merge_auth_cookie(
                     self.cookie, state["cookies"])
-            return _WebViewResponse(payload, state.get("cookies") or "")
+            response = _WebViewResponse(payload, state.get("cookies") or "")
+            # 代理实例会做保活，这里释放分块缓冲，避免 32 位设备长期驻留大字符串
+            state["result_chunks"] = []
+            state["result"] = None
+            state["pending"] = []
+            return response
 
     def _webview_if_challenge(self, method, url, response, params=None,
                               headers=None, timeout=None, json_body=None):
