@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.8.2 32 位电视间歇故障两处根因：①封面/HLS 本机服务首启失败原先 tried=True 永久钉死直到进程重启（慢盒子 3s 探活超时即中招，海报短链一直空、只能重启 OK 才出图）→ 改为 60s 冷却后允许重试；②WebView 挑战回调原先 post 到 MainLooper 再在调用线程 done.wait，若 spider 恰在主线程被 OK 调用则主线程阻塞、回调永远排不上、死锁到超时（冷启动「反复打开才出主页」）→ 改挂共享 HandlerThread。
 # v1.8.1 国产/欧美预览图 403 根因修复：ixdifg 图床对 Chrome WEB_UA + 无 TLS 指纹（requests/urllib/OkHttp）回 403 HTML，导致本机 /pic/ 短链取图 404 白图；_fetch_pic 主路径未拿到字节时改用 okhttp UA 直连重试一次（实测 okhttp UA 无需指纹可 200，dmm 等既有图床两 UA 均通，不影响其他分类）。
 # v1.8.0 国产/欧美磁力专区出预览图：列表 _magnet_board_list 与详情 _magnet_board_detail 的 vod_pic 改取上游 preview_images[0] 经 _proxy_pic 短链交付（原先硬编码空串）；无图条目仍回空串，不影响播放源/115离线/其他分类。
 # v1.7.11 限流与诊断防污染：①_http_get 命中 429 后 break attempts_plan，不再换请求头重打（429 为 IP 级限流，换头无意义，限流期请求量减半）；②categoryContent/homeVideoContent/detailContent 入口清 _diag_local.error，同线程 stale error 不再污染缓存命中/空返回路径的诊断判断。
@@ -781,8 +782,10 @@ def _shrink_pic(data, mime, max_w=480):
 _HLS_CACHE = {}            # token -> (ts, text)
 _HLS_CACHE_MAX = 8
 _HLS_TTL = 1800
-_HLS_SRV = {"base": "", "tried": False, "spider": None}
+_HLS_SRV = {"base": "", "retry_after": 0.0, "spider": None}
 _HLS_SRV_LOCK = threading.Lock()
+# 与封面服务同款：首启失败不永久钉死，冷却 60s 后允许再试。
+_HLS_SRV_RETRY = 60.0
 
 
 def _hls_put(text):
@@ -860,14 +863,14 @@ def _hls_server_base():
     """懒启动 127.0.0.1 本地服务，返回 base（http://127.0.0.1:port）或 ""。"""
     if _HLS_SRV["base"]:
         return _HLS_SRV["base"]
-    if _HLS_SRV["tried"]:
+    if time.time() < float(_HLS_SRV.get("retry_after") or 0):
         return ""
     with _HLS_SRV_LOCK:
         if _HLS_SRV["base"]:
             return _HLS_SRV["base"]
-        if _HLS_SRV["tried"]:
+        if time.time() < float(_HLS_SRV.get("retry_after") or 0):
             return ""
-        _HLS_SRV["tried"] = True
+        _HLS_SRV["retry_after"] = time.time() + _HLS_SRV_RETRY
         try:
             try:
                 from http.server import (BaseHTTPRequestHandler,
@@ -1057,8 +1060,11 @@ def _hls_local_url(text, spider=None):
 _PIC_DEAD = {}                 # host -> expire_ts（只跳过直连，不影响代理/缓存/URL 输出）
 _PIC_DEAD_TTL = 180
 _PIC_DEAD_LOCK = threading.Lock()
-_PIC_SRV = {"base": "", "tried": False, "spider": None}
+_PIC_SRV = {"base": "", "retry_after": 0.0, "spider": None}
 _PIC_SRV_LOCK = threading.Lock()
+# 首启失败不再永久钉死：慢盒子上 3s 探活可能超时，冷却 60s 后允许再试
+#（原先 tried=True 直到进程重启，海报短链一直空、只能重启 OK 才出图）。
+_PIC_SRV_RETRY = 60.0
 # 显式 ext.proxy 永远优先；未配置时才在实际失败图片上探测常见本机代理端口。
 _PIC_AUTO_PROXY_PORTS = (7897, 7890, 10809, 10808, 1080)
 _PIC_AUTO_PROXY = {"active": "", "retry_after": 0.0}
@@ -1123,14 +1129,14 @@ def _pic_server_base():
     """懒启动 127.0.0.1 封面服务，返回 base 或 ""（探活绕开系统 http_proxy）。"""
     if _PIC_SRV["base"]:
         return _PIC_SRV["base"]
-    if _PIC_SRV["tried"]:
+    if time.time() < float(_PIC_SRV.get("retry_after") or 0):
         return ""
     with _PIC_SRV_LOCK:
         if _PIC_SRV["base"]:
             return _PIC_SRV["base"]
-        if _PIC_SRV["tried"]:
+        if time.time() < float(_PIC_SRV.get("retry_after") or 0):
             return ""
-        _PIC_SRV["tried"] = True
+        _PIC_SRV["retry_after"] = time.time() + _PIC_SRV_RETRY
         try:
             try:
                 from http.server import (BaseHTTPRequestHandler,
@@ -1258,6 +1264,32 @@ def _pic_proxy_mark(proxy="", success=False):
 
 
 # ==================== Spider ====================
+
+# WebView 回调专用 HandlerThread：若 post 到 MainLooper 再在调用线程
+# done.wait，而 spider 恰在主线程被 OK 调用 → 主线程阻塞导致回调
+# 永远排不上，死锁到超时（32 位电视冷启动「反复打开才出主页」根因之一）。
+_WV_THREAD = {"handler": None, "thread": None}
+_WV_THREAD_LOCK = threading.Lock()
+
+
+def _webview_handler():
+    """懒创建 WebView 专用 HandlerThread 的 Handler；非 Android 直接抛错。"""
+    if jclass is None:
+        raise RuntimeError("WebView unavailable")
+    handler = _WV_THREAD.get("handler")
+    if handler is not None:
+        return handler
+    with _WV_THREAD_LOCK:
+        handler = _WV_THREAD.get("handler")
+        if handler is not None:
+            return handler
+        thread = jclass("android.os.HandlerThread")("msda-wv")
+        thread.start()
+        handler = jclass("android.os.Handler")(thread.getLooper())
+        _WV_THREAD["thread"] = thread
+        _WV_THREAD["handler"] = handler
+        return handler
+
 
 class Spider:
     def __init__(self):
@@ -1607,8 +1639,7 @@ class Spider:
                 app = None
         if app is None:
             raise RuntimeError("WebView no application context")
-        handler = jclass("android.os.Handler")(
-            jclass("android.os.Looper").getMainLooper())
+        handler = _webview_handler()
         runnable_interface = jclass("java.lang.Runnable")
         callback_interface = jclass("android.webkit.ValueCallback")
         webview_class = jclass("android.webkit.WebView")
