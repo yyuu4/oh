@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.8.2"
+VERSION = "1.8.4"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.8.2 32 位电视间歇故障两处根因：①封面/HLS 本机服务首启失败原先 tried=True 永久钉死直到进程重启（慢盒子 3s 探活超时即中招，海报短链一直空、只能重启 OK 才出图）→ 改为 60s 冷却后允许重试；②WebView 挑战回调原先 post 到 MainLooper 再在调用线程 done.wait，若 spider 恰在主线程被 OK 调用则主线程阻塞、回调永远排不上、死锁到超时（冷启动「反复打开才出主页」）→ 改挂共享 HandlerThread。
+# v1.8.4 CF 会话跨重启：挑战成功的 cf_clearance + 挑战 UA 原子落盘 ~/.msda_wv_session，进程重启 init 读回后带会话直连 OkHttp，免冷启动 WebView 挑战（原先 self.cookie/_webview_ua 仅内存，每次重启首请求必 403 → 串行挑战 + 域名探测，慢盒子上首页超时）；webview 挑战成功与 auth 续期写盘，缺 cf_clearance 或 UA 不写，读失败静默走正常挑战。
+# v1.8.3 闪退回退：撤销 v1.8.2 的 WebView 改挂 HandlerThread（电视非主线程建 WebView 会原生闪退，进首页前即崩）；回退 1.8.1 的 MainLooper 路径；进 WebView 前检测当前线程为主线程则 fail-fast 抛错（防 MainLooper post + 调用线程 done.wait 死锁），非主线程行为与 1.8.1 完全一致；保留封面/HLS 本机服务首启失败后 60s 冷却重试（不再永久钉死到进程重启）。
+# v1.8.2（已撤销其 WebView 部分）曾尝试：①封面/HLS tried 永久钉死改 60s 冷却重试（保留）；②WebView 回调改挂 HandlerThread（实机进首页前闪退，v1.8.3 已回退）。
 # v1.8.1 国产/欧美预览图 403 根因修复：ixdifg 图床对 Chrome WEB_UA + 无 TLS 指纹（requests/urllib/OkHttp）回 403 HTML，导致本机 /pic/ 短链取图 404 白图；_fetch_pic 主路径未拿到字节时改用 okhttp UA 直连重试一次（实测 okhttp UA 无需指纹可 200，dmm 等既有图床两 UA 均通，不影响其他分类）。
 # v1.8.0 国产/欧美磁力专区出预览图：列表 _magnet_board_list 与详情 _magnet_board_detail 的 vod_pic 改取上游 preview_images[0] 经 _proxy_pic 短链交付（原先硬编码空串）；无图条目仍回空串，不影响播放源/115离线/其他分类。
 # v1.7.11 限流与诊断防污染：①_http_get 命中 429 后 break attempts_plan，不再换请求头重打（429 为 IP 级限流，换头无意义，限流期请求量减半）；②categoryContent/homeVideoContent/detailContent 入口清 _diag_local.error，同线程 stale error 不再污染缓存命中/空返回路径的诊断判断。
@@ -179,6 +181,8 @@ OFF_TRACE_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_trace.txt")
 OFF_PENDING_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_pending.json")
 # AI 封面解码成品磁盘缓存（跨重启，避免冷启动重解密；键=去 auth_key 后 URL 的 md5）
 PIC_DISK_DIR = os.path.join(os.path.expanduser("~"), ".javdbui_pic_cache")
+# CF 会话（cf_clearance + 挑战 UA）跨重启落盘：进程重启后免冷启动 WebView 挑战
+WV_SESSION_FILE = os.path.join(os.path.expanduser("~"), ".msda_wv_session")
 
 
 def _trace_write(text):
@@ -1265,32 +1269,6 @@ def _pic_proxy_mark(proxy="", success=False):
 
 # ==================== Spider ====================
 
-# WebView 回调专用 HandlerThread：若 post 到 MainLooper 再在调用线程
-# done.wait，而 spider 恰在主线程被 OK 调用 → 主线程阻塞导致回调
-# 永远排不上，死锁到超时（32 位电视冷启动「反复打开才出主页」根因之一）。
-_WV_THREAD = {"handler": None, "thread": None}
-_WV_THREAD_LOCK = threading.Lock()
-
-
-def _webview_handler():
-    """懒创建 WebView 专用 HandlerThread 的 Handler；非 Android 直接抛错。"""
-    if jclass is None:
-        raise RuntimeError("WebView unavailable")
-    handler = _WV_THREAD.get("handler")
-    if handler is not None:
-        return handler
-    with _WV_THREAD_LOCK:
-        handler = _WV_THREAD.get("handler")
-        if handler is not None:
-            return handler
-        thread = jclass("android.os.HandlerThread")("msda-wv")
-        thread.start()
-        handler = jclass("android.os.Handler")(thread.getLooper())
-        _WV_THREAD["thread"] = thread
-        _WV_THREAD["handler"] = handler
-        return handler
-
-
 class Spider:
     def __init__(self):
         self.s = None          # FANZA API 会话（curl_cffi 优先）
@@ -1335,6 +1313,7 @@ class Spider:
         self._diag_local = threading.local()
         self._webview_lock = threading.Lock()
         self._webview_ua = ""
+        self._load_wv_session()
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1639,7 +1618,21 @@ class Spider:
                 app = None
         if app is None:
             raise RuntimeError("WebView no application context")
-        handler = _webview_handler()
+        # 必须挂 MainLooper（与 1.8.1 一致）：非主线程建 WebView 在部分
+        # 电视 WebView 上会原生闪退；若本调用恰在主线程，post 后 done.wait
+        # 会死锁 → 下方先做主线程检测 fail-fast，不进阻塞等待。
+        try:
+            _cur_looper = jclass("android.os.Looper").myLooper()
+            _main_looper = jclass("android.os.Looper").getMainLooper()
+            if _cur_looper is not None and _main_looper is not None and \
+                    _cur_looper.equals(_main_looper):
+                raise RuntimeError("WebView on main thread")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+        handler = jclass("android.os.Handler")(
+            jclass("android.os.Looper").getMainLooper())
         runnable_interface = jclass("java.lang.Runnable")
         callback_interface = jclass("android.webkit.ValueCallback")
         webview_class = jclass("android.webkit.WebView")
@@ -1845,6 +1838,7 @@ class Spider:
             if state.get("cookies"):
                 self.cookie = self._merge_auth_cookie(
                     self.cookie, state["cookies"])
+                self._save_wv_session()
             return _WebViewResponse(payload, state.get("cookies") or "")
 
     def _webview_if_challenge(self, method, url, response, params=None,
@@ -2022,6 +2016,34 @@ class Spider:
                     pairs[key] = value.strip()
         return "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
 
+    def _load_wv_session(self):
+        """跨重启恢复 CF 会话（cf_clearance + 挑战 UA）；失败静默，走正常挑战。"""
+        try:
+            with open(WV_SESSION_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            cookie = _to_text((data or {}).get("cookie") or "")
+            ua = _to_text((data or {}).get("ua") or "")
+            if "cf_clearance=" in cookie and ua:
+                self.cookie = cookie
+                self._webview_ua = ua
+        except Exception:
+            pass
+
+    def _save_wv_session(self):
+        """挑战成功后原子落盘 CF 会话；缺 cf_clearance 或 UA 不写。"""
+        try:
+            cookie = _to_text(self.cookie or "")
+            ua = _to_text(self._webview_ua or "")
+            if "cf_clearance=" not in cookie or not ua:
+                return
+            tmp = WV_SESSION_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"cookie": cookie, "ua": ua,
+                           "ts": int(time.time())}, f, ensure_ascii=False)
+            os.replace(tmp, WV_SESSION_FILE)
+        except Exception:
+            pass
+
     def _auth_refresh(self):
         """401 登录要求：POST /v1/auth/login，会话 Cookie 写入 Session 与显式 Cookie。"""
         if not self.auth_username or not self.auth_password:
@@ -2084,6 +2106,7 @@ class Spider:
                     cookie = "; ".join("%s=%s" % (k, v)
                                        for k, v in pairs.items())
                     self.cookie = self._merge_auth_cookie(self.cookie, cookie)
+                    self._save_wv_session()
                 self._auth_block_until = 0.0
                 return True
             except Exception:
