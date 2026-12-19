@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.10"
+VERSION = "1.7.11"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.11 限流与诊断防污染：①_http_get 命中 429 后 break attempts_plan，不再换请求头重打（429 为 IP 级限流，换头无意义，限流期请求量减半）；②categoryContent/homeVideoContent/detailContent 入口清 _diag_local.error，同线程 stale error 不再污染缓存命中/空返回路径的诊断判断。
 # v1.7.10 首页静默白屏第三轮修复：①homeContent 异常兜底 filters 补全板块空组（原 {} 会让客户端 filters[type_id] 取 undefined 崩首页聚合，对齐 1.6.0 实测根因）；②_http_get 对 200+空 JSON（{}/null/标量）改按失败写 error，不再清 error 静默白屏；③_api_get 对 {data:null}/{data:{}} 包装空载荷补写 diag，消除包装层静默空列表。
 # v1.7.9 首页入口异常兜底：homeContent/homeVideoContent/detailContent/searchContent 补 try/except（对齐 categoryContent v1.7.3），Python 异常不再穿 Chaquopy/Java 边界打崩首页——homeContent 失败回最小 class/filters，其余回诊断卡/空 list；_entity_works_posters meta 失败（JSON error/缺 id）补写 diag，消除静默空列表。
 # v1.7.8 首页分类修复：移除 v1.7.7 引入的 429 全局 20s 冷却 fail-fast（单次限流会级联打空首页全部分类，冷缓存实测 8/9 分类只剩诊断卡）；429 仍不自动重试、按请求独立失败。修复 _calendar_list 把限流空结果缓存 300s 的问题（错误空列表不入缓存）。
@@ -2198,6 +2199,9 @@ class Spider:
                 return data if isinstance(data, dict) else {}
             if _err and _err not in errors:
                 errors.append(_err)
+            # 429 为 IP 级限流，换请求头无意义：停止后续 attempts，限流期请求量减半
+            if _err == "rate_limited_429":
+                break
         web_error = _to_text(getattr(self._diag_local, "webview_error", ""))
         if web_error:
             errors.insert(0, "W:" + web_error)
@@ -2649,6 +2653,8 @@ class Spider:
 
     def homeVideoContent(self):
         # 首页推荐：AV 板块最新新作；异常不得穿 Chaquopy/Java 边界
+        # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
+        self._diag_local.error = ""
         try:
             data = self._api_get("/v1/ui/s/n",
                                  {"class": "av", "limit": 50, "page": 1})
@@ -3114,6 +3120,9 @@ class Spider:
                 "limit": len(out), "total": total}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
+        # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
+        #（缓存命中路径不经 _http_get，不会清 error）
+        self._diag_local.error = ""
         key = self._cat_page_key(tid, pg, filter, extend)
         hit = self._cat_page_get(key)
         if hit is not None:
@@ -3812,6 +3821,8 @@ class Spider:
     # ---------- 详情 ----------
     def detailContent(self, ids):
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
+        # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
+        self._diag_local.error = ""
         try:
             vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
             if not vid:
