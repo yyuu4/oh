@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.8.1 国产/欧美预览图 403 根因修复：ixdifg 图床对 Chrome WEB_UA + 无 TLS 指纹（requests/urllib/OkHttp）回 403 HTML，导致本机 /pic/ 短链取图 404 白图；_fetch_pic 主路径未拿到字节时改用 okhttp UA 直连重试一次（实测 okhttp UA 无需指纹可 200，dmm 等既有图床两 UA 均通，不影响其他分类）。
 # v1.8.0 国产/欧美磁力专区出预览图：列表 _magnet_board_list 与详情 _magnet_board_detail 的 vod_pic 改取上游 preview_images[0] 经 _proxy_pic 短链交付（原先硬编码空串）；无图条目仍回空串，不影响播放源/115离线/其他分类。
 # v1.7.11 限流与诊断防污染：①_http_get 命中 429 后 break attempts_plan，不再换请求头重打（429 为 IP 级限流，换头无意义，限流期请求量减半）；②categoryContent/homeVideoContent/detailContent 入口清 _diag_local.error，同线程 stale error 不再污染缓存命中/空返回路径的诊断判断。
 # v1.7.10 首页静默白屏第三轮修复：①homeContent 异常兜底 filters 补全板块空组（原 {} 会让客户端 filters[type_id] 取 undefined 崩首页聚合，对齐 1.6.0 实测根因）；②_http_get 对 200+空 JSON（{}/null/标量）改按失败写 error，不再清 error 静默白屏；③_api_get 对 {data:null}/{data:{}} 包装空载荷补写 diag，消除包装层静默空列表。
@@ -5675,6 +5676,46 @@ class Spider:
             if r is not None and r.status_code == 200 and r.content:
                 raw = r.content
                 ctype = _to_text(r.headers.get("Content-Type") or "")
+
+        # v1.8.1 根因：ixdifg（国产/欧美 preview_images）对 Chrome WEB_UA +
+        # 无 TLS 指纹（requests/urllib/OkHttp）回 403 HTML；okhttp UA 实测
+        # 无需指纹即可 200。主路径未拿到字节时换头直连再试一次（dmm 等
+        # 图床两种 UA 均 200，不影响既有分类）。
+        if not raw and not _pic_is_dead(url):
+            headers = {
+                "User-Agent": "okhttp/3.12.13",
+                "Accept": "*/*",
+            }
+            if self._android_okhttp is not None:
+                raw, ctype = self._android_fetch_pic(url, headers, img_t)
+            if not raw:
+                r = None
+                try:
+                    if self.s is not None:
+                        r = self.s.get(url, headers=headers, timeout=img_t,
+                                       verify=self.verify)
+                    elif requests is not None:
+                        proxies = ({"http": self.proxy, "https": self.proxy}
+                                   if self.proxy else None)
+                        r = requests.get(url, headers=headers, timeout=img_t,
+                                         verify=self.verify, proxies=proxies)
+                    else:
+                        import urllib.request
+                        proxy_map = ({"http": self.proxy, "https": self.proxy}
+                                     if self.proxy else {})
+                        opener = urllib.request.build_opener(
+                            urllib.request.ProxyHandler(proxy_map))
+                        req = urllib.request.Request(url, headers=headers)
+                        with opener.open(req, timeout=img_t[1]) as ur:
+                            if ur.getcode() == 200:
+                                raw = ur.read()
+                                ctype = _to_text(
+                                    ur.headers.get("Content-Type") or "")
+                except Exception:
+                    r = None
+                if r is not None and r.status_code == 200 and r.content:
+                    raw = r.content
+                    ctype = _to_text(r.headers.get("Content-Type") or "")
 
         if not raw and (requests or creq):
             candidates, auto_tried = _pic_proxy_candidates(
