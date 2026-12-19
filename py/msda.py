@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.9"
+VERSION = "1.7.10"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.7.10 首页静默白屏第三轮修复：①homeContent 异常兜底 filters 补全板块空组（原 {} 会让客户端 filters[type_id] 取 undefined 崩首页聚合，对齐 1.6.0 实测根因）；②_http_get 对 200+空 JSON（{}/null/标量）改按失败写 error，不再清 error 静默白屏；③_api_get 对 {data:null}/{data:{}} 包装空载荷补写 diag，消除包装层静默空列表。
 # v1.7.9 首页入口异常兜底：homeContent/homeVideoContent/detailContent/searchContent 补 try/except（对齐 categoryContent v1.7.3），Python 异常不再穿 Chaquopy/Java 边界打崩首页——homeContent 失败回最小 class/filters，其余回诊断卡/空 list；_entity_works_posters meta 失败（JSON error/缺 id）补写 diag，消除静默空列表。
 # v1.7.8 首页分类修复：移除 v1.7.7 引入的 429 全局 20s 冷却 fail-fast（单次限流会级联打空首页全部分类，冷缓存实测 8/9 分类只剩诊断卡）；429 仍不自动重试、按请求独立失败。修复 _calendar_list 把限流空结果缓存 300s 的问题（错误空列表不入缓存）。
 # v1.7.7 稳定性加固：①详情路径（ent:/mb:/work）失败改走诊断卡，不再静默空列表，_entity_detail meta 失败补写 diag；②homeContent 三板块 filters.value 深拷贝，修复板块间共享同一列表；③共享 dict 缓存（_pic/_cat/_ent/_star/_newface/_search/_cal 等）统一加 _cache_lock，消除封面服务并发写竞态；④429 命中后 20s 全局冷却，期间快速失败并写诊断（仍不自动重试）；⑤自检 star 改查 categoryContent 响应（按 v1.7.3 设计首页不预取），实体段失败打印 diag；⑥删 _movies_to_list 死代码、changelog v1.2.0 去重、search 缓存 LRU 淘汰替代 clear()。
@@ -2174,10 +2175,14 @@ class Spider:
                     except Exception as e:
                         return None, _to_text(e) or "bad_json"
                     if isinstance(data, dict):
-                        return data, ""
+                        if data:
+                            return data, ""
+                        # 200+{} 空对象：按失败写 error，防静默白屏
+                        return None, "empty_json"
                     if isinstance(data, list):
                         return {"items": data}, ""
-                    return {}, ""
+                    # JSON null/标量不是合法载荷
+                    return None, "empty_json"
                 except Exception as e:
                     if i < HTTP_RETRY:
                         time.sleep(HTTP_RETRY_DELAY)
@@ -2296,10 +2301,16 @@ class Spider:
         if not data:
             return {}
         # 兼容 {data:...} 包装与裸对象两种形态
-        if "data" in data and isinstance(data.get("data"), (dict, list)) \
-                and len(data) <= 3:
+        if "data" in data and len(data) <= 3:
             inner = data.get("data")
-            return inner if isinstance(inner, dict) else {"items": inner}
+            if isinstance(inner, dict) and inner:
+                return inner
+            if isinstance(inner, list):
+                return {"items": inner}
+            # data 包装为 null/{} /标量：按失败写 diag，不再静默白屏
+            if not _to_text(getattr(self._diag_local, "error", "")):
+                self._diag_local.error = "empty_data_wrapper"
+            return {}
         return data
 
     def _site_get(self, path, params=None, timeout=None):
@@ -2631,8 +2642,10 @@ class Spider:
         except Exception as e:
             self._diag_local.error = ("homeContent %s: %s" % (
                 type(e).__name__, _to_text(e)))[:500]
-            return {"class": [dict(c) for c in self._classes()],
-                    "filters": {}}
+            classes = [dict(c) for c in self._classes()]
+            # 兜底 filters 必须覆盖全部板块 key：客户端 filters[type_id] 取 undefined 会崩首页聚合
+            return {"class": classes,
+                    "filters": {c["type_id"]: [] for c in classes}}
 
     def homeVideoContent(self):
         # 首页推荐：AV 板块最新新作；异常不得穿 Chaquopy/Java 边界
