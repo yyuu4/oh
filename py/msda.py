@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.7.11"
+VERSION = "1.8.0"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.8.0 国产/欧美磁力专区出预览图：列表 _magnet_board_list 与详情 _magnet_board_detail 的 vod_pic 改取上游 preview_images[0] 经 _proxy_pic 短链交付（原先硬编码空串）；无图条目仍回空串，不影响播放源/115离线/其他分类。
 # v1.7.11 限流与诊断防污染：①_http_get 命中 429 后 break attempts_plan，不再换请求头重打（429 为 IP 级限流，换头无意义，限流期请求量减半）；②categoryContent/homeVideoContent/detailContent 入口清 _diag_local.error，同线程 stale error 不再污染缓存命中/空返回路径的诊断判断。
 # v1.7.10 首页静默白屏第三轮修复：①homeContent 异常兜底 filters 补全板块空组（原 {} 会让客户端 filters[type_id] 取 undefined 崩首页聚合，对齐 1.6.0 实测根因）；②_http_get 对 200+空 JSON（{}/null/标量）改按失败写 error，不再清 error 静默白屏；③_api_get 对 {data:null}/{data:{}} 包装空载荷补写 diag，消除包装层静默空列表。
 # v1.7.9 首页入口异常兜底：homeContent/homeVideoContent/detailContent/searchContent 补 try/except（对齐 categoryContent v1.7.3），Python 异常不再穿 Chaquopy/Java 边界打崩首页——homeContent 失败回最小 class/filters，其余回诊断卡/空 list；_entity_works_posters meta 失败（JSON error/缺 id）补写 diag，消除静默空列表。
@@ -3058,8 +3059,9 @@ class Spider:
     def _magnet_board_list(self, cat, page):
         """欧美/国产磁力专区目录：GET /v1/ui/m/{western|cn}?page=&limit=36
         （网页 magnet-board 同源：l=36 固定，无筛选 chip，登录态）。
-        item：id/title/uri/hash/size_bytes/seeders/source[/tags]。
-        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；列表不带封面。"""
+        item：id/title/uri/hash/size_bytes/seeders/source[/tags/preview_images]。
+        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；封面取 preview_images[0]
+        经 _proxy_pic 短链（无图则空串，与其他分类出图链路一致）。"""
         if cat not in ("western", "cn"):
             return {"list": [], "page": page, "pagecount": 1,
                     "limit": 0, "total": 0}
@@ -3102,10 +3104,14 @@ class Spider:
             source = _to_text(m.get("source") or "")
             if source:
                 remarks.append(source)
+            pics = m.get("preview_images")
+            pic = self._proxy_pic(
+                _to_text(pics[0]) if isinstance(pics, (list, tuple))
+                and pics else "")
             out.append({
                 "vod_id": "mb:%s:%s" % (cat, mid),
                 "vod_name": title,
-                "vod_pic": "",
+                "vod_pic": pic,
                 "vod_remarks": " ".join(remarks),
                 "type_name": title[:20],
             })
@@ -3798,10 +3804,15 @@ class Spider:
                     _sanitize_play(_offline_episode_label(g, 0)),
                     OFF_PREFIX_115, b64, int(time.time())))
 
+        pics = data.get("preview_images")
+        dpic = self._proxy_pic(
+            _to_text(pics[0]) if isinstance(pics, (list, tuple))
+            and pics else "")
+
         vod = {
             "vod_id": vid,
             "vod_name": title,
-            "vod_pic": "",
+            "vod_pic": dpic,
             "vod_content": "\n".join(info_lines),
             "vod_blurb": " | ".join([b for b in (
                 source, ("%dB" % size) if size else "",
