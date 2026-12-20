@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.4"
+VERSION = "1.9.5"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.5 盒子三症根因修复：①filter/extend 传 JSON 字符串被静默忽略（缓存键与无筛选同键污染）→ _parse_extend 归一，字符串筛选生效且键正确；②destroy 清 _PIC_SRV.spider 致旧 127.0.0.1 短链 404 白海报 → 不再清空 + homeContent 入口即注册（对齐 javdbui 每次刷新）；③模块级 API/host 探测缓存 120s + _base_alive 超时 8s→4s，destroy→重建新实例免再吃 2×timeout 探测吃穿首点预算；④模块级 homeVideo last-good 600s 跨实例回放，重建后首页不裸奔诊断卡。
 # v1.9.4 盒子偶发三症修复：①homeVideoContent 成功缓存 120s + 失败短延迟单次重试 + last-good 600s 回放，首页推荐不再首点裸奔 API（冷启动含域名探测更易超时）；②categoryContent 空列表且有 error 时单次重试，分类首点偶发超时不直接出诊断卡；③_get_work / _entity_detail meta / entity works meta 失败单次重试，对齐 mb: v1.9.3，数字 id 与实体详情首点不再直接诊断；④封面服务探活超时 3s→5s 并二次探测，失败冷却 60s→15s，慢盒子探活误杀导致原图海外 URL 白海报的窗口缩短。
 # v1.9.3 详情首点失败重试：mb: 详情 API 失败（含 429/超时/CF）时短延迟单次重试，首点不再直接出诊断卡需手动再点；无播放源不入成功缓存，防偶发缺 hash 被钉 120s。
 # v1.9.2 欧美详情时好时坏修复：①mb: 详情成功缓存 TTL 120s，接口失败时 600s 内回放旧缓存，上游 429/超时/CF 抖动不再直接出诊断卡；②空 vid / 实体非法 id 空返回强制写 diag error，杜绝 _home_diagnostic 原样回空 list 白屏；③API 返回带 error 字段按失败处理。
@@ -823,6 +824,16 @@ _HLS_SRV = {"base": "", "retry_after": 0.0, "spider": None}
 _HLS_SRV_LOCK = threading.Lock()
 # 与封面服务同款：首启失败不永久钉死，冷却 60s 后允许再试。
 _HLS_SRV_RETRY = 60.0
+
+# 模块级域名探测结果：宿主 destroy→重建 Spider 时实例字段 _api_probed/_host_probed
+# 会清零，新实例再吃一轮 2×timeout 探测（黑洞代理实测单次 8s）会直接吃掉客户端
+# 首点预算。进程内共享 120s：成功复用可连 idx，失败也短窗 fail-fast 不反复探测。
+_MOD_PROBE = {"ts": 0.0, "api_idx": 0, "host_idx": 0,
+              "api_done": False, "host_done": False}
+_MOD_PROBE_LOCK = threading.Lock()
+_MOD_PROBE_TTL = 120.0
+# 模块级首页推荐 last-good：跨实例回放（destroy 重建后 600s 内首页不裸奔）
+_MOD_HOME_VIDEO = {"ts": 0.0, "list": None}
 
 
 def _hls_put(text):
@@ -2343,16 +2354,17 @@ class Spider:
         return out
 
     def _base_alive(self, base):
-        """域名连通性探测：拿到任意 <500 的 HTTP 响应即视为可连。"""
+        """域名连通性探测：拿到任意 <500 的 HTTP 响应即视为可连。
+        超时 4s：黑洞代理实测 8s/次 × 2 host 会吃穿客户端首点预算。"""
         if self._android_okhttp is None and self.s is None:
             return False
         try:
             if self._android_okhttp is not None:
                 r = self._android_request(
-                    "GET", base + "/", timeout=min(8, self.timeout),
+                    "GET", base + "/", timeout=min(4, self.timeout),
                     allow_webview=False)
             else:
-                r = self.s.get(base + "/", timeout=min(8, self.timeout),
+                r = self.s.get(base + "/", timeout=min(4, self.timeout),
                                verify=self.verify, allow_redirects=True)
             # 探测只判断连通性：403/HTML 同样证明域名存活，无需执行挑战。
             code = _safe_int(getattr(r, "status_code", 0), 0)
@@ -2361,27 +2373,57 @@ class Spider:
             return False
 
     def _api_base(self):
-        """数据 API 域名：首次使用探测，优先当前可连的那个。"""
+        """数据 API 域名：首次使用探测，优先当前可连的那个。
+        模块级缓存 120s：destroy→重建新实例免再吃探测超时。"""
         if not self._api_locked and not self._api_probed:
             self._api_probed = True
+            now = time.time()
+            with _MOD_PROBE_LOCK:
+                if (_MOD_PROBE.get("api_done")
+                        and now - float(_MOD_PROBE.get("ts") or 0)
+                        < _MOD_PROBE_TTL):
+                    j = int(_MOD_PROBE.get("api_idx") or 0)
+                    if 0 <= j < len(self.apis):
+                        self._api_idx = j
+                        self.api = self.apis[j]
+                    return self.api
             for i in range(len(self.apis)):
                 j = (self._api_idx + i) % len(self.apis)
                 if self._base_alive(self.apis[j]):
                     self._api_idx = j
                     self.api = self.apis[j]
                     break
+            with _MOD_PROBE_LOCK:
+                _MOD_PROBE["ts"] = time.time()
+                _MOD_PROBE["api_idx"] = self._api_idx
+                _MOD_PROBE["api_done"] = True
         return self.api
 
     def _host_base(self):
-        """站点前端域名：首次使用探测，优先当前可连的那个。"""
+        """站点前端域名：首次使用探测，优先当前可连的那个。
+        模块级缓存 120s：destroy→重建新实例免再吃探测超时。"""
         if not self._host_locked and not self._host_probed:
             self._host_probed = True
+            now = time.time()
+            with _MOD_PROBE_LOCK:
+                if (_MOD_PROBE.get("host_done")
+                        and now - float(_MOD_PROBE.get("ts") or 0)
+                        < _MOD_PROBE_TTL):
+                    j = int(_MOD_PROBE.get("host_idx") or 0)
+                    if 0 <= j < len(self.hosts):
+                        self._host_idx = j
+                        self.host = self.hosts[j]
+                    return self.host
             for i in range(len(self.hosts)):
                 j = (self._host_idx + i) % len(self.hosts)
                 if self._base_alive(self.hosts[j]):
                     self._host_idx = j
                     self.host = self.hosts[j]
                     break
+            with _MOD_PROBE_LOCK:
+                _MOD_PROBE["ts"] = time.time()
+                _MOD_PROBE["host_idx"] = self._host_idx
+                _MOD_PROBE["host_done"] = True
         return self.host
 
     def _base_failover(self, kind):
@@ -2707,6 +2749,12 @@ class Spider:
     def homeContent(self, filter=None):
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）：
         # 失败回最小 class/filters，保证首页板块标签仍可渲染。
+        # 封面 spider 入口即注册：宿主 destroy→重建后仅调 homeContent 时，
+        # 旧 127.0.0.1 短链仍需本服务取图（对齐 javdbui _pic_server_base 每次刷新）。
+        try:
+            _PIC_SRV["spider"] = self
+        except Exception:
+            pass
         try:
             classes = []
             for c in self._classes():
@@ -2777,6 +2825,14 @@ class Spider:
             hit = self._home_video_cache
         if hit and now - hit[0] < 120:
             return self._home_diagnostic({"list": list(hit[1])}, "首页推荐")
+        # 模块级 120s：destroy→重建新实例免裸奔 API（实例缓存随 destroy 丢失）
+        with _MOD_PROBE_LOCK:
+            mod_hit = _MOD_HOME_VIDEO
+            mod_list = list(mod_hit["list"]) if (
+                mod_hit.get("list") and now - float(mod_hit.get("ts") or 0) < 120
+            ) else None
+        if mod_list:
+            return self._home_diagnostic({"list": mod_list}, "首页推荐")
 
         def _fetch():
             data = self._api_get("/v1/ui/s/n",
@@ -2806,13 +2862,25 @@ class Spider:
                 with self._cache_lock:
                     self._home_video_cache = (time.time(), out)
                     self._home_video_last_good = (time.time(), out)
+                with _MOD_PROBE_LOCK:
+                    _MOD_HOME_VIDEO["ts"] = time.time()
+                    _MOD_HOME_VIDEO["list"] = list(out)
                 return self._home_diagnostic({"list": out}, "首页推荐")
             # 两次皆空：600s 内有 last-good 则回放，避免首页裸奔诊断卡
+            #（先实例后模块级：destroy 重建后实例 last-good 已丢）
             with self._cache_lock:
                 lg = self._home_video_last_good
             if lg and now - lg[0] < 600:
                 return self._home_diagnostic({"list": list(lg[1])},
                                              "首页推荐")
+            with _MOD_PROBE_LOCK:
+                mod_lg = list(_MOD_HOME_VIDEO["list"]) if (
+                    _MOD_HOME_VIDEO.get("list")
+                    and now - float(_MOD_HOME_VIDEO.get("ts") or 0) < 600
+                ) else None
+            if mod_lg:
+                self._diag_local.error = ""
+                return self._home_diagnostic({"list": mod_lg}, "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
         except Exception as e:
             self._diag_local.error = ("homeVideo %s: %s" % (
@@ -2823,6 +2891,14 @@ class Spider:
                 self._diag_local.error = ""
                 return self._home_diagnostic({"list": list(lg[1])},
                                              "首页推荐")
+            with _MOD_PROBE_LOCK:
+                mod_lg = list(_MOD_HOME_VIDEO["list"]) if (
+                    _MOD_HOME_VIDEO.get("list")
+                    and now - float(_MOD_HOME_VIDEO.get("ts") or 0) < 600
+                ) else None
+            if mod_lg:
+                self._diag_local.error = ""
+                return self._home_diagnostic({"list": mod_lg}, "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
 
     def _list_params(self, fs, page, limit=None):
@@ -3316,9 +3392,12 @@ class Spider:
         return out
 
     def _cat_page_key(self, tid, pg, filter, extend):
-        """分类页缓存键：板块 + 页码 + 生效筛选；筛选顺序不同不影响命中。"""
+        """分类页缓存键：板块 + 页码 + 生效筛选；筛选顺序不同不影响命中。
+        filter/extend 可能是 JSON 字符串（OK/TVBox 常见传参），须归一后再入键，
+        否则字符串筛选与无筛选同键互相污染。"""
         fs = {}
         for src in (filter, extend):
+            src = self._parse_extend(src)
             if isinstance(src, dict):
                 for k, v in src.items():
                     if isinstance(v, (str, int, float, bool)) or v is None:
@@ -3375,6 +3454,8 @@ class Spider:
             page = 1
         fs = {}
         for src in (filter, extend):
+            # OK/TVBox 常把 filter/extend 传成 JSON 字符串；只认 dict 会静默丢筛选
+            src = self._parse_extend(src)
             if isinstance(src, dict):
                 fs.update(src)
 
@@ -6123,11 +6204,9 @@ class Spider:
                 self.s115.close()
         except Exception:
             pass
-        try:
-            if _PIC_SRV.get("spider") is self:
-                _PIC_SRV["spider"] = None
-        except Exception:
-            pass
+        # 封面 spider 不在 destroy 清空：宿主 destroy 后仍可能在途取旧短链，
+        # 置 None 会 404 白海报（实测 close session 后 _fetch_pic 仍可出图）；
+        # 新实例经 _proxy_pic / homeContent 覆盖注册即可。
         try:
             if _HLS_SRV.get("spider") is self:
                 _HLS_SRV["spider"] = None
