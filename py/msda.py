@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.1 欧美详情空白修复：①诊断卡补全 vod 字段（含 vod_play_from/vod_play_url 空串），客户端详情渲染不再因缺播放字段白屏；②_magnet_board_detail 空返回（非法 vid/空 data）强制写 diag error，保证出诊断卡而非空 list；③尺寸仍受上游限制（多数条目无 size_bytes），有数据时 v1.9.0 标签路径不变。
 # v1.9.0 国产/欧美详情小标题尺寸与115命名对齐：mb: 详情 115 选集小标题前显 [3.42G] 尺寸（_size_tag，G 两位小数/M 整数），off id 命名 label 同用 3.42G 裸串与展示同源（无尺寸回退 _magnet_label）；_offline_episode_label 加 size_text 可选参数，默认自算路径不变，AV 磁力/115 标签与命名行为不变。
 # v1.8.5 欧美/国产 115 串片与命名修复：①串片根因——mb: 详情 number 恒空 + _submit_offline_115 先搜网盘用弱 label（磁力N/纯尺寸）子串碰撞，把错误 pickcode 写进本 hash 缓存；现 number 须强身份（番号/编码式）才先搜网盘，弱 label 置空，_offline_finish 名字回退同样仅强身份生效，弱身份直走 hash 任务不再模糊写缓存。②命名对齐 AV——mb: 详情严格从标题提取 code（_extract_strict_code，无 base[:40] 弱回退）作 number 编入 off id，_offline_new_name 出 番号_标题_标签；提不出 code 仍为 ''。AV 路径 number 恒有番号，行为不变。
 # v1.8.4 CF 会话跨重启：挑战成功的 cf_clearance + 挑战 UA 原子落盘 ~/.msda_wv_session，进程重启 init 读回后带会话直连 OkHttp，免冷启动 WebView 挑战（原先 self.cookie/_webview_ua 仅内存，每次重启首请求必 403 → 串行挑战 + 域名探测，慢盒子上首页超时）；webview 挑战成功与 auth 续期写盘，缺 cf_clearance 或 UA 不写，读失败静默走正常挑战。
@@ -2300,12 +2301,25 @@ class Spider:
         if not error:
             return result
         out = dict(result or {})
+        # v1.9.1 诊断卡补全 vod 字段：客户端详情渲染需要 vod_play_from/
+        # vod_play_url 等键，缺键会白屏；空播放串表示无源，错误在 remarks。
+        msg = ("MSDA " + error)[:240]
         out.update({
             "list": [{
                 "vod_id": "diag:http",
-                "vod_name": ("MSDA " + error)[:240],
+                "vod_name": msg,
                 "vod_pic": "",
                 "vod_remarks": ("%s · %s" % (label, error))[:160],
+                "vod_content": msg,
+                "vod_desc": msg,
+                "vod_blurb": msg,
+                "vod_actor": "",
+                "vod_director": "",
+                "vod_genre": "",
+                "vod_year": "",
+                "vod_tag": "",
+                "vod_play_from": "",
+                "vod_play_url": "",
             }],
             "page": 1, "pagecount": 1, "limit": 1, "total": 1,
         })
@@ -3803,10 +3817,15 @@ class Spider:
         （网页 magnet-detail 同源）。播放源：磁力（hash 重建）+ 115离线（若开）。"""
         parts = vid.split(":", 2)
         if len(parts) != 3 or parts[1] not in ("western", "cn") or not parts[2]:
+            # v1.9.1 空返回强制写 error：否则 _home_diagnostic 原样回空 list → 白屏
+            if not _to_text(getattr(self._diag_local, "error", "")):
+                self._diag_local.error = "bad_magnet_id"
             return {"list": []}
         cat, mid = parts[1], parts[2]
         data = self._api_get("/v1/ui/m/%s/%s" % (cat, mid))
         if not isinstance(data, dict) or not data:
+            if not _to_text(getattr(self._diag_local, "error", "")):
+                self._diag_local.error = "empty_magnet_detail"
             return {"list": []}
         title = _to_text(data.get("title") or "").strip() or vid
         uri = _to_text(data.get("uri") or "")
