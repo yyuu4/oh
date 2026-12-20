@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.2 欧美详情时好时坏修复：①mb: 详情成功缓存 TTL 120s，接口失败时 600s 内回放旧缓存，上游 429/超时/CF 抖动不再直接出诊断卡；②空 vid / 实体非法 id 空返回强制写 diag error，杜绝 _home_diagnostic 原样回空 list 白屏；③API 返回带 error 字段按失败处理。
 # v1.9.1 欧美详情空白修复：①诊断卡补全 vod 字段（含 vod_play_from/vod_play_url 空串），客户端详情渲染不再因缺播放字段白屏；②_magnet_board_detail 空返回（非法 vid/空 data）强制写 diag error，保证出诊断卡而非空 list；③尺寸仍受上游限制（多数条目无 size_bytes），有数据时 v1.9.0 标签路径不变。
 # v1.9.0 国产/欧美详情小标题尺寸与115命名对齐：mb: 详情 115 选集小标题前显 [3.42G] 尺寸（_size_tag，G 两位小数/M 整数），off id 命名 label 同用 3.42G 裸串与展示同源（无尺寸回退 _magnet_label）；_offline_episode_label 加 size_text 可选参数，默认自算路径不变，AV 磁力/115 标签与命名行为不变。
 # v1.8.5 欧美/国产 115 串片与命名修复：①串片根因——mb: 详情 number 恒空 + _submit_offline_115 先搜网盘用弱 label（磁力N/纯尺寸）子串碰撞，把错误 pickcode 写进本 hash 缓存；现 number 须强身份（番号/编码式）才先搜网盘，弱 label 置空，_offline_finish 名字回退同样仅强身份生效，弱身份直走 hash 任务不再模糊写缓存。②命名对齐 AV——mb: 详情严格从标题提取 code（_extract_strict_code，无 base[:40] 弱回退）作 number 编入 off id，_offline_new_name 出 番号_标题_标签；提不出 code 仍为 ''。AV 路径 number 恒有番号，行为不变。
@@ -1376,6 +1377,7 @@ class Spider:
         self._dmm_cache = {}      # number -> (ts, [candidate])；空列表=确定无预览
         self._cal_cache = {}      # date -> (ts, norm list)；TTL 300s，翻页复用
         self._cat_cache = {}      # 分类页 -> (ts, result)；TTL 120s，翻回/返回复用
+        self._mb_detail_cache = {}  # mb: 详情 -> (ts, result)；TTL 120s，失败 600s 回放
         self._star_filter_cache = (0.0, [])   # 女优下拉首屏 → TTL 300s
         self._newface_cache = (0.0, [])       # 新人目录全量 → TTL 300s
         self._search_cache = {}   # "kw|class|page" -> (ts, list, total)
@@ -3678,9 +3680,14 @@ class Spider:
         （115 → 磁力 → 预览 → 在线）。别名 pills 暂不映射（TVBox 无对应 UI）。"""
         parts = _to_text(ent_id).split(":", 2)
         if len(parts) != 3:
+            # v1.9.2 空返回强制写 error，走诊断卡而非空 list 白屏
+            if not _to_text(getattr(self._diag_local, "error", "")):
+                self._diag_local.error = "bad_entity_id"
             return {"list": []}
         _, kind, eid = parts
         if kind not in ("actress", "maker") or not eid:
+            if not _to_text(getattr(self._diag_local, "error", "")):
+                self._diag_local.error = "bad_entity_id"
             return {"list": []}
         now = time.time()
         with self._cache_lock:
@@ -3821,11 +3828,25 @@ class Spider:
             if not _to_text(getattr(self._diag_local, "error", "")):
                 self._diag_local.error = "bad_magnet_id"
             return {"list": []}
+        # v1.9.2 成功缓存 TTL 120s：翻回/连点不再打上游
+        now = time.time()
+        with self._cache_lock:
+            hit = self._mb_detail_cache.get(vid)
+        if hit and now - hit[0] < 120:
+            return {"list": [dict(v) for v in (hit[1].get("list") or [])]}
         cat, mid = parts[1], parts[2]
         data = self._api_get("/v1/ui/m/%s/%s" % (cat, mid))
-        if not isinstance(data, dict) or not data:
+        if not isinstance(data, dict) or not data or data.get("error"):
+            # v1.9.2 接口抖动：600s 内有旧缓存则回放，避免时好时坏
+            with self._cache_lock:
+                hit = self._mb_detail_cache.get(vid)
+            if hit and now - hit[0] < 600:
+                return {"list": [dict(v) for v in (hit[1].get("list") or [])]}
             if not _to_text(getattr(self._diag_local, "error", "")):
-                self._diag_local.error = "empty_magnet_detail"
+                if isinstance(data, dict) and data.get("error"):
+                    self._diag_local.error = ("magnet %s" % _to_text(data.get("error")))[:200]
+                else:
+                    self._diag_local.error = "empty_magnet_detail"
             return {"list": []}
         title = _to_text(data.get("title") or "").strip() or vid
         uri = _to_text(data.get("uri") or "")
@@ -3938,7 +3959,13 @@ class Spider:
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url) if play_url else "",
         }
-        return {"list": [vod]}
+        # v1.9.2 成功落缓存：下次 120s 内直读，接口抖动时 600s 回放
+        result = {"list": [vod]}
+        with self._cache_lock:
+            self._mb_detail_cache[vid] = (time.time(), result)
+            if len(self._mb_detail_cache) > 64:
+                self._mb_detail_cache.pop(next(iter(self._mb_detail_cache)), None)
+        return result
 
     # ---------- 详情 ----------
     def detailContent(self, ids):
@@ -3948,7 +3975,9 @@ class Spider:
         try:
             vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
             if not vid:
-                return {"list": []}
+                # v1.9.2 空 vid 强制写 error，走诊断卡而非空 list 白屏
+                self._diag_local.error = "empty_vid"
+                return self._home_diagnostic({"list": []}, "详情")
             # 女优/厂商实体（ent:kind:id）→ 作品选集详情
             if vid.startswith("ent:"):
                 return self._home_diagnostic(self._entity_detail(vid), "实体详情")
