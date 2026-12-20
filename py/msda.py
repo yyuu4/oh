@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.6"
+VERSION = "1.9.5"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.9.6 429 限流收敛：命中 429 后不再切备用域名，首页推荐、分类、作品/实体/磁力详情也不再叠加入口短延迟重试，单次操作只发 1 次上游请求；非 429 超时/CF 抖动恢复、合法空列表与既有播放链路不变。
 # v1.9.5 盒子三症根因修复：①filter/extend 传 JSON 字符串被静默忽略（缓存键与无筛选同键污染）→ _parse_extend 归一，字符串筛选生效且键正确；②destroy 清 _PIC_SRV.spider 致旧 127.0.0.1 短链 404 白海报 → 不再清空 + homeContent 入口即注册（对齐 javdbui 每次刷新）；③模块级 API/host 探测缓存 120s + _base_alive 超时 8s→4s，destroy→重建新实例免再吃 2×timeout 探测吃穿首点预算；④模块级 homeVideo last-good 600s 跨实例回放，重建后首页不裸奔诊断卡。
 # v1.9.4 盒子偶发三症修复：①homeVideoContent 成功缓存 120s + 失败短延迟单次重试 + last-good 600s 回放，首页推荐不再首点裸奔 API（冷启动含域名探测更易超时）；②categoryContent 空列表且有 error 时单次重试，分类首点偶发超时不直接出诊断卡；③_get_work / _entity_detail meta / entity works meta 失败单次重试，对齐 mb: v1.9.3，数字 id 与实体详情首点不再直接诊断；④封面服务探活超时 3s→5s 并二次探测，失败冷却 60s→15s，慢盒子探活误杀导致原图海外 URL 白海报的窗口缩短。
 # v1.9.3 详情首点失败重试：mb: 详情 API 失败（含 429/超时/CF）时短延迟单次重试，首点不再直接出诊断卡需手动再点；无播放源不入成功缓存，防偶发缺 hash 被钉 120s。
@@ -2457,10 +2456,6 @@ class Spider:
         data = self._http_get(self._api_base() + path, params=params,
                               timeout=timeout)
         if not data:
-            # 429 是 IP 级限流：换域名也不会改变客户端 IP，不再叠加请求。
-            if "rate_limited_429" in _to_text(
-                    getattr(self._diag_local, "error", "")):
-                return {}
             alt = self._base_failover("api")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2485,9 +2480,6 @@ class Spider:
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout)
         if not data:
-            if "rate_limited_429" in _to_text(
-                    getattr(self._diag_local, "error", "")):
-                return {}
             alt = self._base_failover("host")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2500,9 +2492,6 @@ class Spider:
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout, as_json=False)
         if not data:
-            if "rate_limited_429" in _to_text(
-                    getattr(self._diag_local, "error", "")):
-                return {}
             alt = self._base_failover("host")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2851,9 +2840,6 @@ class Spider:
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
             if not lst:
-                if "rate_limited_429" in _to_text(
-                        getattr(self._diag_local, "error", "")):
-                    return []
                 # 空 q 直接 400（"q must be at least 2 characters (or use
                 # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
                 data = self._api_get("/v1/ui/q",
@@ -2867,8 +2853,7 @@ class Spider:
             # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内，
             # 不设全局冷却防级联）；重试前清 error，避免 stale 污染二次判断。
             lst = _fetch()
-            if not lst and "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")):
+            if not lst:
                 time.sleep(0.4)
                 self._diag_local.error = ""
                 lst = _fetch()
@@ -3180,9 +3165,7 @@ class Spider:
         if meta is None:
             meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
             # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内）
-            if (not isinstance(meta, dict) or meta.get("error")
-                    or not meta.get("id")) and "rate_limited_429" not in _to_text(
-                        getattr(self._diag_local, "error", "")):
+            if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
                 time.sleep(0.4)
                 self._diag_local.error = ""
                 meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
@@ -3396,9 +3379,7 @@ class Spider:
         # 不设全局冷却防级联）。重试前清 error，避免 stale 污染二次判断。
         result = _fetch()
         if not (result or {}).get("list") and _to_text(
-                getattr(self._diag_local, "error", "")) and \
-                "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")):
+                getattr(self._diag_local, "error", "")):
             time.sleep(0.4)
             self._diag_local.error = ""
             result = _fetch()
@@ -3593,9 +3574,7 @@ class Spider:
         work = data if isinstance(data, dict) else {}
         # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内）。
         # error 载荷不入成功缓存，防偶发错误被钉 300s。
-        if (not work or work.get("error")) and \
-                "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")):
+        if not work or work.get("error"):
             time.sleep(0.4)
             self._diag_local.error = ""
             data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
@@ -3876,9 +3855,7 @@ class Spider:
         if meta is None:
             meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
             # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内）
-            if (not isinstance(meta, dict) or meta.get("error")
-                    or not meta.get("id")) and "rate_limited_429" not in _to_text(
-                        getattr(self._diag_local, "error", "")):
+            if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
                 time.sleep(0.4)
                 self._diag_local.error = ""
                 meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
@@ -4018,12 +3995,10 @@ class Spider:
         cat, mid = parts[1], parts[2]
         path = "/v1/ui/m/%s/%s" % (cat, mid)
         data = self._api_get(path)
-        # 首点失败单次重试：非 429 的超时/CF 抖动时短延迟再打一次，
-        # 避免首点直接出诊断卡；429 在 v1.9.6 起直接返回，避免请求放大。
+        # v1.9.3 首点失败单次重试：429/超时/CF 抖动时短延迟再打一次，
+        # 避免首点直接出诊断卡、用户需手动点多次才进详情。
         # 仅本详情请求内重试，不设全局冷却（对齐 v1.7.8，防级联打空首页）。
-        if (not isinstance(data, dict) or not data or data.get("error")) and \
-                "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")):
+        if not isinstance(data, dict) or not data or data.get("error"):
             time.sleep(0.4)
             data = self._api_get(path)
         if not isinstance(data, dict) or not data or data.get("error"):
