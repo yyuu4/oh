@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.5"
+VERSION = "1.9.6"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.6 三症根因修复：①POW v2 memory-hard 对齐 pow.worker（alg=v2 走 _pow_solve_v2，tick/b 补 alg/spec）；②ui/res 补传 work.res_token 作 rt（缺则 403 RES_TOKEN_REQUIRED）；③cn115 数字前缀回退（_numeric_prefix + _search_video 前缀搜 fc=1，门控放宽至有前缀即可搜）。
 # v1.9.5 盒子三症根因修复：①filter/extend 传 JSON 字符串被静默忽略（缓存键与无筛选同键污染）→ _parse_extend 归一，字符串筛选生效且键正确；②destroy 清 _PIC_SRV.spider 致旧 127.0.0.1 短链 404 白海报 → 不再清空 + homeContent 入口即注册（对齐 javdbui 每次刷新）；③模块级 API/host 探测缓存 120s + _base_alive 超时 8s→4s，destroy→重建新实例免再吃 2×timeout 探测吃穿首点预算；④模块级 homeVideo last-good 600s 跨实例回放，重建后首页不裸奔诊断卡。
 # v1.9.4 盒子偶发三症修复：①homeVideoContent 成功缓存 120s + 失败短延迟单次重试 + last-good 600s 回放，首页推荐不再首点裸奔 API（冷启动含域名探测更易超时）；②categoryContent 空列表且有 error 时单次重试，分类首点偶发超时不直接出诊断卡；③_get_work / _entity_detail meta / entity works meta 失败单次重试，对齐 mb: v1.9.3，数字 id 与实体详情首点不再直接诊断；④封面服务探活超时 3s→5s 并二次探测，失败冷却 60s→15s，慢盒子探活误杀导致原图海外 URL 白海报的窗口缩短。
 # v1.9.3 详情首点失败重试：mb: 详情 API 失败（含 429/超时/CF）时短延迟单次重试，首点不再直接出诊断卡需手动再点；无播放源不入成功缓存，防偶发缺 hash 被钉 120s。
@@ -1941,9 +1942,105 @@ class Spider:
             headers["User-Agent"] = self._webview_ua
         return headers
 
+    @staticmethod
+    def _pow_solve_v2(salt, spec, bits, max_nonce=200000):
+        """POW v2 memory-hard 求解（对齐 pow.worker）；成功回 nonce，失败回 None。"""
+        def _rotl(x, n):
+            x &= 0xFFFFFFFF
+            return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+        def _bswap(x):
+            x &= 0xFFFFFFFF
+            return (((x & 0xFF) << 24) | ((x & 0xFF00) << 8)
+                    | ((x >> 8) & 0xFF00) | ((x >> 24) & 0xFF)) & 0xFFFFFFFF
+
+        def _imul(a, b):
+            return (a * b) & 0xFFFFFFFF
+
+        def _sha_u32(data):
+            d = hashlib.sha256(data).digest()
+            return [int.from_bytes(d[i:i + 4], "big") for i in range(0, 32, 4)]
+
+        parts = _to_text(spec or "").split(".")
+        if len(parts) != 4 or parts[0] != "v2":
+            return None
+        try:
+            mem = int(parts[1])
+            rounds = int(parts[2])
+            hx = parts[3]
+        except (TypeError, ValueError):
+            return None
+        if (mem < 1024 or (mem & (mem - 1)) != 0
+                or rounds < 256 or len(hx) != 8):
+            return None
+        prog = []
+        for i in range(4):
+            try:
+                v = int(hx[i * 2:i * 2 + 2], 16)
+            except ValueError:
+                return None
+            prog.append((v >> 4) & 3)
+            prog.append(v & 3)
+        salt = _to_text(salt or "")
+        h0 = _sha_u32((salt + ":" + spec).encode("utf-8"))
+        g = [_bswap(x) for x in h0]
+        st = [_bswap(x) for x in h0]
+        v = [0] * mem
+        for i in range(mem):
+            t = st[i & 7]
+            n = st[(i + 3) & 7]
+            t = (_rotl((t + n + i) & 0xFFFFFFFF, 7) ^ 2654435769) & 0xFFFFFFFF
+            t = _imul(t, 2246822507)
+            t = (t ^ (t >> 13)) & 0xFFFFFFFF
+            st[i & 7] = t
+            v[i] = t
+        y = mem - 1
+        prefix = (salt + ":" + spec + ":").encode("utf-8")
+        bits = int(bits)
+        mask = ((-1 << (32 - bits)) & 0xFFFFFFFF) if 0 < bits < 32 else 0
+        nonce = 0
+        while nonce <= max_nonce:
+            e = (g[0] ^ nonce) & 0xFFFFFFFF
+            t = (g[1] ^ (nonce >> 32) ^ 2654435769) & 0xFFFFFFFF
+            r = (g[2] ^ rounds) & 0xFFFFFFFF
+            c = (g[3] ^ g[7]) & 0xFFFFFFFF
+            for n in range(rounds):
+                mw = v[(e ^ r) & y]
+                a = prog[n & 7]
+                if a == 0:
+                    e = (_rotl((e + mw) & 0xFFFFFFFF, 5) ^ t) & 0xFFFFFFFF
+                    t = (_rotl((t ^ mw) & 0xFFFFFFFF, 11) + r) & 0xFFFFFFFF
+                elif a == 1:
+                    t = (_imul((t ^ mw) & 0xFFFFFFFF, 2246822507) + c) & 0xFFFFFFFF
+                    r = _rotl((r + t) & 0xFFFFFFFF, 13)
+                elif a == 2:
+                    r = (_rotl(r ^ ((mw + n) & 0xFFFFFFFF), 9) + e) & 0xFFFFFFFF
+                    c = _rotl((c ^ r) & 0xFFFFFFFF, 7)
+                else:
+                    c = (_imul((c + mw) & 0xFFFFFFFF, 3266489909) ^ e) & 0xFFFFFFFF
+                    e = _rotl((e + c) & 0xFFFFFFFF, 17)
+                o = e
+                e = t
+                t = r
+                r = c
+                c = (o ^ mw) & 0xFFFFFFFF
+            dg = hashlib.sha256(
+                prefix + ("%d:%08x:%08x:%08x:%08x"
+                          % (nonce, e, t, r, c)).encode("utf-8")).digest()
+            word0 = int.from_bytes(dg[:4], "big")
+            if bits <= 0 or bits >= 32:
+                ok = word0 == 0 if bits >= 32 else True
+            else:
+                ok = (word0 & mask) == 0
+            if ok:
+                return nonce
+            nonce += 1
+        return None
+
     def _pow_refresh(self):
-        """428 POW_REQUIRED：GET /v1/ui/tick/a → SHA256(salt:nonce) 前 bits 位为 0
-        → POST /v1/ui/tick/b。成功把 fc_pow 写入 self._pow_cookie_full 并返回 True。"""
+        """428 POW_REQUIRED：GET /v1/ui/tick/a → 解题 → POST /v1/ui/tick/b。
+        alg=v2 走 memory-hard v2（对齐 pow.worker），否则 SHA256(salt:nonce)。
+        成功把 fc_pow 写入 self._pow_cookie_full 并返回 True。"""
         lock = getattr(self, "_pow_lock", None)
         if lock is None:
             lock = threading.Lock()
@@ -1994,19 +2091,22 @@ class Spider:
                     return False
                 bits = int(ch["bits"])
                 salt = str(ch.get("salt") or "")
-                prefix = (salt + ":").encode("utf-8")
-                nonce = 0
-                found = False
-                while nonce < 30000000:
-                    h = hashlib.sha256(
-                        prefix + str(nonce).encode("utf-8")).digest()
-                    full, rem = divmod(bits, 8)
-                    if ((not full or h[:full] == b"\x00" * full)
-                            and (not rem or (h[full] >> (8 - rem)) == 0)):
-                        found = True
-                        break
-                    nonce += 1
-                if not found:
+                alg = _to_text(ch.get("alg") or "")
+                spec = _to_text(ch.get("spec") or "")
+                nonce = None
+                if alg == "v2" and spec:
+                    nonce = self._pow_solve_v2(salt, spec, bits)
+                else:
+                    prefix = (salt + ":").encode("utf-8")
+                    for cand in range(30000000):
+                        h = hashlib.sha256(
+                            prefix + str(cand).encode("utf-8")).digest()
+                        full, rem = divmod(bits, 8)
+                        if ((not full or h[:full] == b"\x00" * full)
+                                and (not rem or (h[full] >> (8 - rem)) == 0)):
+                            nonce = cand
+                            break
+                if nonce is None:
                     return False
                 payload = {
                     "challenge": ch.get("challenge"),
@@ -2016,6 +2116,10 @@ class Spider:
                     "sig": ch.get("sig"),
                     "nonce": nonce,
                 }
+                if ch.get("alg") is not None:
+                    payload["alg"] = ch.get("alg")
+                if ch.get("spec") is not None:
+                    payload["spec"] = ch.get("spec")
                 r2 = _req("POST", api + "/v1/ui/tick/b", json=payload)
                 r2 = self._webview_if_challenge(
                     "POST", api + "/v1/ui/tick/b", r2,
@@ -3509,9 +3613,10 @@ class Spider:
                 "limit": len(out), "total": total or len(out)}
 
     # ---------- 磁力 / 预览 / 在线解析 ----------
-    def _work_links(self, code, number=""):
-        """GET /v1/ui/res?code= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
-        FANZA 磁力挂在 code（番号）上，不是 work id。"""
+    def _work_links(self, code, number="", res_token=""):
+        """GET /v1/ui/res?code=&rt= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
+        FANZA 磁力挂在 code（番号）上，不是 work id。
+        rt = work.res_token（网页 links(code, rt) 同源），缺则 403 RES_TOKEN_REQUIRED。"""
         code = _to_text(code or number).strip()
         if not code:
             return []
@@ -3519,7 +3624,11 @@ class Spider:
         hit = self._magnets_cache.get(code)
         if hit and now - hit[0] < 120:
             return hit[1]
-        data = self._api_get("/v1/ui/res", {"code": code})
+        params = {"code": code}
+        rt = _to_text(res_token or "").strip()
+        if rt:
+            params["rt"] = rt
+        data = self._api_get("/v1/ui/res", params)
         # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
         if not isinstance(data, dict) or "error" in data or "links" not in data:
             return []
@@ -4211,7 +4320,9 @@ class Spider:
         makers = _enames("maker")
 
         # 磁力
-        links = self._work_links(number) if number else []
+        links = self._work_links(
+            number, res_token=_to_text(work.get("res_token") or "")
+        ) if number else []
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
@@ -4692,6 +4803,13 @@ class Spider:
         return bool(re.match(
             r"^(?:FC2-PPV-\d{5,8}|[A-Za-z]{2,10}[-_ ]?\d{2,5})$",
             n, re.I))
+
+    @staticmethod
+    def _numeric_prefix(text):
+        """提取开头数字前缀（如 065）；无则 ''。cn 中文标题弱身份回退搜索用。"""
+        text = _to_text(text or "").strip()
+        m = re.match(r"^(\d{2,4})", text)
+        return m.group(1) if m else ""
 
     def _find_pickcode_by_name(self, name, retries=3, interval=1, exact=""):
         keyword = self._guess_keyword_from_name(name)
@@ -5329,11 +5447,17 @@ class Spider:
                 return self._offline_hint(res,
                                           self._offline_note("115离线完成", display),
                                           info_hash)
-        # 名字回退仅强身份（番号/编码）生效：弱身份（number 空/非码式）
-        # 的模糊命中会把错误 pickcode 写进本 hash 缓存 → 串片。
-        if allow_search and self._is_strong_work_code(number):
+        # 名字回退：强身份（番号/编码）或标题数字前缀（cn 弱身份）生效；
+        # 纯弱身份（无码无前缀）的模糊命中会串片，仍禁。
+        if allow_search and (self._is_strong_work_code(number)
+                             or self._numeric_prefix(title)
+                             or self._numeric_prefix(label)):
             seen = set()
-            for kw in (label, title, name):
+            kws = [label, title, name]
+            np = self._numeric_prefix(title) or self._numeric_prefix(label)
+            if np:
+                kws.append(np)
+            for kw in kws:
                 kw = _to_text(kw).strip()
                 if not kw or kw in seen:
                     continue
@@ -5402,6 +5526,10 @@ class Spider:
                 codes.append(code)
             if code.lower() not in [t.lower() for t in terms]:
                 terms.append(code)
+        # 数字前缀（如 065）：cn 全中文标题 0 命中时按前缀找 fc=1 副本
+        np = self._numeric_prefix(title) or self._numeric_prefix(label)
+        if np and np.lower() not in [t.lower() for t in terms]:
+            terms.append(np)
         if not terms:
             return "", ""
         codes = [k for k in codes
@@ -5431,6 +5559,15 @@ class Spider:
             if codes and any(c.lower() in low for c in codes) \
                     and size_tok and size_tok in low:
                 return pc, n
+        # 数字前缀回退：fc=1 且名字含前缀，唯一命中或尺寸匹配即用
+        if np:
+            hits = [(pc, n) for pc, n in rows if np in n]
+            if len(hits) == 1:
+                return hits[0]
+            if hits and size_tok:
+                for pc, n in hits:
+                    if size_tok in n.lower():
+                        return pc, n
         return "", ""
 
     def _submit_offline_115(self, magnet, title="", label="", number=""):
@@ -5466,15 +5603,16 @@ class Spider:
         task = None
         task_name = ""
 
-        # 强身份（番号/编码）才先搜网盘：number 空时弱 label（磁力N/纯尺寸）
-        # 会跨片子串碰撞，把错误 pickcode 写进本 hash 缓存 → 串片。
-        # AV 路径 number 恒有番号，行为不变；mb: 提不出 code 直走 hash 任务。
+        # 先搜网盘：强身份（番号/编码）或标题数字前缀（cn 弱身份）才搜；
+        # 纯弱 label（磁力N/纯尺寸）会跨片子串碰撞 → 串片，仍禁。
+        # AV 路径 number 恒有番号，行为不变；mb: 提不出 code 但有前缀可搜。
         lab_early = _to_text(label) or dn_hint
         _le = lab_early.strip()
         if _le and (re.match(r"^磁力\d*$", _le, re.I) or re.match(
                 r"^\d+(?:\.\d+)?\s*(?:TB|GB|MB|KB|B)$", _le, re.I)):
             lab_early = ""
-        if self._is_strong_work_code(number) and (
+        if (self._is_strong_work_code(number)
+                or self._numeric_prefix(title)) and (
                 _to_text(title) or lab_early or dn_hint):
             self._off_trace("先搜网盘", t0)
             pc1, name1 = self._search_video(_to_text(title) or dn_hint,
@@ -5663,7 +5801,9 @@ class Spider:
             work = self._get_work(wid) or {}
             number = _to_text(work.get("code") or "")
             title = _to_text(work.get("title") or number or wid)
-            links = self._work_links(number) if number else []
+            links = self._work_links(
+                number, res_token=_to_text(work.get("res_token") or "")
+            ) if number else []
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
             if not magnets:
                 magnets = [g for g in links
