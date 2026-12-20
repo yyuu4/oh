@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.3"
+VERSION = "1.9.4"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.4 盒子偶发三症修复：①homeVideoContent 成功缓存 120s + 失败短延迟单次重试 + last-good 600s 回放，首页推荐不再首点裸奔 API（冷启动含域名探测更易超时）；②categoryContent 空列表且有 error 时单次重试，分类首点偶发超时不直接出诊断卡；③_get_work / _entity_detail meta / entity works meta 失败单次重试，对齐 mb: v1.9.3，数字 id 与实体详情首点不再直接诊断；④封面服务探活超时 3s→5s 并二次探测，失败冷却 60s→15s，慢盒子探活误杀导致原图海外 URL 白海报的窗口缩短。
 # v1.9.3 详情首点失败重试：mb: 详情 API 失败（含 429/超时/CF）时短延迟单次重试，首点不再直接出诊断卡需手动再点；无播放源不入成功缓存，防偶发缺 hash 被钉 120s。
 # v1.9.2 欧美详情时好时坏修复：①mb: 详情成功缓存 TTL 120s，接口失败时 600s 内回放旧缓存，上游 429/超时/CF 抖动不再直接出诊断卡；②空 vid / 实体非法 id 空返回强制写 diag error，杜绝 _home_diagnostic 原样回空 list 白屏；③API 返回带 error 字段按失败处理。
 # v1.9.1 欧美详情空白修复：①诊断卡补全 vod 字段（含 vod_play_from/vod_play_url 空串），客户端详情渲染不再因缺播放字段白屏；②_magnet_board_detail 空返回（非法 vid/空 data）强制写 diag error，保证出诊断卡而非空 list；③尺寸仍受上游限制（多数条目无 size_bytes），有数据时 v1.9.0 标签路径不变。
@@ -1098,9 +1099,9 @@ _PIC_DEAD_TTL = 180
 _PIC_DEAD_LOCK = threading.Lock()
 _PIC_SRV = {"base": "", "retry_after": 0.0, "spider": None}
 _PIC_SRV_LOCK = threading.Lock()
-# 首启失败不再永久钉死：慢盒子上 3s 探活可能超时，冷却 60s 后允许再试
-#（原先 tried=True 直到进程重启，海报短链一直空、只能重启 OK 才出图）。
-_PIC_SRV_RETRY = 60.0
+# 首启失败不再永久钉死：慢盒子上探活可能超时，冷却 15s 后允许再试
+#（v1.9.4：60s→15s，探活误杀后海报短链空窗缩短；原先 tried=True 直到进程重启更糟）。
+_PIC_SRV_RETRY = 15.0
 # 显式 ext.proxy 永远优先；未配置时才在实际失败图片上探测常见本机代理端口。
 _PIC_AUTO_PROXY_PORTS = (7897, 7890, 10809, 10808, 1080)
 _PIC_AUTO_PROXY = {"active": "", "retry_after": 0.0}
@@ -1239,12 +1240,23 @@ def _pic_server_base():
             t.start()
             base = "http://127.0.0.1:%d" % httpd.server_address[1]
             alive = False
+            # v1.9.4 慢盒子：探活 3s→5s，并二次探测；单次超时不再误杀已 bind 的服务
+            #（探活仅 404 视为通——handler 对未知 token 亦 404，连通性足够）。
             try:
                 import urllib.request as _urlreq
                 opener = _urlreq.build_opener(_urlreq.ProxyHandler({}))
-                opener.open(base + "/pic/__probe__.jpg", timeout=3)
-            except Exception as e:
-                alive = getattr(e, "code", None) == 404
+                for _ptry in range(2):
+                    try:
+                        opener.open(base + "/pic/__probe__.jpg", timeout=5)
+                    except Exception as e:
+                        if getattr(e, "code", None) == 404:
+                            alive = True
+                            break
+                    else:
+                        alive = True
+                        break
+            except Exception:
+                alive = False
             if alive:
                 _PIC_SRV["base"] = base
             else:
@@ -1379,6 +1391,8 @@ class Spider:
         self._cal_cache = {}      # date -> (ts, norm list)；TTL 300s，翻页复用
         self._cat_cache = {}      # 分类页 -> (ts, result)；TTL 120s，翻回/返回复用
         self._mb_detail_cache = {}  # mb: 详情 -> (ts, result)；TTL 120s，失败 600s 回放
+        self._home_video_cache = None    # (ts, list) 首页推荐成功 → TTL 120s
+        self._home_video_last_good = None  # (ts, list) 首页推荐 last-good → TTL 600s 回放
         self._star_filter_cache = (0.0, [])   # 女优下拉首屏 → TTL 300s
         self._newface_cache = (0.0, [])       # 新人目录全量 → TTL 300s
         self._search_cache = {}   # "kw|class|page" -> (ts, list, total)
@@ -2757,7 +2771,14 @@ class Spider:
         # 首页推荐：AV 板块最新新作；异常不得穿 Chaquopy/Java 边界
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         self._diag_local.error = ""
-        try:
+        # v1.9.4 成功缓存 120s：返回首页/连点不再打上游（冷启动还含域名探测）
+        now = time.time()
+        with self._cache_lock:
+            hit = self._home_video_cache
+        if hit and now - hit[0] < 120:
+            return self._home_diagnostic({"list": list(hit[1])}, "首页推荐")
+
+        def _fetch():
             data = self._api_get("/v1/ui/s/n",
                                  {"class": "av", "limit": 50, "page": 1})
             works = data.get("items") or data.get("works") or []
@@ -2770,10 +2791,38 @@ class Spider:
                                       "playable": 1})
                 works = data.get("items") or data.get("works") or []
                 lst = self._works_to_list(works)
-            return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
+            return lst
+
+        try:
+            # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内，
+            # 不设全局冷却防级联）；重试前清 error，避免 stale 污染二次判断。
+            lst = _fetch()
+            if not lst:
+                time.sleep(0.4)
+                self._diag_local.error = ""
+                lst = _fetch()
+            if lst:
+                out = lst[:50]
+                with self._cache_lock:
+                    self._home_video_cache = (time.time(), out)
+                    self._home_video_last_good = (time.time(), out)
+                return self._home_diagnostic({"list": out}, "首页推荐")
+            # 两次皆空：600s 内有 last-good 则回放，避免首页裸奔诊断卡
+            with self._cache_lock:
+                lg = self._home_video_last_good
+            if lg and now - lg[0] < 600:
+                return self._home_diagnostic({"list": list(lg[1])},
+                                             "首页推荐")
+            return self._home_diagnostic({"list": []}, "首页推荐")
         except Exception as e:
             self._diag_local.error = ("homeVideo %s: %s" % (
                 type(e).__name__, _to_text(e)))[:500]
+            with self._cache_lock:
+                lg = self._home_video_last_good
+            if lg and now - lg[0] < 600:
+                self._diag_local.error = ""
+                return self._home_diagnostic({"list": list(lg[1])},
+                                             "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
 
     def _list_params(self, fs, page, limit=None):
@@ -3039,6 +3088,11 @@ class Spider:
             meta = hit[1]
         if meta is None:
             meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
+            # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内）
+            if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
+                time.sleep(0.4)
+                self._diag_local.error = ""
+                meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
             if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
                 # HTTP 失败时 _http_get 已写 diag；JSON error/缺 id 补写，
                 # 避免静默空列表（对齐 _entity_detail v1.7.7 同款守卫）
@@ -3234,15 +3288,25 @@ class Spider:
         hit = self._cat_page_get(key)
         if hit is not None:
             return self._home_diagnostic(hit, _to_text(tid) or "分类")
-        try:
-            result = self._category_content(tid, pg, filter, extend)
-        except Exception as e:
-            # 不再让 Python 异常穿过 Chaquopy/Java 边界直接带出 OK；
-            # 以诊断卡显示真实异常，便于区分数据问题与原生渲染崩溃。
-            self._diag_local.error = ("category=%s %s: %s" % (
-                _to_text(tid), type(e).__name__, _to_text(e)))[:500]
-            result = {"list": [], "page": 1, "pagecount": 1,
-                      "limit": 0, "total": 0}
+        def _fetch():
+            try:
+                return self._category_content(tid, pg, filter, extend)
+            except Exception as e:
+                # 不再让 Python 异常穿过 Chaquopy/Java 边界直接带出 OK；
+                # 以诊断卡显示真实异常，便于区分数据问题与原生渲染崩溃。
+                self._diag_local.error = ("category=%s %s: %s" % (
+                    _to_text(tid), type(e).__name__, _to_text(e)))[:500]
+                return {"list": [], "page": 1, "pagecount": 1,
+                        "limit": 0, "total": 0}
+
+        # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内，
+        # 不设全局冷却防级联）。重试前清 error，避免 stale 污染二次判断。
+        result = _fetch()
+        if not (result or {}).get("list") and _to_text(
+                getattr(self._diag_local, "error", "")):
+            time.sleep(0.4)
+            self._diag_local.error = ""
+            result = _fetch()
         out = self._home_diagnostic(result, _to_text(tid) or "分类")
         # 只缓存真正拿到列表的结果：翻回上一页/返回列表可立即出图，
         # 失败或诊断卡不缓存，避免把错误钉住两分钟。
@@ -3427,7 +3491,14 @@ class Spider:
             return hit[1]
         data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
         work = data if isinstance(data, dict) else {}
-        if work:
+        # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内）。
+        # error 载荷不入成功缓存，防偶发错误被钉 300s。
+        if not work or work.get("error"):
+            time.sleep(0.4)
+            self._diag_local.error = ""
+            data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
+            work = data if isinstance(data, dict) else {}
+        if work and not work.get("error"):
             # 顺手缓存列表期 meta
             self._vid_meta_put(vid, {
                 "number": _to_text(work.get("code") or ""),
@@ -3702,6 +3773,11 @@ class Spider:
             meta = hit[1]
         if meta is None:
             meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
+            # v1.9.4 首点失败短延迟单次重试（对齐 mb: v1.9.3；仅本请求内）
+            if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
+                time.sleep(0.4)
+                self._diag_local.error = ""
+                meta = self._api_get("/v1/ui/t/%s/%s" % (kind, eid))
             if not isinstance(meta, dict) or meta.get("error") or not meta.get("id"):
                 # HTTP 失败时 _http_get 已写 diag；JSON error/缺 id 补写，避免静默空详情
                 if not _to_text(getattr(self._diag_local, "error", "")):
