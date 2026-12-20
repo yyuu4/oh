@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.8.4"
+VERSION = "1.8.5"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.8.5 欧美/国产 115 串片与命名修复：①串片根因——mb: 详情 number 恒空 + _submit_offline_115 先搜网盘用弱 label（磁力N/纯尺寸）子串碰撞，把错误 pickcode 写进本 hash 缓存；现 number 须强身份（番号/编码式）才先搜网盘，弱 label 置空，_offline_finish 名字回退同样仅强身份生效，弱身份直走 hash 任务不再模糊写缓存。②命名对齐 AV——mb: 详情严格从标题提取 code（_extract_strict_code，无 base[:40] 弱回退）作 number 编入 off id，_offline_new_name 出 番号_标题_标签；提不出 code 仍为 ''。AV 路径 number 恒有番号，行为不变。
 # v1.8.4 CF 会话跨重启：挑战成功的 cf_clearance + 挑战 UA 原子落盘 ~/.msda_wv_session，进程重启 init 读回后带会话直连 OkHttp，免冷启动 WebView 挑战（原先 self.cookie/_webview_ua 仅内存，每次重启首请求必 403 → 串行挑战 + 域名探测，慢盒子上首页超时）；webview 挑战成功与 auth 续期写盘，缺 cf_clearance 或 UA 不写，读失败静默走正常挑战。
 # v1.8.3 闪退回退：撤销 v1.8.2 的 WebView 改挂 HandlerThread（电视非主线程建 WebView 会原生闪退，进首页前即崩）；回退 1.8.1 的 MainLooper 路径；进 WebView 前检测当前线程为主线程则 fail-fast 抛错（防 MainLooper post + 调用线程 done.wait 死锁），非主线程行为与 1.8.1 完全一致；保留封面/HLS 本机服务首启失败后 60s 冷却重试（不再永久钉死到进程重启）。
 # v1.8.2（已撤销其 WebView 部分）曾尝试：①封面/HLS tried 永久钉死改 60s 冷却重试（保留）；②WebView 回调改挂 HandlerThread（实机进首页前闪退，v1.8.3 已回退）。
@@ -3853,7 +3854,10 @@ class Spider:
                     _sanitize_play(_magnet_with_trackers(h))))
             if self.enable_offline_115:
                 mag = "magnet:?xt=urn:btih:" + h
-                b64 = _off_id_encode(mag, title, _magnet_label(g, 0), "")
+                # mb:（欧美/国产）无番号字段：严格从标题提 code 作 number，
+                # 命名对齐 AV（番号_标题_标签）；提不出则仍为 ''。
+                b64 = _off_id_encode(mag, title, _magnet_label(g, 0),
+                                     self._extract_strict_code(title))
                 play_from.append("115离线")
                 play_url.append("%s$%s%s?t=%d" % (
                     _sanitize_play(_offline_episode_label(g, 0)),
@@ -4407,6 +4411,39 @@ class Spider:
         if m:
             return "%s-%s" % (m.group(1).upper(), m.group(2))
         return base[:40]
+
+    @staticmethod
+    def _extract_strict_code(name):
+        """严格提取番号/编码（命名用）；无匹配返回 ''，不做 base[:40] 弱回退。"""
+        if not name:
+            return ""
+        name = _to_text(name).strip()
+        if "@" in name:
+            name = name.rsplit("@", 1)[-1].strip() or name
+        name = re.sub(r"^[A-Za-z0-9-]{2,20}\.[A-Za-z]{2,10}[\s_]+", "",
+                      name) or name
+        base = os.path.splitext(name)[0]
+        base = base.replace("_", " ").replace(".", " ").strip()
+        m = re.search(r"(FC2)[- ]?(PPV)?[- ]?(\d{5,8})", base, re.I)
+        if m:
+            return "FC2-PPV-%s" % m.group(3)
+        m = re.search(r"([A-Za-z]{2,10})[-_ ](\d{2,5})\b", base)
+        if m:
+            return "%s-%s" % (m.group(1).upper(), m.group(2))
+        m = re.search(r"([A-Za-z]{2,6})(\d{2,5})\b", base)
+        if m:
+            return "%s-%s" % (m.group(1).upper(), m.group(2))
+        return ""
+
+    @staticmethod
+    def _is_strong_work_code(number):
+        """番号/编码是否够强（可先搜网盘/按名回退）；弱身份禁模糊匹配写缓存。"""
+        n = _to_text(number or "").strip()
+        if not n:
+            return False
+        return bool(re.match(
+            r"^(?:FC2-PPV-\d{5,8}|[A-Za-z]{2,10}[-_ ]?\d{2,5})$",
+            n, re.I))
 
     def _find_pickcode_by_name(self, name, retries=3, interval=1, exact=""):
         keyword = self._guess_keyword_from_name(name)
@@ -5044,7 +5081,9 @@ class Spider:
                 return self._offline_hint(res,
                                           self._offline_note("115离线完成", display),
                                           info_hash)
-        if allow_search:
+        # 名字回退仅强身份（番号/编码）生效：弱身份（number 空/非码式）
+        # 的模糊命中会把错误 pickcode 写进本 hash 缓存 → 串片。
+        if allow_search and self._is_strong_work_code(number):
             seen = set()
             for kw in (label, title, name):
                 kw = _to_text(kw).strip()
@@ -5179,10 +5218,19 @@ class Spider:
         task = None
         task_name = ""
 
-        if _to_text(title) or _to_text(label) or dn_hint:
+        # 强身份（番号/编码）才先搜网盘：number 空时弱 label（磁力N/纯尺寸）
+        # 会跨片子串碰撞，把错误 pickcode 写进本 hash 缓存 → 串片。
+        # AV 路径 number 恒有番号，行为不变；mb: 提不出 code 直走 hash 任务。
+        lab_early = _to_text(label) or dn_hint
+        _le = lab_early.strip()
+        if _le and (re.match(r"^磁力\d*$", _le, re.I) or re.match(
+                r"^\d+(?:\.\d+)?\s*(?:TB|GB|MB|KB|B)$", _le, re.I)):
+            lab_early = ""
+        if self._is_strong_work_code(number) and (
+                _to_text(title) or lab_early or dn_hint):
             self._off_trace("先搜网盘", t0)
             pc1, name1 = self._search_video(_to_text(title) or dn_hint,
-                                            _to_text(label) or dn_hint)
+                                            lab_early)
             if pc1:
                 self._off_cache_put(info_hash, pc1, name1)
                 res1 = self._offline_finish(info_hash, pc1, name1,
