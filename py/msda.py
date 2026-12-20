@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.2"
+VERSION = "1.9.3"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.3 详情首点失败重试：mb: 详情 API 失败（含 429/超时/CF）时短延迟单次重试，首点不再直接出诊断卡需手动再点；无播放源不入成功缓存，防偶发缺 hash 被钉 120s。
 # v1.9.2 欧美详情时好时坏修复：①mb: 详情成功缓存 TTL 120s，接口失败时 600s 内回放旧缓存，上游 429/超时/CF 抖动不再直接出诊断卡；②空 vid / 实体非法 id 空返回强制写 diag error，杜绝 _home_diagnostic 原样回空 list 白屏；③API 返回带 error 字段按失败处理。
 # v1.9.1 欧美详情空白修复：①诊断卡补全 vod 字段（含 vod_play_from/vod_play_url 空串），客户端详情渲染不再因缺播放字段白屏；②_magnet_board_detail 空返回（非法 vid/空 data）强制写 diag error，保证出诊断卡而非空 list；③尺寸仍受上游限制（多数条目无 size_bytes），有数据时 v1.9.0 标签路径不变。
 # v1.9.0 国产/欧美详情小标题尺寸与115命名对齐：mb: 详情 115 选集小标题前显 [3.42G] 尺寸（_size_tag，G 两位小数/M 整数），off id 命名 label 同用 3.42G 裸串与展示同源（无尺寸回退 _magnet_label）；_offline_episode_label 加 size_text 可选参数，默认自算路径不变，AV 磁力/115 标签与命名行为不变。
@@ -3835,7 +3836,14 @@ class Spider:
         if hit and now - hit[0] < 120:
             return {"list": [dict(v) for v in (hit[1].get("list") or [])]}
         cat, mid = parts[1], parts[2]
-        data = self._api_get("/v1/ui/m/%s/%s" % (cat, mid))
+        path = "/v1/ui/m/%s/%s" % (cat, mid)
+        data = self._api_get(path)
+        # v1.9.3 首点失败单次重试：429/超时/CF 抖动时短延迟再打一次，
+        # 避免首点直接出诊断卡、用户需手动点多次才进详情。
+        # 仅本详情请求内重试，不设全局冷却（对齐 v1.7.8，防级联打空首页）。
+        if not isinstance(data, dict) or not data or data.get("error"):
+            time.sleep(0.4)
+            data = self._api_get(path)
         if not isinstance(data, dict) or not data or data.get("error"):
             # v1.9.2 接口抖动：600s 内有旧缓存则回放，避免时好时坏
             with self._cache_lock:
@@ -3959,12 +3967,14 @@ class Spider:
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url) if play_url else "",
         }
-        # v1.9.2 成功落缓存：下次 120s 内直读，接口抖动时 600s 回放
+        # v1.9.3 有播放源才落缓存：无源（偶发缺 hash）不入成功缓存，
+        # 下次点击再打接口，防被钉 120s 一直空播放。
         result = {"list": [vod]}
-        with self._cache_lock:
-            self._mb_detail_cache[vid] = (time.time(), result)
-            if len(self._mb_detail_cache) > 64:
-                self._mb_detail_cache.pop(next(iter(self._mb_detail_cache)), None)
+        if play_url:
+            with self._cache_lock:
+                self._mb_detail_cache[vid] = (time.time(), result)
+                if len(self._mb_detail_cache) > 64:
+                    self._mb_detail_cache.pop(next(iter(self._mb_detail_cache)), None)
         return result
 
     # ---------- 详情 ----------
