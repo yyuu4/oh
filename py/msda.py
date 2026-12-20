@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.8.5"
+VERSION = "1.9.0"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.0 国产/欧美详情小标题尺寸与115命名对齐：mb: 详情 115 选集小标题前显 [3.42G] 尺寸（_size_tag，G 两位小数/M 整数），off id 命名 label 同用 3.42G 裸串与展示同源（无尺寸回退 _magnet_label）；_offline_episode_label 加 size_text 可选参数，默认自算路径不变，AV 磁力/115 标签与命名行为不变。
 # v1.8.5 欧美/国产 115 串片与命名修复：①串片根因——mb: 详情 number 恒空 + _submit_offline_115 先搜网盘用弱 label（磁力N/纯尺寸）子串碰撞，把错误 pickcode 写进本 hash 缓存；现 number 须强身份（番号/编码式）才先搜网盘，弱 label 置空，_offline_finish 名字回退同样仅强身份生效，弱身份直走 hash 任务不再模糊写缓存。②命名对齐 AV——mb: 详情严格从标题提取 code（_extract_strict_code，无 base[:40] 弱回退）作 number 编入 off id，_offline_new_name 出 番号_标题_标签；提不出 code 仍为 ''。AV 路径 number 恒有番号，行为不变。
 # v1.8.4 CF 会话跨重启：挑战成功的 cf_clearance + 挑战 UA 原子落盘 ~/.msda_wv_session，进程重启 init 读回后带会话直连 OkHttp，免冷启动 WebView 挑战（原先 self.cookie/_webview_ua 仅内存，每次重启首请求必 403 → 串行挑战 + 域名探测，慢盒子上首页超时）；webview 挑战成功与 auth 续期写盘，缺 cf_clearance 或 UA 不写，读失败静默走正常挑战。
 # v1.8.3 闪退回退：撤销 v1.8.2 的 WebView 改挂 HandlerThread（电视非主线程建 WebView 会原生闪退，进首页前即崩）；回退 1.8.1 的 MainLooper 路径；进 WebView 前检测当前线程为主线程则 fail-fast 抛错（防 MainLooper post + 调用线程 done.wait 死锁），非主线程行为与 1.8.1 完全一致；保留封面/HLS 本机服务首启失败后 60s 冷却重试（不再永久钉死到进程重启）。
@@ -433,6 +434,23 @@ def _format_size_mb(mb):
     return ""
 
 
+def _size_tag(size_bytes, bracket=True):
+    """统一尺寸标签（mb: 详情小标题与 115 命名对齐用）：
+    ≥1G → 3.42G（两位小数）；≥1M → 761M；无尺寸 → ''。
+    bracket=True 包 [..]（展示），False 裸串（编入 off id label）。"""
+    try:
+        raw = int(size_bytes or 0)
+    except Exception:
+        return ""
+    if raw <= 0:
+        return ""
+    if raw >= 1024 ** 3:
+        s = "%.2fG" % (raw / float(1024 ** 3))
+    else:
+        s = "%.0fM" % (raw / float(1024 ** 2))
+    return "[%s]" % s if bracket else s
+
+
 def _magnet_label(g, idx):
     """磁力条目 → 播放列表显示名（高清/字幕/大小）；磁力源与 115 离线源共用"""
     parts = []
@@ -446,25 +464,35 @@ def _magnet_label(g, idx):
     return " ".join(parts) or ("磁力%d" % (idx + 1))
 
 
-def _offline_episode_label(g, idx):
+def _offline_episode_label(g, idx, size_text=None):
     """115 离线选集显示名：[大小 格式 去码] 磁力文件名。
     仅用于详情页展示；编入 off id 的功能标签仍走 _magnet_label。
+    size_text 可选：外部指定尺寸串（如 3.42G，不带括号），mb: 详情
+    传 _size_tag 裸串以对齐 [3.42G] 展示与 115 命名；None（默认）
+    按 size_bytes/size 自算，AV 路径行为不变。
     格式只认容器词（mp4/mkv/...），h265/hevc 等编码词不算；
     file_name 无容器词则不显示格式。去码 = tags 含 cracked 或
     文件名含 破解/Mosaic/去码。展示名剥前导 [..] 块。"""
     name = _to_text(g.get("name") or g.get("file_name") or "")
-    raw = _safe_int(g.get("size_bytes"), 0)
-    if raw <= 0:
-        try:
-            raw = int(float(g.get("size") or 0) * 1024 * 1024)
-        except Exception:
-            raw = 0
     parts = []
-    if raw > 0:
-        if raw >= 1024 ** 3:
-            parts.append("%.1fG" % (raw / float(1024 ** 3)))
-        else:
-            parts.append("%.0fM" % (raw / float(1024 ** 2)))
+    if size_text is not None:
+        st = _to_text(size_text).strip()
+        if st.startswith("[") and st.endswith("]"):
+            st = st[1:-1].strip()
+        if st:
+            parts.append(st)
+    else:
+        raw = _safe_int(g.get("size_bytes"), 0)
+        if raw <= 0:
+            try:
+                raw = int(float(g.get("size") or 0) * 1024 * 1024)
+            except Exception:
+                raw = 0
+        if raw > 0:
+            if raw >= 1024 ** 3:
+                parts.append("%.1fG" % (raw / float(1024 ** 3)))
+            else:
+                parts.append("%.0fM" % (raw / float(1024 ** 2)))
     m = re.search(
         r"(?<![a-z0-9])(mp4|mkv|avi|mov|wmv|flv|ts|webm|rmvb|m2ts|m4v)(?![a-z0-9])",
         name, re.I)
@@ -3856,11 +3884,16 @@ class Spider:
                 mag = "magnet:?xt=urn:btih:" + h
                 # mb:（欧美/国产）无番号字段：严格从标题提 code 作 number，
                 # 命名对齐 AV（番号_标题_标签）；提不出则仍为 ''。
-                b64 = _off_id_encode(mag, title, _magnet_label(g, 0),
+                # 尺寸对齐展示 [3.42G]：off label 用 _size_tag 裸串
+                # （3.42G），与 115 选集小标题同源；无尺寸回退 _magnet_label。
+                size_plain = _size_tag(size, bracket=False)
+                off_label = size_plain or _magnet_label(g, 0)
+                b64 = _off_id_encode(mag, title, off_label,
                                      self._extract_strict_code(title))
                 play_from.append("115离线")
                 play_url.append("%s$%s%s?t=%d" % (
-                    _sanitize_play(_offline_episode_label(g, 0)),
+                    _sanitize_play(_offline_episode_label(
+                        g, 0, size_text=size_plain)),
                     OFF_PREFIX_115, b64, int(time.time())))
 
         pics = data.get("preview_images")
