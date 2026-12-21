@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.7"
+VERSION = "1.9.8"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.8 CAPTCHA 拼图自动通过（428 CAPTCHA_REQUIRED，诊断卡曾误报 pow_required）：①_http_get 428 识别 CAPTCHA_REQUIRED 走 _captcha_refresh——GET /v1/ui/cap/a → PIL 按 tile alpha 不透明区做边缘不连续打分求缺口 x（实测 tile_x 不是答案）→ POST /v1/ui/cap/b {id,x,y:tile_y,duration_ms:2500} → fc_hpass 并会话 Cookie 后重试；②失败诊断串 captcha_required:*（cap_a_*/solve_*/cap_b_*）；③POW 分支保留，同请求先 captcha 后 pow 各解一次；④登录 428 也先过拼图再重登；失败原因写 _auth_last_err，401 出 login_required:ACCOUNT_BLOCKED 等，403 封号单独标 account_blocked（封号冷却 600s）。
 # v1.9.7 POW 主页修复（pow_required）：①恢复 alg=v2 memory-hard 解题 _pow_solve_v2（对齐 pow.worker），tick/b payload 补 alg/spec——1.9.1 纯 SHA256 对 v2 必 400；②解题带 exp 截止 + 失败重取挑战一次——挑战 TTL 120s，bits=12 实测解题可 ~120s，解完即过期 tick/b 400；③失败写 _pow_last_err，_http_get 428 返回附带分步标记。
 # v1.9.1 欧美详情空白修复：①诊断卡补全 vod 字段（含 vod_play_from/vod_play_url 空串），客户端详情渲染不再因缺播放字段白屏；②_magnet_board_detail 空返回（非法 vid/空 data）强制写 diag error，保证出诊断卡而非空 list；③尺寸仍受上游限制（多数条目无 size_bytes），有数据时 v1.9.0 标签路径不变。
 # v1.9.0 国产/欧美详情小标题尺寸与115命名对齐：mb: 详情 115 选集小标题前显 [3.42G] 尺寸（_size_tag，G 两位小数/M 整数），off id 命名 label 同用 3.42G 裸串与展示同源（无尺寸回退 _magnet_label）；_offline_episode_label 加 size_text 可选参数，默认自算路径不变，AV 磁力/115 标签与命名行为不变。
@@ -2177,6 +2178,213 @@ class Spider:
         return out
 
     @staticmethod
+    def _captcha_data_bytes(s):
+        """data URI / 裸 base64 → bytes；失败回 b\"\"。"""
+        t = _to_text(s or "")
+        if "," in t:
+            t = t.split(",", 1)[1]
+        t = re.sub(r"\s+", "", t)
+        if not t:
+            return b""
+        try:
+            return base64.b64decode(t)
+        except Exception:
+            return b""
+
+    @staticmethod
+    def _captcha_solve_x(master_bytes, tile_bytes, tile_y):
+        """拼图缺口左缘 x：tile alpha 不透明区在 master 上的边缘不连续打分。
+
+        实测 cap/b 的 x=前端拖拽后的 tile 左边缘、y=tile_y；challenge.tile_x
+        不是答案。score = -窗口暗度 + 2*内外缘亮度差 - 0.5*|窗口-tile均值|。"""
+        if not master_bytes or not tile_bytes:
+            return None
+        try:
+            from PIL import Image
+            import io as _io
+        except Exception:
+            return None
+        try:
+            master = Image.open(_io.BytesIO(master_bytes)).convert("RGB")
+            tile = Image.open(_io.BytesIO(tile_bytes)).convert("RGBA")
+            W, H = master.size
+            mp = master.load()
+            tp = tile.load()
+            tw, th = tile.size
+            opaque = []
+            for y in range(th):
+                for x in range(tw):
+                    if tp[x, y][3] > 128:
+                        opaque.append((x, y))
+            if not opaque:
+                opaque = [(x, y) for y in range(0, th, 2)
+                          for x in range(0, tw, 2)]
+            if not opaque:
+                return None
+            ty = int(tile_y or 0)
+
+            def _lum(px):
+                return (px[0] + px[1] + px[2]) / 3.0
+
+            t_mean = sum(_lum(tp[x, y]) for x, y in opaque) / len(opaque)
+            oset = set(opaque)
+            best = None
+            for x0 in range(0, max(1, W - tw + 1)):
+                inner = []
+                outer = []
+                for x, y in opaque:
+                    mx, my = x0 + x, ty + y
+                    if 0 <= mx < W and 0 <= my < H:
+                        inner.append(_lum(mp[mx, my]))
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        nx, ny = x + dx, y + dy
+                        if (nx, ny) in oset:
+                            continue
+                        ox, oy = x0 + nx, ty + ny
+                        if 0 <= ox < W and 0 <= oy < H:
+                            outer.append(_lum(mp[ox, oy]))
+                if not inner or not outer:
+                    continue
+                m = sum(inner) / len(inner)
+                e = abs(m - sum(outer) / len(outer))
+                score = -m + e * 2.0 - abs(m - t_mean) * 0.5
+                if best is None or score > best[0]:
+                    best = (score, x0)
+            if best is None:
+                return None
+            return int(best[1])
+        except Exception:
+            return None
+
+    def _captcha_refresh(self):
+        """428 CAPTCHA_REQUIRED：GET /v1/ui/cap/a → 图解缺口 → POST /v1/ui/cap/b。
+        成功把 fc_hpass 并入 self.cookie 并返回 True；失败写 _captcha_last_err。"""
+        lock = getattr(self, "_captcha_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._captcha_lock = lock
+        with lock:
+            api = (self.api or API_BASE).rstrip("/")
+            host = (self.host or HOST).rstrip("/")
+            hdrs = self._api_headers()
+            hdrs["Origin"] = host
+            hdrs["Referer"] = host + "/"
+            hdrs["Accept"] = "application/json, text/plain, */*"
+            hdrs["Content-Type"] = "application/json"
+            if _to_text(self.cookie):
+                hdrs["Cookie"] = self.cookie
+
+            def _req(method, url, **kw):
+                if self._android_okhttp is not None:
+                    return self._android_request(
+                        method, url, headers=hdrs, timeout=15,
+                        json_body=kw.get("json"))
+                if creq is not None and getattr(
+                        self.s, "impersonate", None) is not None:
+                    fn = self.s.get if method == "GET" else self.s.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                if self.s is not None:
+                    fn = self.s.get if method == "GET" else self.s.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                if creq is not None:
+                    fn = creq.get if method == "GET" else creq.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, impersonate="chrome", **kw)
+                if requests:
+                    fn = requests.get if method == "GET" else requests.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                return None
+
+            self._captcha_last_err = ""
+            last_err = ""
+            try:
+                # 失败重取挑战一次（id 一次性 / CAPTCHA_FAILED 后作废）
+                for _attempt in range(2):
+                    r = _req("GET", api + "/v1/ui/cap/a")
+                    r = self._webview_if_challenge(
+                        "GET", api + "/v1/ui/cap/a", r,
+                        headers=hdrs, timeout=15)
+                    if r is None or getattr(r, "status_code", 0) != 200:
+                        st = getattr(r, "status_code", 0)
+                        if st == 429:
+                            last_err = "cap_a_cooldown"
+                        else:
+                            last_err = "cap_a_%s" % st
+                        continue
+                    try:
+                        ch = r.json()
+                    except Exception:
+                        last_err = "cap_a_bad_json"
+                        continue
+                    if not isinstance(ch, dict) or not ch.get("id"):
+                        last_err = "cap_a_no_id"
+                        continue
+                    master_b = self._captcha_data_bytes(ch.get("master_image"))
+                    tile_b = self._captcha_data_bytes(ch.get("tile_image"))
+                    try:
+                        tile_y = int(ch.get("tile_y") or 0)
+                    except Exception:
+                        tile_y = 0
+                    x = self._captcha_solve_x(master_b, tile_b, tile_y)
+                    if x is None:
+                        last_err = "solve_fail"
+                        continue
+                    payload = {
+                        "id": _to_text(ch.get("id") or ""),
+                        "x": int(x),
+                        "y": int(tile_y),
+                        # 前端为 pointerdown→up 真实时长；2500ms 沙箱实测 200
+                        "duration_ms": 2500,
+                    }
+                    r2 = _req("POST", api + "/v1/ui/cap/b", json=payload)
+                    r2 = self._webview_if_challenge(
+                        "POST", api + "/v1/ui/cap/b", r2,
+                        headers=hdrs, timeout=15, json_body=payload)
+                    if r2 is None or getattr(r2, "status_code", 0) \
+                            not in (200, 204):
+                        st = getattr(r2, "status_code", 0)
+                        if st == 429:
+                            last_err = "cap_b_cooldown"
+                        elif st == 400:
+                            last_err = "cap_b_fail"
+                        else:
+                            last_err = "cap_b_%s" % st
+                        continue
+                    token = None
+                    try:
+                        token = r2.cookies.get("fc_hpass")
+                    except Exception:
+                        token = None
+                    if not token:
+                        sc = _to_text(
+                            (getattr(r2, "headers", None) or {}).get(
+                                "Set-Cookie") or "")
+                        m = re.search(r"fc_hpass=([^;,\s]+)", sc)
+                        if m:
+                            token = m.group(1)
+                    if not token:
+                        try:
+                            if self.s is not None:
+                                token = self.s.cookies.get("fc_hpass")
+                        except Exception:
+                            token = None
+                    if not token:
+                        last_err = "no_fc_hpass"
+                        continue
+                    self.cookie = self._merge_auth_cookie(
+                        self.cookie, "fc_hpass=" + token)
+                    self._captcha_last_err = ""
+                    return True
+                self._captcha_last_err = last_err or "unknown"
+                return False
+            except Exception as e:
+                self._captcha_last_err = "exc_%s" % type(e).__name__
+                return False
+
+    @staticmethod
     def _merge_auth_cookie(old, new):
         """按 Cookie 名合并登录后的会话，替换同名过期值。"""
         pairs = {}
@@ -2259,12 +2467,58 @@ class Spider:
                 r = self._webview_if_challenge(
                     "POST", login_url, r, headers=hdrs, timeout=15,
                     json_body=kwargs["json"])
-                if getattr(r, "status_code", 0) not in (200, 204):
-                    self._auth_block_until = time.time() + 60
+                # 登录撞 428 CAPTCHA_REQUIRED：过拼图后带新 Cookie 重登一次
+                if getattr(r, "status_code", 0) == 428:
+                    code428 = ""
+                    try:
+                        jd = r.json()
+                        if isinstance(jd, dict):
+                            code428 = _to_text(jd.get("code") or "")
+                    except Exception:
+                        pass
+                    if code428 == "CAPTCHA_REQUIRED" and self._captcha_refresh():
+                        if _to_text(self.cookie):
+                            hdrs["Cookie"] = self.cookie
+                            kwargs["headers"] = hdrs
+                        if self._android_okhttp is not None:
+                            r = self._android_request(
+                                "POST", login_url, headers=hdrs, timeout=15,
+                                json_body=kwargs["json"])
+                        elif self.s is not None:
+                            r = self.s.post(login_url, **kwargs)
+                        elif creq is not None:
+                            r = creq.post(login_url, impersonate="chrome",
+                                          **kwargs)
+                        elif requests:
+                            r = requests.post(login_url, **kwargs)
+                        r = self._webview_if_challenge(
+                            "POST", login_url, r, headers=hdrs, timeout=15,
+                            json_body=kwargs["json"])
+                st = getattr(r, "status_code", 0)
+                if st not in (200, 204):
+                    err = ""
+                    try:
+                        jd = r.json()
+                        if isinstance(jd, dict):
+                            err = _to_text(
+                                jd.get("code") or jd.get("error") or "")
+                    except Exception:
+                        pass
+                    self._auth_last_err = err or ("http_%s" % st)
+                    # 封号重试无意义：冷却 600s；其余仍 60s
+                    low = self._auth_last_err.lower()
+                    if "account_blocked" in low or "suspend" in low \
+                            or "banned" in low:
+                        self._auth_block_until = time.time() + 600
+                    else:
+                        self._auth_block_until = time.time() + 60
                     return False
                 if r.status_code == 200:
                     data = r.json()
                     if isinstance(data, dict) and data.get("error"):
+                        self._auth_last_err = _to_text(
+                            data.get("code") or data.get("error")
+                            or "login_error")
                         self._auth_block_until = time.time() + 60
                         return False
                 jars = [getattr(r, "cookies", None)]
@@ -2282,8 +2536,11 @@ class Spider:
                     self.cookie = self._merge_auth_cookie(self.cookie, cookie)
                     self._save_wv_session()
                 self._auth_block_until = 0.0
+                self._auth_last_err = ""
                 return True
             except Exception:
+                if not _to_text(getattr(self, "_auth_last_err", "") or ""):
+                    self._auth_last_err = "auth_exc"
                 self._auth_block_until = time.time() + 60
                 return False
 
@@ -2292,6 +2549,7 @@ class Spider:
         """GET url → dict/list（失败返回 {} / []）。
         OK/Chaquopy 优先宿主原生 OkHttp；PC 优先 curl_cffi TLS 指纹，
         无指纹用 okhttp 头，403/HTML 再换头重试一次。
+        428 CAPTCHA_REQUIRED：自动 cap/a+图解+cap/b 换 fc_hpass 后重试一次。
         428 POW_REQUIRED：自动 tick/a+tick/b 换 fc_pow 后重试一次。
         401 LOGIN_REQUIRED：有账号配置时自动登录并携带新会话重试一次。"""
         t = timeout or self.timeout
@@ -2323,6 +2581,7 @@ class Spider:
             nonlocal auth_done
             hdrs = dict(hdrs)
             pow_done = False
+            captcha_done = False
             # range 多留 1 次：428 解题 continue 后仍要有一次真正重试
             #（HTTP_RETRY=1 时原 range(2) 若第 2 次才 428，解题后循环已尽）
             for i in range(HTTP_RETRY + 2):
@@ -2353,27 +2612,47 @@ class Spider:
                     if r.status_code in HTTP_RETRY_STATUS and i < HTTP_RETRY:
                         time.sleep(HTTP_RETRY_DELAY)
                         continue
-                    # 428 POW_REQUIRED：解题换 fc_pow 后重试（每请求只解一次）
+                    # 428：CAPTCHA_REQUIRED 拼图 / POW_REQUIRED 解题，各只解一次
                     if r.status_code == 428:
-                        pow_hit = False
+                        code = ""
                         try:
                             jd = r.json()
-                            if isinstance(jd, dict) and _to_text(
-                                    jd.get("code") or "") == "POW_REQUIRED":
-                                pow_hit = True
+                            if isinstance(jd, dict):
+                                code = _to_text(jd.get("code") or "")
                         except Exception:
-                            if "POW_REQUIRED" in _to_text(
-                                    getattr(r, "text", "") or ""):
-                                pow_hit = True
-                        if pow_hit and not pow_done and self._pow_refresh():
-                            pow_done = True
-                            hdrs = self._merge_pow_cookie(hdrs)
-                            continue
-                        # 失败分步标记（tick_a_*/solve_*/tick_b_*）便于诊断卡定位
-                        last_err = _to_text(
-                            getattr(self, "_pow_last_err", "") or "")
-                        return None, ("pow_required:" + last_err
-                                      if last_err else "pow_required")
+                            pass
+                        text428 = _to_text(
+                            getattr(r, "text", "") or "")
+                        if not code:
+                            if "CAPTCHA_REQUIRED" in text428:
+                                code = "CAPTCHA_REQUIRED"
+                            elif "POW_REQUIRED" in text428:
+                                code = "POW_REQUIRED"
+                        if code == "CAPTCHA_REQUIRED":
+                            if not captcha_done and self._captcha_refresh():
+                                captcha_done = True
+                                if _to_text(self.cookie):
+                                    hdrs["Cookie"] = self.cookie
+                                hdrs = self._merge_pow_cookie(hdrs)
+                                continue
+                            captcha_done = True
+                            last_err = _to_text(
+                                getattr(self, "_captcha_last_err", "") or "")
+                            return None, (
+                                "captcha_required:" + last_err
+                                if last_err else "captcha_required")
+                        if code == "POW_REQUIRED":
+                            if not pow_done and self._pow_refresh():
+                                pow_done = True
+                                hdrs = self._merge_pow_cookie(hdrs)
+                                continue
+                            last_err = _to_text(
+                                getattr(self, "_pow_last_err", "") or "")
+                            return None, ("pow_required:" + last_err
+                                          if last_err else "pow_required")
+                        # 其它 428 code：带回 code 便于诊断
+                        return None, ("captcha_428:" + code
+                                      if code else "captcha_428")
                     # IP 触发限额后上游要求登录；登录成功更新 Cookie 后重试。
                     if r.status_code == 401:
                         code = ""
@@ -2391,11 +2670,25 @@ class Spider:
                                     hdrs["Cookie"] = self.cookie
                                 hdrs = self._merge_pow_cookie(hdrs)
                                 continue
-                        return None, "login_required"
+                        last_auth = _to_text(
+                            getattr(self, "_auth_last_err", "") or "")
+                        return None, ("login_required:" + last_auth
+                                      if last_auth else "login_required")
                     # 429：不重试（对齐网页），按请求独立失败，不设全局冷却
                     #（全局冷却会级联打空首页全部分类，见 v1.7.8）
                     if r.status_code == 429:
                         return None, "rate_limited_429"
+                    # 403 ACCOUNT_BLOCKED（封号）≠ CF 挑战页，单独标出
+                    if r.status_code == 403:
+                        code403 = ""
+                        try:
+                            jd = r.json()
+                            if isinstance(jd, dict):
+                                code403 = _to_text(jd.get("code") or "")
+                        except Exception:
+                            pass
+                        if code403 == "ACCOUNT_BLOCKED":
+                            return None, "account_blocked"
                     # Cloudflare 挑战页 / 非 JSON：换头重试信号
                     ctype = _to_text(
                         (getattr(r, "headers", None) or {}).get(
