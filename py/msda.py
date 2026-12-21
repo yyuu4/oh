@@ -1,20 +1,11 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.1"
+VERSION = "1.7.10"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.9.1 欧美详情空白修复：①诊断卡补全 vod 字段（含 vod_play_from/vod_play_url 空串），客户端详情渲染不再因缺播放字段白屏；②_magnet_board_detail 空返回（非法 vid/空 data）强制写 diag error，保证出诊断卡而非空 list；③尺寸仍受上游限制（多数条目无 size_bytes），有数据时 v1.9.0 标签路径不变。
-# v1.9.0 国产/欧美详情小标题尺寸与115命名对齐：mb: 详情 115 选集小标题前显 [3.42G] 尺寸（_size_tag，G 两位小数/M 整数），off id 命名 label 同用 3.42G 裸串与展示同源（无尺寸回退 _magnet_label）；_offline_episode_label 加 size_text 可选参数，默认自算路径不变，AV 磁力/115 标签与命名行为不变。
-# v1.8.5 欧美/国产 115 串片与命名修复：①串片根因——mb: 详情 number 恒空 + _submit_offline_115 先搜网盘用弱 label（磁力N/纯尺寸）子串碰撞，把错误 pickcode 写进本 hash 缓存；现 number 须强身份（番号/编码式）才先搜网盘，弱 label 置空，_offline_finish 名字回退同样仅强身份生效，弱身份直走 hash 任务不再模糊写缓存。②命名对齐 AV——mb: 详情严格从标题提取 code（_extract_strict_code，无 base[:40] 弱回退）作 number 编入 off id，_offline_new_name 出 番号_标题_标签；提不出 code 仍为 ''。AV 路径 number 恒有番号，行为不变。
-# v1.8.4 CF 会话跨重启：挑战成功的 cf_clearance + 挑战 UA 原子落盘 ~/.msda_wv_session，进程重启 init 读回后带会话直连 OkHttp，免冷启动 WebView 挑战（原先 self.cookie/_webview_ua 仅内存，每次重启首请求必 403 → 串行挑战 + 域名探测，慢盒子上首页超时）；webview 挑战成功与 auth 续期写盘，缺 cf_clearance 或 UA 不写，读失败静默走正常挑战。
-# v1.8.3 闪退回退：撤销 v1.8.2 的 WebView 改挂 HandlerThread（电视非主线程建 WebView 会原生闪退，进首页前即崩）；回退 1.8.1 的 MainLooper 路径；进 WebView 前检测当前线程为主线程则 fail-fast 抛错（防 MainLooper post + 调用线程 done.wait 死锁），非主线程行为与 1.8.1 完全一致；保留封面/HLS 本机服务首启失败后 60s 冷却重试（不再永久钉死到进程重启）。
-# v1.8.2（已撤销其 WebView 部分）曾尝试：①封面/HLS tried 永久钉死改 60s 冷却重试（保留）；②WebView 回调改挂 HandlerThread（实机进首页前闪退，v1.8.3 已回退）。
-# v1.8.1 国产/欧美预览图 403 根因修复：ixdifg 图床对 Chrome WEB_UA + 无 TLS 指纹（requests/urllib/OkHttp）回 403 HTML，导致本机 /pic/ 短链取图 404 白图；_fetch_pic 主路径未拿到字节时改用 okhttp UA 直连重试一次（实测 okhttp UA 无需指纹可 200，dmm 等既有图床两 UA 均通，不影响其他分类）。
-# v1.8.0 国产/欧美磁力专区出预览图：列表 _magnet_board_list 与详情 _magnet_board_detail 的 vod_pic 改取上游 preview_images[0] 经 _proxy_pic 短链交付（原先硬编码空串）；无图条目仍回空串，不影响播放源/115离线/其他分类。
-# v1.7.11 限流与诊断防污染：①_http_get 命中 429 后 break attempts_plan，不再换请求头重打（429 为 IP 级限流，换头无意义，限流期请求量减半）；②categoryContent/homeVideoContent/detailContent 入口清 _diag_local.error，同线程 stale error 不再污染缓存命中/空返回路径的诊断判断。
 # v1.7.10 首页静默白屏第三轮修复：①homeContent 异常兜底 filters 补全板块空组（原 {} 会让客户端 filters[type_id] 取 undefined 崩首页聚合，对齐 1.6.0 实测根因）；②_http_get 对 200+空 JSON（{}/null/标量）改按失败写 error，不再清 error 静默白屏；③_api_get 对 {data:null}/{data:{}} 包装空载荷补写 diag，消除包装层静默空列表。
 # v1.7.9 首页入口异常兜底：homeContent/homeVideoContent/detailContent/searchContent 补 try/except（对齐 categoryContent v1.7.3），Python 异常不再穿 Chaquopy/Java 边界打崩首页——homeContent 失败回最小 class/filters，其余回诊断卡/空 list；_entity_works_posters meta 失败（JSON error/缺 id）补写 diag，消除静默空列表。
 # v1.7.8 首页分类修复：移除 v1.7.7 引入的 429 全局 20s 冷却 fail-fast（单次限流会级联打空首页全部分类，冷缓存实测 8/9 分类只剩诊断卡）；429 仍不自动重试、按请求独立失败。修复 _calendar_list 把限流空结果缓存 300s 的问题（错误空列表不入缓存）。
@@ -184,8 +175,6 @@ OFF_TRACE_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_trace.txt")
 OFF_PENDING_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_pending.json")
 # AI 封面解码成品磁盘缓存（跨重启，避免冷启动重解密；键=去 auth_key 后 URL 的 md5）
 PIC_DISK_DIR = os.path.join(os.path.expanduser("~"), ".javdbui_pic_cache")
-# CF 会话（cf_clearance + 挑战 UA）跨重启落盘：进程重启后免冷启动 WebView 挑战
-WV_SESSION_FILE = os.path.join(os.path.expanduser("~"), ".msda_wv_session")
 
 
 def _trace_write(text):
@@ -435,23 +424,6 @@ def _format_size_mb(mb):
     return ""
 
 
-def _size_tag(size_bytes, bracket=True):
-    """统一尺寸标签（mb: 详情小标题与 115 命名对齐用）：
-    ≥1G → 3.42G（两位小数）；≥1M → 761M；无尺寸 → ''。
-    bracket=True 包 [..]（展示），False 裸串（编入 off id label）。"""
-    try:
-        raw = int(size_bytes or 0)
-    except Exception:
-        return ""
-    if raw <= 0:
-        return ""
-    if raw >= 1024 ** 3:
-        s = "%.2fG" % (raw / float(1024 ** 3))
-    else:
-        s = "%.0fM" % (raw / float(1024 ** 2))
-    return "[%s]" % s if bracket else s
-
-
 def _magnet_label(g, idx):
     """磁力条目 → 播放列表显示名（高清/字幕/大小）；磁力源与 115 离线源共用"""
     parts = []
@@ -465,35 +437,25 @@ def _magnet_label(g, idx):
     return " ".join(parts) or ("磁力%d" % (idx + 1))
 
 
-def _offline_episode_label(g, idx, size_text=None):
+def _offline_episode_label(g, idx):
     """115 离线选集显示名：[大小 格式 去码] 磁力文件名。
     仅用于详情页展示；编入 off id 的功能标签仍走 _magnet_label。
-    size_text 可选：外部指定尺寸串（如 3.42G，不带括号），mb: 详情
-    传 _size_tag 裸串以对齐 [3.42G] 展示与 115 命名；None（默认）
-    按 size_bytes/size 自算，AV 路径行为不变。
     格式只认容器词（mp4/mkv/...），h265/hevc 等编码词不算；
     file_name 无容器词则不显示格式。去码 = tags 含 cracked 或
     文件名含 破解/Mosaic/去码。展示名剥前导 [..] 块。"""
     name = _to_text(g.get("name") or g.get("file_name") or "")
+    raw = _safe_int(g.get("size_bytes"), 0)
+    if raw <= 0:
+        try:
+            raw = int(float(g.get("size") or 0) * 1024 * 1024)
+        except Exception:
+            raw = 0
     parts = []
-    if size_text is not None:
-        st = _to_text(size_text).strip()
-        if st.startswith("[") and st.endswith("]"):
-            st = st[1:-1].strip()
-        if st:
-            parts.append(st)
-    else:
-        raw = _safe_int(g.get("size_bytes"), 0)
-        if raw <= 0:
-            try:
-                raw = int(float(g.get("size") or 0) * 1024 * 1024)
-            except Exception:
-                raw = 0
-        if raw > 0:
-            if raw >= 1024 ** 3:
-                parts.append("%.1fG" % (raw / float(1024 ** 3)))
-            else:
-                parts.append("%.0fM" % (raw / float(1024 ** 2)))
+    if raw > 0:
+        if raw >= 1024 ** 3:
+            parts.append("%.1fG" % (raw / float(1024 ** 3)))
+        else:
+            parts.append("%.0fM" % (raw / float(1024 ** 2)))
     m = re.search(
         r"(?<![a-z0-9])(mp4|mkv|avi|mov|wmv|flv|ts|webm|rmvb|m2ts|m4v)(?![a-z0-9])",
         name, re.I)
@@ -816,10 +778,8 @@ def _shrink_pic(data, mime, max_w=480):
 _HLS_CACHE = {}            # token -> (ts, text)
 _HLS_CACHE_MAX = 8
 _HLS_TTL = 1800
-_HLS_SRV = {"base": "", "retry_after": 0.0, "spider": None}
+_HLS_SRV = {"base": "", "tried": False, "spider": None}
 _HLS_SRV_LOCK = threading.Lock()
-# 与封面服务同款：首启失败不永久钉死，冷却 60s 后允许再试。
-_HLS_SRV_RETRY = 60.0
 
 
 def _hls_put(text):
@@ -897,14 +857,14 @@ def _hls_server_base():
     """懒启动 127.0.0.1 本地服务，返回 base（http://127.0.0.1:port）或 ""。"""
     if _HLS_SRV["base"]:
         return _HLS_SRV["base"]
-    if time.time() < float(_HLS_SRV.get("retry_after") or 0):
+    if _HLS_SRV["tried"]:
         return ""
     with _HLS_SRV_LOCK:
         if _HLS_SRV["base"]:
             return _HLS_SRV["base"]
-        if time.time() < float(_HLS_SRV.get("retry_after") or 0):
+        if _HLS_SRV["tried"]:
             return ""
-        _HLS_SRV["retry_after"] = time.time() + _HLS_SRV_RETRY
+        _HLS_SRV["tried"] = True
         try:
             try:
                 from http.server import (BaseHTTPRequestHandler,
@@ -1094,11 +1054,8 @@ def _hls_local_url(text, spider=None):
 _PIC_DEAD = {}                 # host -> expire_ts（只跳过直连，不影响代理/缓存/URL 输出）
 _PIC_DEAD_TTL = 180
 _PIC_DEAD_LOCK = threading.Lock()
-_PIC_SRV = {"base": "", "retry_after": 0.0, "spider": None}
+_PIC_SRV = {"base": "", "tried": False, "spider": None}
 _PIC_SRV_LOCK = threading.Lock()
-# 首启失败不再永久钉死：慢盒子上 3s 探活可能超时，冷却 60s 后允许再试
-#（原先 tried=True 直到进程重启，海报短链一直空、只能重启 OK 才出图）。
-_PIC_SRV_RETRY = 60.0
 # 显式 ext.proxy 永远优先；未配置时才在实际失败图片上探测常见本机代理端口。
 _PIC_AUTO_PROXY_PORTS = (7897, 7890, 10809, 10808, 1080)
 _PIC_AUTO_PROXY = {"active": "", "retry_after": 0.0}
@@ -1163,14 +1120,14 @@ def _pic_server_base():
     """懒启动 127.0.0.1 封面服务，返回 base 或 ""（探活绕开系统 http_proxy）。"""
     if _PIC_SRV["base"]:
         return _PIC_SRV["base"]
-    if time.time() < float(_PIC_SRV.get("retry_after") or 0):
+    if _PIC_SRV["tried"]:
         return ""
     with _PIC_SRV_LOCK:
         if _PIC_SRV["base"]:
             return _PIC_SRV["base"]
-        if time.time() < float(_PIC_SRV.get("retry_after") or 0):
+        if _PIC_SRV["tried"]:
             return ""
-        _PIC_SRV["retry_after"] = time.time() + _PIC_SRV_RETRY
+        _PIC_SRV["tried"] = True
         try:
             try:
                 from http.server import (BaseHTTPRequestHandler,
@@ -1343,7 +1300,6 @@ class Spider:
         self._diag_local = threading.local()
         self._webview_lock = threading.Lock()
         self._webview_ua = ""
-        self._load_wv_session()
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1648,19 +1604,6 @@ class Spider:
                 app = None
         if app is None:
             raise RuntimeError("WebView no application context")
-        # 必须挂 MainLooper（与 1.8.1 一致）：非主线程建 WebView 在部分
-        # 电视 WebView 上会原生闪退；若本调用恰在主线程，post 后 done.wait
-        # 会死锁 → 下方先做主线程检测 fail-fast，不进阻塞等待。
-        try:
-            _cur_looper = jclass("android.os.Looper").myLooper()
-            _main_looper = jclass("android.os.Looper").getMainLooper()
-            if _cur_looper is not None and _main_looper is not None and \
-                    _cur_looper.equals(_main_looper):
-                raise RuntimeError("WebView on main thread")
-        except RuntimeError:
-            raise
-        except Exception:
-            pass
         handler = jclass("android.os.Handler")(
             jclass("android.os.Looper").getMainLooper())
         runnable_interface = jclass("java.lang.Runnable")
@@ -1868,7 +1811,6 @@ class Spider:
             if state.get("cookies"):
                 self.cookie = self._merge_auth_cookie(
                     self.cookie, state["cookies"])
-                self._save_wv_session()
             return _WebViewResponse(payload, state.get("cookies") or "")
 
     def _webview_if_challenge(self, method, url, response, params=None,
@@ -1914,8 +1856,8 @@ class Spider:
         return headers
 
     def _pow_refresh(self):
-        """428 POW_REQUIRED：GET /v1/ui/tick/a → SHA256 解题 → POST /v1/ui/tick/b。
-        成功把 fc_pow 写入 self._pow_cookie_full 并返回 True。"""
+        """428 POW_REQUIRED：GET /v1/ui/tick/a → SHA256(salt:nonce) 前 bits 位为 0
+        → POST /v1/ui/tick/b。成功把 fc_pow 写入 self._pow_cookie_full 并返回 True。"""
         lock = getattr(self, "_pow_lock", None)
         if lock is None:
             lock = threading.Lock()
@@ -1966,17 +1908,19 @@ class Spider:
                     return False
                 bits = int(ch["bits"])
                 salt = str(ch.get("salt") or "")
-                nonce = None
                 prefix = (salt + ":").encode("utf-8")
-                for cand in range(30000000):
+                nonce = 0
+                found = False
+                while nonce < 30000000:
                     h = hashlib.sha256(
-                        prefix + str(cand).encode("utf-8")).digest()
+                        prefix + str(nonce).encode("utf-8")).digest()
                     full, rem = divmod(bits, 8)
                     if ((not full or h[:full] == b"\x00" * full)
                             and (not rem or (h[full] >> (8 - rem)) == 0)):
-                        nonce = cand
+                        found = True
                         break
-                if nonce is None:
+                    nonce += 1
+                if not found:
                     return False
                 payload = {
                     "challenge": ch.get("challenge"),
@@ -2044,34 +1988,6 @@ class Spider:
                     pairs[key] = value.strip()
         return "; ".join("%s=%s" % (k, v) for k, v in pairs.items())
 
-    def _load_wv_session(self):
-        """跨重启恢复 CF 会话（cf_clearance + 挑战 UA）；失败静默，走正常挑战。"""
-        try:
-            with open(WV_SESSION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            cookie = _to_text((data or {}).get("cookie") or "")
-            ua = _to_text((data or {}).get("ua") or "")
-            if "cf_clearance=" in cookie and ua:
-                self.cookie = cookie
-                self._webview_ua = ua
-        except Exception:
-            pass
-
-    def _save_wv_session(self):
-        """挑战成功后原子落盘 CF 会话；缺 cf_clearance 或 UA 不写。"""
-        try:
-            cookie = _to_text(self.cookie or "")
-            ua = _to_text(self._webview_ua or "")
-            if "cf_clearance=" not in cookie or not ua:
-                return
-            tmp = WV_SESSION_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"cookie": cookie, "ua": ua,
-                           "ts": int(time.time())}, f, ensure_ascii=False)
-            os.replace(tmp, WV_SESSION_FILE)
-        except Exception:
-            pass
-
     def _auth_refresh(self):
         """401 登录要求：POST /v1/auth/login，会话 Cookie 写入 Session 与显式 Cookie。"""
         if not self.auth_username or not self.auth_password:
@@ -2134,7 +2050,6 @@ class Spider:
                     cookie = "; ".join("%s=%s" % (k, v)
                                        for k, v in pairs.items())
                     self.cookie = self._merge_auth_cookie(self.cookie, cookie)
-                    self._save_wv_session()
                 self._auth_block_until = 0.0
                 return True
             except Exception:
@@ -2283,9 +2198,6 @@ class Spider:
                 return data if isinstance(data, dict) else {}
             if _err and _err not in errors:
                 errors.append(_err)
-            # 429 为 IP 级限流，换请求头无意义：停止后续 attempts，限流期请求量减半
-            if _err == "rate_limited_429":
-                break
         web_error = _to_text(getattr(self._diag_local, "webview_error", ""))
         if web_error:
             errors.insert(0, "W:" + web_error)
@@ -2299,25 +2211,12 @@ class Spider:
         if not error:
             return result
         out = dict(result or {})
-        # v1.9.1 诊断卡补全 vod 字段：客户端详情渲染需要 vod_play_from/
-        # vod_play_url 等键，缺键会白屏；空播放串表示无源，错误在 remarks。
-        msg = ("MSDA " + error)[:240]
         out.update({
             "list": [{
                 "vod_id": "diag:http",
-                "vod_name": msg,
+                "vod_name": ("MSDA " + error)[:240],
                 "vod_pic": "",
                 "vod_remarks": ("%s · %s" % (label, error))[:160],
-                "vod_content": msg,
-                "vod_desc": msg,
-                "vod_blurb": msg,
-                "vod_actor": "",
-                "vod_director": "",
-                "vod_genre": "",
-                "vod_year": "",
-                "vod_tag": "",
-                "vod_play_from": "",
-                "vod_play_url": "",
             }],
             "page": 1, "pagecount": 1, "limit": 1, "total": 1,
         })
@@ -2750,8 +2649,6 @@ class Spider:
 
     def homeVideoContent(self):
         # 首页推荐：AV 板块最新新作；异常不得穿 Chaquopy/Java 边界
-        # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
-        self._diag_local.error = ""
         try:
             data = self._api_get("/v1/ui/s/n",
                                  {"class": "av", "limit": 50, "page": 1})
@@ -3155,9 +3052,8 @@ class Spider:
     def _magnet_board_list(self, cat, page):
         """欧美/国产磁力专区目录：GET /v1/ui/m/{western|cn}?page=&limit=36
         （网页 magnet-board 同源：l=36 固定，无筛选 chip，登录态）。
-        item：id/title/uri/hash/size_bytes/seeders/source[/tags/preview_images]。
-        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；封面取 preview_images[0]
-        经 _proxy_pic 短链（无图则空串，与其他分类出图链路一致）。"""
+        item：id/title/uri/hash/size_bytes/seeders/source[/tags]。
+        vod_id=mb:{cat}:{id} 与作品数字 id 隔离；列表不带封面。"""
         if cat not in ("western", "cn"):
             return {"list": [], "page": page, "pagecount": 1,
                     "limit": 0, "total": 0}
@@ -3200,14 +3096,10 @@ class Spider:
             source = _to_text(m.get("source") or "")
             if source:
                 remarks.append(source)
-            pics = m.get("preview_images")
-            pic = self._proxy_pic(
-                _to_text(pics[0]) if isinstance(pics, (list, tuple))
-                and pics else "")
             out.append({
                 "vod_id": "mb:%s:%s" % (cat, mid),
                 "vod_name": title,
-                "vod_pic": pic,
+                "vod_pic": "",
                 "vod_remarks": " ".join(remarks),
                 "type_name": title[:20],
             })
@@ -3222,9 +3114,6 @@ class Spider:
                 "limit": len(out), "total": total}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
-        # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
-        #（缓存命中路径不经 _http_get，不会清 error）
-        self._diag_local.error = ""
         key = self._cat_page_key(tid, pg, filter, extend)
         hit = self._cat_page_get(key)
         if hit is not None:
@@ -3369,8 +3258,7 @@ class Spider:
         hit = self._magnets_cache.get(code)
         if hit and now - hit[0] < 120:
             return hit[1]
-        params = {"code": code}
-        data = self._api_get("/v1/ui/res", params)
+        data = self._api_get("/v1/ui/res", {"code": code})
         # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
         if not isinstance(data, dict) or "error" in data or "links" not in data:
             return []
@@ -3816,16 +3704,10 @@ class Spider:
         （网页 magnet-detail 同源）。播放源：磁力（hash 重建）+ 115离线（若开）。"""
         parts = vid.split(":", 2)
         if len(parts) != 3 or parts[1] not in ("western", "cn") or not parts[2]:
-            # v1.9.1 空返回强制写 error：否则 _home_diagnostic 原样回空 list → 白屏
-            if not _to_text(getattr(self._diag_local, "error", "")):
-                self._diag_local.error = "bad_magnet_id"
             return {"list": []}
         cat, mid = parts[1], parts[2]
-        path = "/v1/ui/m/%s/%s" % (cat, mid)
-        data = self._api_get(path)
+        data = self._api_get("/v1/ui/m/%s/%s" % (cat, mid))
         if not isinstance(data, dict) or not data:
-            if not _to_text(getattr(self._diag_local, "error", "")):
-                self._diag_local.error = "empty_magnet_detail"
             return {"list": []}
         title = _to_text(data.get("title") or "").strip() or vid
         uri = _to_text(data.get("uri") or "")
@@ -3901,29 +3783,16 @@ class Spider:
                     _sanitize_play(_magnet_with_trackers(h))))
             if self.enable_offline_115:
                 mag = "magnet:?xt=urn:btih:" + h
-                # mb:（欧美/国产）无番号字段：严格从标题提 code 作 number，
-                # 命名对齐 AV（番号_标题_标签）；提不出则仍为 ''。
-                # 尺寸对齐展示 [3.42G]：off label 用 _size_tag 裸串
-                # （3.42G），与 115 选集小标题同源；无尺寸回退 _magnet_label。
-                size_plain = _size_tag(size, bracket=False)
-                off_label = size_plain or _magnet_label(g, 0)
-                b64 = _off_id_encode(mag, title, off_label,
-                                     self._extract_strict_code(title))
+                b64 = _off_id_encode(mag, title, _magnet_label(g, 0), "")
                 play_from.append("115离线")
                 play_url.append("%s$%s%s?t=%d" % (
-                    _sanitize_play(_offline_episode_label(
-                        g, 0, size_text=size_plain)),
+                    _sanitize_play(_offline_episode_label(g, 0)),
                     OFF_PREFIX_115, b64, int(time.time())))
-
-        pics = data.get("preview_images")
-        dpic = self._proxy_pic(
-            _to_text(pics[0]) if isinstance(pics, (list, tuple))
-            and pics else "")
 
         vod = {
             "vod_id": vid,
             "vod_name": title,
-            "vod_pic": dpic,
+            "vod_pic": "",
             "vod_content": "\n".join(info_lines),
             "vod_blurb": " | ".join([b for b in (
                 source, ("%dB" % size) if size else "",
@@ -3943,8 +3812,6 @@ class Spider:
     # ---------- 详情 ----------
     def detailContent(self, ids):
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
-        # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
-        self._diag_local.error = ""
         try:
             vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
             if not vid:
@@ -4463,39 +4330,6 @@ class Spider:
         if m:
             return "%s-%s" % (m.group(1).upper(), m.group(2))
         return base[:40]
-
-    @staticmethod
-    def _extract_strict_code(name):
-        """严格提取番号/编码（命名用）；无匹配返回 ''，不做 base[:40] 弱回退。"""
-        if not name:
-            return ""
-        name = _to_text(name).strip()
-        if "@" in name:
-            name = name.rsplit("@", 1)[-1].strip() or name
-        name = re.sub(r"^[A-Za-z0-9-]{2,20}\.[A-Za-z]{2,10}[\s_]+", "",
-                      name) or name
-        base = os.path.splitext(name)[0]
-        base = base.replace("_", " ").replace(".", " ").strip()
-        m = re.search(r"(FC2)[- ]?(PPV)?[- ]?(\d{5,8})", base, re.I)
-        if m:
-            return "FC2-PPV-%s" % m.group(3)
-        m = re.search(r"([A-Za-z]{2,10})[-_ ](\d{2,5})\b", base)
-        if m:
-            return "%s-%s" % (m.group(1).upper(), m.group(2))
-        m = re.search(r"([A-Za-z]{2,6})(\d{2,5})\b", base)
-        if m:
-            return "%s-%s" % (m.group(1).upper(), m.group(2))
-        return ""
-
-    @staticmethod
-    def _is_strong_work_code(number):
-        """番号/编码是否够强（可先搜网盘/按名回退）；弱身份禁模糊匹配写缓存。"""
-        n = _to_text(number or "").strip()
-        if not n:
-            return False
-        return bool(re.match(
-            r"^(?:FC2-PPV-\d{5,8}|[A-Za-z]{2,10}[-_ ]?\d{2,5})$",
-            n, re.I))
 
     def _find_pickcode_by_name(self, name, retries=3, interval=1, exact=""):
         keyword = self._guess_keyword_from_name(name)
@@ -5133,11 +4967,9 @@ class Spider:
                 return self._offline_hint(res,
                                           self._offline_note("115离线完成", display),
                                           info_hash)
-        # 名字回退：仅强身份（番号/编码式）生效；弱身份模糊命中会串片，禁。
-        if allow_search and self._is_strong_work_code(number):
+        if allow_search:
             seen = set()
-            kws = [label, title, name]
-            for kw in kws:
+            for kw in (label, title, name):
                 kw = _to_text(kw).strip()
                 if not kw or kw in seen:
                     continue
@@ -5270,18 +5102,10 @@ class Spider:
         task = None
         task_name = ""
 
-        # 先搜网盘：仅强身份（番号/编码式）才搜；
-        # 纯弱 label（磁力N/纯尺寸）会跨片子串碰撞 → 串片，禁。
-        lab_early = _to_text(label) or dn_hint
-        _le = lab_early.strip()
-        if _le and (re.match(r"^磁力\d*$", _le, re.I) or re.match(
-                r"^\d+(?:\.\d+)?\s*(?:TB|GB|MB|KB|B)$", _le, re.I)):
-            lab_early = ""
-        if self._is_strong_work_code(number) and (
-                _to_text(title) or lab_early or dn_hint):
+        if _to_text(title) or _to_text(label) or dn_hint:
             self._off_trace("先搜网盘", t0)
             pc1, name1 = self._search_video(_to_text(title) or dn_hint,
-                                            lab_early)
+                                            _to_text(label) or dn_hint)
             if pc1:
                 self._off_cache_put(info_hash, pc1, name1)
                 res1 = self._offline_finish(info_hash, pc1, name1,
@@ -5829,46 +5653,6 @@ class Spider:
             if r is not None and r.status_code == 200 and r.content:
                 raw = r.content
                 ctype = _to_text(r.headers.get("Content-Type") or "")
-
-        # v1.8.1 根因：ixdifg（国产/欧美 preview_images）对 Chrome WEB_UA +
-        # 无 TLS 指纹（requests/urllib/OkHttp）回 403 HTML；okhttp UA 实测
-        # 无需指纹即可 200。主路径未拿到字节时换头直连再试一次（dmm 等
-        # 图床两种 UA 均 200，不影响既有分类）。
-        if not raw and not _pic_is_dead(url):
-            headers = {
-                "User-Agent": "okhttp/3.12.13",
-                "Accept": "*/*",
-            }
-            if self._android_okhttp is not None:
-                raw, ctype = self._android_fetch_pic(url, headers, img_t)
-            if not raw:
-                r = None
-                try:
-                    if self.s is not None:
-                        r = self.s.get(url, headers=headers, timeout=img_t,
-                                       verify=self.verify)
-                    elif requests is not None:
-                        proxies = ({"http": self.proxy, "https": self.proxy}
-                                   if self.proxy else None)
-                        r = requests.get(url, headers=headers, timeout=img_t,
-                                         verify=self.verify, proxies=proxies)
-                    else:
-                        import urllib.request
-                        proxy_map = ({"http": self.proxy, "https": self.proxy}
-                                     if self.proxy else {})
-                        opener = urllib.request.build_opener(
-                            urllib.request.ProxyHandler(proxy_map))
-                        req = urllib.request.Request(url, headers=headers)
-                        with opener.open(req, timeout=img_t[1]) as ur:
-                            if ur.getcode() == 200:
-                                raw = ur.read()
-                                ctype = _to_text(
-                                    ur.headers.get("Content-Type") or "")
-                except Exception:
-                    r = None
-                if r is not None and r.status_code == 200 and r.content:
-                    raw = r.content
-                    ctype = _to_text(r.headers.get("Content-Type") or "")
 
         if not raw and (requests or creq):
             candidates, auto_tried = _pic_proxy_candidates(
