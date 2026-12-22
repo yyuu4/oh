@@ -1,17 +1,11 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.18"
+VERSION = "1.9.17"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.9.18 沿「少开 WebView、一次抓齐」继续优化（1.9.17 实机已验证可进详情可播放）：
-# ①页面 JS 上下文未就绪时 evaluateJavascript 会静默不执行，msdaResult 恒 null →
-# 约 3.5s 仍空则重投一次抓取脚本（原先只能耗到 deadline）；②fetch 抛错（脚本早于
-# 文档执行）同样重投一次再判失败；③work 缓存 300s→900s、磁链缓存 120s→600s
-#（磁链稳定态几乎不变），返回再点同一作品不再开 WebView；④在线 resolve 成功结果
-# 新增 300s 缓存（无源不缓存），重复点播不再多一次站点请求。
 # v1.9.17 实测定位「没效果、也没诊断卡」：①上游 /v1/ui/res 对当日新作首次请求
 # 会阻塞现场抓种子（实测某条 24.17s），其余 code 仅 0.3s；不带 rt 一律失败，
 # 故两跳无法并行、无法压掉；②上一版 403 恢复没有次数上限，挑战未解除时会一路
@@ -1884,16 +1878,6 @@ class Spider:
                     if state["result_offset"]:
                         state["result_offset"] = 0
                         state["result_chunks"] = []
-                    # 空转计数：页面 JS 上下文尚未就绪时 evaluateJavascript 会
-                    # 静默不执行（msdaResult 一直 null）。约 3.5s 仍为空就重投
-                    # 一次抓取脚本，别让整次请求白白耗到 deadline。
-                    state["nulls"] = _safe_int(state.get("nulls"), 0) + 1
-                    if state["nulls"] >= 10 and not state.get("refetch_done") \
-                            and time.time() < deadline:
-                        state["refetch_done"] = True
-                        state["nulls"] = 0
-                        post(start_fetch, 300)
-                        return
                     post(poll_result, 350)
                     return
                 part = json.loads(str(raw))
@@ -1912,14 +1896,6 @@ class Spider:
                 if not isinstance(payload, dict):
                     raise ValueError("bad WebView response")
                 if payload.get("error"):
-                    # fetch 抛错多半是页面还没就绪（脚本比文档早执行）：重投一次；
-                    # 真正的网络错误在下一轮会拿到同一份载荷，不会再无限重试。
-                    if not state.get("err_retried") and time.time() < deadline:
-                        state["err_retried"] = True
-                        state["result_offset"] = 0
-                        state["result_chunks"] = []
-                        post(start_fetch, 700)
-                        return
                     finish("WebView JS: " + _to_text(payload.get("error")))
                     return
                 # 合并抓取（详情 work+磁力）：恢复分支必须按 first 的状态判断，
@@ -4181,8 +4157,7 @@ class Spider:
             return []
         now = time.time()
         hit = self._magnets_cache.get(code)
-        # 磁链几乎不变（稳定态），600s 内直接复用：详情/播放重复进入不再开 WebView
-        if hit and now - hit[0] < 600:
+        if hit and now - hit[0] < 120:
             return hit[1]
         params = {"code": code}
         rt = _to_text(res_token or "").strip()
@@ -4240,13 +4215,13 @@ class Spider:
         return out
 
     def _get_work(self, vid, force=False):
-        """GET /v1/ui/c/{id}，900s 缓存；失败返回 {}。"""
+        """GET /v1/ui/c/{id}，300s 缓存；失败返回 {}。"""
         vid = _to_text(vid)
         if not vid:
             return {}
         now = time.time()
         hit = self._work_cache.get(vid)
-        if hit and not force and now - hit[0] < 900:
+        if hit and not force and now - hit[0] < 300:
             return hit[1]
         data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
         work = data if isinstance(data, dict) else {}
@@ -4510,21 +4485,11 @@ class Spider:
 
     def _resolve_variants(self, code, content_class="av"):
         """GET /api/rv/v1/resolve?code=&type= → variants[]（可能超时/404）。
-        type 映射：av→av / uncensored→uc / fc2→fc2。成功结果缓存 300s。"""
+        type 映射：av→av / uncensored→uc / fc2→fc2。"""
         code = _to_text(code)
         if not code:
             return []
         rtype = RESOLVE_TYPE.get(_to_text(content_class) or "av", "av")
-        ck = "%s|%s" % (code, rtype)
-        cache = getattr(self, "_resolve_cache", None)
-        if cache is None:
-            self._resolve_cache = {}
-            cache = self._resolve_cache
-        now = time.time()
-        hit = cache.get(ck)
-        # 只缓存有源的结果：无源多为上游临时超时，不能钉住 5 分钟
-        if hit and now - hit[0] < 300 and hit[1]:
-            return hit[1]
         try:
             data = self._site_get(self.resolve_api,
                                   params={"code": code, "type": rtype},
@@ -4544,8 +4509,6 @@ class Spider:
                 "label": _to_text(v.get("label") or v.get("variant") or "在线"),
                 "poster": _to_text(v.get("poster") or ""),
             })
-        if out:
-            self._lru_put(cache, ck, (now, out), cap=64)
         return out
 
     def _data_uri_to_text(self, u):
@@ -4910,12 +4873,12 @@ class Spider:
         device_mode = (jclass is not None and dynamic_proxy is not None
                        and not self._has_impersonate())
         if device_mode:
-            # 缓存窗口内重复进同一个详情直接读缓存，不再开 WebView（电视上返回再点很常见）
+            # 300s 内重复进同一个详情直接读缓存，不再开 WebView（电视上返回再点很常见）
             hit = self._work_cache.get(_to_text(vid))
-            if hit and time.time() - hit[0] < 900:
+            if hit and time.time() - hit[0] < 300:
                 code_hit = _to_text((hit[1] or {}).get("code") or "")
                 mh = self._magnets_cache.get(code_hit) if code_hit else None
-                if mh and time.time() - mh[0] < 600:
+                if mh and time.time() - mh[0] < 120:
                     work, bundle_links, used_bundle = hit[1], mh[1], True
             if not work:
                 work, bundle_links = self._webview_detail_bundle(vid)
