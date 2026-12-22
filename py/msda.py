@@ -1,6 +1,17 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.13"
+VERSION = "1.9.14"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
+# v1.9.14 详情页「磁力 / 115离线 两个源不出现、没法用它们播放」修复：
+# ①磁链落盘：取到过一次就按番号存盘 7 天，之后进详情直接出 磁力+115离线，
+#   不再每次现抓（站点磁力接口受 CF/POW 影响时好时坏）。
+# ②空结果不再钉 30 分钟：1.9.13 把「取到空」也缓存了 30min，首点赶上异步队列
+#   就会半小时内一直只有预览/在线；现在空结果只缓 120s，成功结果才 30min/落盘。
+# ③取磁链不再乱重试：失败后 45s 冷却 + 失败原因入卡片；res_token 疑似过期时
+#   force 刷新一次 work 换新 rt 再取，不再拿同一个过期 rt 连打 4 次。
+# ④res_token 不再被列表覆盖清空（_vid_meta 合并写），meta 兜底路径也允许按番号反查 rt。
+# ⑤播放源顺序改为 115离线 → 磁力 → 预览 → 在线（可用 ext.playOrder 改），
+#   点进详情默认就走磁力/115，不再默认落在预览伪链上。
+# ⑥后台预热：deadline 90s→180s，低配盒子前几条作品的磁链先抓，点进去即命中。
 # v1.9.13 电视盒子「详情进不去 / 转圈断续 / 分类时好时坏」修复：
 # ①详情一次齐全（核心）：列表/首页返回后立刻在后台按序预热前 N 条的 work + 磁链
 #   （低配 8 条 / 标准 16 条，1–2 个工作线程、unbounded 不受前端预算约束），命中即秒开；
@@ -170,6 +181,10 @@ PREVIEW_API = "/api/dmm/preview"
 PREVIEW_PREFIX = "http://msdapv/"
 # 在线解析伪链前缀（/api/rv/v1/resolve，播放时取 variants）
 RESOLVE_PREFIX = "http://msdars/"
+# v1.9.14：详情这一刻没取到磁链时的「现取」伪链——页签照样留着，
+# 点播放时再用播放阶段的大预算去取（详情 18s 预算下常取不到）。
+MAGNET_LIVE_PREFIX = "http://msdamag/"
+OFFLINE_LIVE_PREFIX = "http://msda115/"
 
 PAGE_SIZE = 36
 SEARCH_LIMIT = 60
@@ -1294,6 +1309,14 @@ _BASE_PREF_TTL = 1800.0
 _CAT_DISK_DIR = os.path.join(os.path.expanduser("~"), ".msda_cat_cache")
 _CAT_DISK_TTL = 86400.0
 _CAT_DISK_MAX = 40
+# 磁链磁盘缓存（按番号）：取到过一次就落盘 7 天。站点磁力接口受 CF/POW 影响
+# 时好时坏，落盘后再次进详情**不必**再等网络，磁力/115离线 两个源稳定在。
+_MAG_DISK_DIR = os.path.join(os.path.expanduser("~"), ".msda_magnet_cache")
+_MAG_DISK_TTL = 604800.0
+_MAG_DISK_MAX = 400
+# 取磁链失败后的冷却（秒）：原来一次失败会在同一个详情里连打 3–4 次
+# （6s+4s+3.5s+4s），预算全耗在这上面，最后反而一条磁力源都没有。
+_LINK_FAIL_COOL = 45.0
 # 首页推荐 last-good：跨实例回放，destroy 重建后 600s 内首页不裸奔
 _MOD_HOME_VIDEO = {"ts": 0.0, "list": None}
 # POW 令牌：跨实例/跨重启复用，避免每个新实例重新解题
@@ -1652,7 +1675,10 @@ class Spider:
             pass
         self._vid_meta = {}       # id -> {number,title,pic,...}
         self._work_cache = {}     # id -> (ts, work dict)
-        self._magnets_cache = {}  # code -> (ts, [link])
+        self._magnets_cache = {}  # code -> (ts, [link], ttl)；空结果短 TTL
+        # v1.9.14：磁链失败冷却（code -> ts）与播放源顺序
+        self._links_fail = {}
+        self.play_order = "115,magnet,preview,online"
         # v1.9.13 详情预热：列表返回后后台按序抓 work + 磁链，点进详情直接命中
         #（盒子上详情只有 20s 预算，work + 磁链串行两次请求常被吃穿 → 转圈/白页）
         self._pre_q = []          # 待预热 vid（按列表顺序，队首最急）
@@ -1781,6 +1807,17 @@ class Spider:
             self.lang = str(extend["lang"])
         if "enableMagnet" in extend:
             self.enable_magnet = bool(extend["enableMagnet"])
+        if extend.get("playOrder"):
+            # 用法："playOrder": "115,magnet,preview,online"（顺序即页签顺序）
+            po = _to_text(extend.get("playOrder")).lower()
+            keys = [k.strip() for k in re.split(r"[,>\s]+", po) if k.strip()]
+            ok_keys = ("115", "magnet", "preview", "online")
+            keys = [k for k in keys if k in ok_keys]
+            if keys:
+                for k in ok_keys:
+                    if k not in keys:
+                        keys.append(k)
+                self.play_order = ",".join(keys)
         if "enableUncensored" in extend:
             self.enable_uncensored = bool(extend["enableUncensored"])
         if "verify" in extend:
@@ -3708,7 +3745,9 @@ class Spider:
         线程内 unbounded，不占前端 20s 详情预算；总时长封顶 90s，
         免得慢网下长时间在后台空转抢带宽。"""
         self._diag_local.unbounded = True
-        deadline = time.time() + 90.0
+        # 90s → 180s：低配盒子一页 8 条，work+磁链各含一次往返，
+        # 90s 常常只热完前 3 条就收工，用户点第 6 张海报照样现抓。
+        deadline = time.time() + 180.0
         while True:
             with self._pre_lock:
                 if self._pre_stop or not self._pre_q or time.time() > deadline:
@@ -3764,8 +3803,11 @@ class Spider:
         if not code:
             return
         hit = self._magnets_cache.get(code)
-        if hit and time.time() - hit[0] < float(self._magnet_ttl or 1800):
-            return
+        if hit:
+            ttl = float(hit[2]) if len(hit) > 2 else float(
+                self._magnet_ttl or 1800)
+            if time.time() - hit[0] < ttl:
+                return
         rt = _to_text((work or {}).get("res_token") or "") \
             or _to_text(meta.get("res_token") or "")
         if not rt:
@@ -3832,17 +3874,23 @@ class Spider:
         # 无徽章且无其他状态时保留日期兜底（有徽章时日期不再占首屏）
         if not remark_parts and date:
             remark_parts.append(date[:10])
+        # v1.9.14：合并写，不用列表行覆盖掉详情阶段缓存的 res_token/封面原链。
+        # 列表行几乎不带 res_token，直接覆盖会让详情页磁链接口 403（磁力/115 全空）。
+        old = self._vid_meta.get(mid) or {}
         self._vid_meta_put(mid, {
-            "number": number,
-            "title": title,
-            "pic": pic,
-            "cover_raw": _to_text(m.get("cover_url") or ""),
-            "duration": self._work_duration(m),
-            "release_date": date,
-            "content_class": _to_text(m.get("content_class") or ""),
+            "number": number or _to_text(old.get("number") or ""),
+            "title": title or _to_text(old.get("title") or ""),
+            "pic": pic or _to_text(old.get("pic") or ""),
+            "cover_raw": _to_text(m.get("cover_url") or "")
+            or _to_text(old.get("cover_raw") or ""),
+            "duration": self._work_duration(m) or _safe_int(old.get("duration"), 0),
+            "release_date": date or _to_text(old.get("release_date") or ""),
+            "content_class": _to_text(m.get("content_class") or "")
+            or _to_text(old.get("content_class") or ""),
             "playable": playable,
             "has_source": has_source,
-            "res_token": _to_text(m.get("res_token") or m.get("rt") or ""),
+            "res_token": _to_text(m.get("res_token") or m.get("rt") or "")
+            or _to_text(old.get("res_token") or ""),
             "playable_until": pu_ms,
         })
         return {
@@ -4877,29 +4925,150 @@ class Spider:
                 "limit": len(out), "total": total or len(out)}
 
     # ---------- 磁力 / 预览 / 在线解析 ----------
-    def _work_links(self, code, number="", res_token="", timeout=None):
-        """GET /v1/ui/res?code=&rt= → [{kind, uri, size_bytes, seeders, ...}]，30min 缓存。
-        FANZA 磁力挂在 code（番号）上，不是 work id。
-        rt = work.res_token（网页 links(code, rt) 同源），缺则 403 RES_TOKEN_REQUIRED。"""
-        code = _to_text(code or number).strip()
+    @staticmethod
+    def _mag_code_key(code):
+        return hashlib.md5(_to_text(code).lower().encode("utf-8")).hexdigest()
+
+    def _mag_disk_get(self, code):
+        """读磁链磁盘缓存（按番号，7 天）：返回 links 或 None。
+        站点磁力接口受 CF/POW/异步队列影响时好时坏，落盘后进详情不必再赌网络。"""
+        try:
+            path = os.path.join(_MAG_DISK_DIR, self._mag_code_key(code) + ".json")
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                return None
+            if _to_text(d.get("code") or "").lower() != _to_text(code).lower():
+                return None
+            if time.time() - float(d.get("ts") or 0) > _MAG_DISK_TTL:
+                return None
+            links = d.get("links")
+            if isinstance(links, list) and links:
+                out = [x for x in links if isinstance(x, dict)
+                       and _to_text(x.get("hash") or "")]
+                return out or None
+        except Exception:
+            pass
+        return None
+
+    def _mag_disk_put(self, code, links):
+        """写磁链磁盘缓存：只留重建磁力/115 必需的字段，单文件几 KB。"""
+        try:
+            rows = []
+            for g in links or []:
+                if not isinstance(g, dict):
+                    continue
+                h = _to_text(g.get("hash") or "")
+                if not h:
+                    continue
+                rows.append({
+                    "hash": h,
+                    "name": _to_text(g.get("name") or g.get("file_name") or ""),
+                    "uri": _to_text(g.get("uri") or ""),
+                    "kind": _to_text(g.get("kind") or ""),
+                    "size_bytes": _safe_int(g.get("size_bytes"), 0),
+                    "seeders": _safe_int(g.get("seeders"), 0),
+                    "health": _to_text(g.get("health") or ""),
+                    "tags": g.get("tags") if isinstance(g.get("tags"), list) else [],
+                })
+            if not rows:
+                return
+            os.makedirs(_MAG_DISK_DIR, exist_ok=True)
+            path = os.path.join(_MAG_DISK_DIR,
+                                self._mag_code_key(code) + ".json")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"ts": time.time(), "code": _to_text(code),
+                           "links": rows}, f, ensure_ascii=False)
+            os.replace(tmp, path)
+            try:
+                names = [os.path.join(_MAG_DISK_DIR, n)
+                         for n in os.listdir(_MAG_DISK_DIR)]
+                if len(names) > _MAG_DISK_MAX:
+                    names.sort(key=os.path.getmtime)
+                    for p0 in names[:len(names) - _MAG_DISK_MAX]:
+                        os.remove(p0)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _mag_restore(self, rows):
+        """磁盘/内存行 → 下游需要的链接结构（size 统一按 MB，与 _magnet_label 同源）。"""
+        out = []
+        for g in rows or []:
+            if not isinstance(g, dict):
+                continue
+            h = _to_text(g.get("hash") or "")
+            if not h:
+                continue
+            item = dict(g)
+            item["hash"] = h.lower()
+            item["name"] = _to_text(g.get("name") or "") or h
+            raw = _safe_int(g.get("size_bytes"), 0)
+            item["size"] = (raw / (1024.0 * 1024)) if raw > 0 else 0
+            item["size_bytes"] = raw
+            out.append(item)
+        return out
+
+    def _links_cached(self, code):
+        """只查缓存（内存 → 磁盘），不发任何网络请求。"""
+        code = _to_text(code)
         if not code:
             return []
         now = time.time()
         hit = self._magnets_cache.get(code)
-        if hit and now - hit[0] < float(self._magnet_ttl or 1800):
-            return hit[1]
+        if hit:
+            ttl = float(hit[2]) if len(hit) > 2 else float(
+                self._magnet_ttl or 1800)
+            if now - hit[0] < ttl:
+                return hit[1]
+        disk = self._mag_disk_get(code)
+        if disk:
+            self._lru_put(self._magnets_cache, code,
+                          (now, disk, float(self._magnet_ttl or 1800)))
+            return disk
+        return []
+
+    def _work_links(self, code, number="", res_token="", timeout=None,
+                    force=False):
+        """GET /v1/ui/res?code=&rt= → [{kind, uri, size_bytes, seeders, ...}]。
+        FANZA 磁力挂在 code（番号）上，不是 work id。
+        rt = work.res_token（网页 links(code, rt) 同源），缺则 403 RES_TOKEN_REQUIRED。
+
+        v1.9.14 缓存策略（关键）：
+        - 内存：成功**且有链接** 30min；成功但空 120s（原来一律 30min，一次撞上
+          站点异步队列，半小时内详情里都只有预览/在线，磁力与115 两个源全消失）
+        - 磁盘：有链接才落盘，7 天，跨进程/跨重启（电视盒子每次进源都重建实例）
+        - 失败冷却 45s：同一个番号不再被详情页连打 3–4 次
+        """
+        code = _to_text(code or number).strip()
+        if not code:
+            return []
+        now = time.time()
+        if not force:
+            cached = self._links_cached(code)
+            if cached:
+                return cached
+            ft = float(self._links_fail.get(code) or 0)
+            if ft and now - ft < _LINK_FAIL_COOL:
+                return []      # 刚失败过：本次不再打，详情照常出其它源
         params = {"code": code}
         rt = _to_text(res_token or "").strip()
         if rt:
             params["rt"] = rt
         data = self._api_get("/v1/ui/res", params, timeout=timeout)
-        # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
+        # 接口失败 / {"error":...} / 非法响应：记失败冷却，避免本页内反复重打
         if not isinstance(data, dict) or "error" in data or "links" not in data:
+            self._links_fail[code] = now
+            if len(self._links_fail) > 400:
+                for k in list(self._links_fail.keys())[:200]:
+                    self._links_fail.pop(k, None)
+            self._links_meta_set(code, "unavailable")
             return []
         # 网页端磁力是异步抓取队列：status ∈ hit/cooldown/disabled/queued/pending/
         # budget/queue_full/timeout/error。queued/pending 时 links 常为空但语义是
-        # 「正在抓取」，不能当「暂无磁力」；在途态也不写 120s 缓存（否则下次进来
-        # 两分钟内仍读到空）。状态与 other_works/refreshing 存 _links_meta 供详情消费。
+        # 「正在抓取」，不能当「暂无磁力」；在途态也不进长缓存。
         status = _to_text(data.get("status") or "hit")
         meta = getattr(self, "_links_meta", None)
         if meta is None:
@@ -4919,20 +5088,42 @@ class Spider:
             if not uri:
                 continue
             # 统一成 hash 字段，下游 _magnet_with_trackers/_magnet_label 可复用
-            m = re.search(r"btih:([0-9a-fA-F]{40}|[0-9a-zA-Z]{32})", uri)
+            # v1.9.14：个别条目 uri 被 URL 编码（xt=urn%3Abtih%3A…），先解码再提
+            probe = uri
+            if "btih" not in probe.lower() or "%3a" in uri.lower():
+                try:
+                    probe = unquote(uri)
+                except Exception:
+                    probe = uri
+            m = re.search(r"btih:([0-9a-fA-F]{40}|[0-9a-zA-Z]{32})", probe)
             item = dict(g)
             if m:
                 item["hash"] = m.group(1).lower()
             item["name"] = _to_text(g.get("file_name") or "") or code
-            # FANZA 给 size_bytes（字节）；_format_size_mb/JavDB 约定是 MB → 换算
+            # FANZA 给 size_bytes（字节）；_format_mb/JavDB 约定是 MB → 换算
             raw = _safe_int(g.get("size_bytes"), 0)
             item["size"] = (raw / (1024.0 * 1024)) if raw > 0 else 0
             item["size_bytes"] = raw
             out.append(item)
-        # 仅稳定态缓存；在途/限流态（queued/pending/budget/queue_full/timeout）留待重查
         if status in ("hit", "cooldown", "disabled"):
-            self._lru_put(self._magnets_cache, code, (now, out))
+            # 有链接才长缓存；空的只留 120s（站点稍后抓到就能补上）
+            ttl = float(self._magnet_ttl or 1800) if out else 120.0
+            self._lru_put(self._magnets_cache, code, (now, out, ttl))
+            if out:
+                self._links_fail.pop(code, None)
+                self._mag_disk_put(code, out)
         return out
+
+    def _links_meta_set(self, code, status):
+        meta = getattr(self, "_links_meta", None)
+        if meta is None:
+            self._links_meta = {}
+            meta = self._links_meta
+        cur = meta.get(code) or {}
+        cur["status"] = status
+        cur.setdefault("other_works", 0)
+        cur.setdefault("refreshing", False)
+        meta[code] = cur
 
     def _get_work(self, vid, force=False, timeout=None, retry=True):
         """GET /v1/ui/c/{id}，30min 缓存；失败返回 {}。
@@ -4962,14 +5153,24 @@ class Spider:
             return {}          # error 载荷不当 work 用，也不写 30min 缓存
         if work:
             # 顺手缓存列表期 meta
+            # v1.9.14：必须把 res_token 一起存下来——磁链接口 /v1/ui/res 只认 rt，
+            # 之前这里没存，后续任何「work 缓存命中 + 列表 meta 覆盖」都会丢 rt，
+            # 结果是详情页磁力与115 两个源直接消失（只剩预览/在线）。
+            old = self._vid_meta.get(vid) or {}
             self._vid_meta_put(vid, {
                 "number": _to_text(work.get("code") or ""),
                 "title": _to_text(work.get("title") or ""),
                 "pic": self._proxy_pic(_to_text(work.get("cover_url") or "")),
+                "cover_raw": _to_text(work.get("cover_url") or "")
+                or _to_text(old.get("cover_raw") or ""),
                 "duration": self._work_duration(work),
                 "release_date": _to_text(work.get("release_date") or ""),
                 "content_class": _to_text(work.get("content_class") or ""),
                 "playable": bool(work.get("playable")),
+                "has_source": bool(work.get("has_source")),
+                "res_token": _to_text(work.get("res_token") or "")
+                or _to_text(old.get("res_token") or ""),
+                "playable_until": _safe_int(old.get("playable_until"), 0),
             })
             self._lru_put(self._work_cache, vid, (now, work))
         return work
@@ -5496,6 +5697,7 @@ class Spider:
 
         play_from = []
         play_url = []
+        mb_src = {}
         if h:
             # 对齐 AV 档案：size 以 MB 计（_format_size_mb 约定），size_bytes 保留
             # 原始字节给 115 标签；name 取种子文件名，与 AV 的 file_name 同源。
@@ -5510,8 +5712,7 @@ class Spider:
                  "size_bytes": size,
                  "name": fname or title, "tags": tags}
             if self.enable_magnet:
-                play_from.append("磁力")
-                play_url.append("%s$%s" % (
+                mb_src["magnet"] = ("磁力", "%s$%s" % (
                     _sanitize_play(_magnet_label(g, 0)),
                     _sanitize_play(_magnet_with_trackers(h))))
             if self.enable_offline_115:
@@ -5524,11 +5725,18 @@ class Spider:
                 off_label = size_plain or _magnet_label(g, 0)
                 b64 = _off_id_encode(mag, title, off_label,
                                      self._extract_strict_code(title))
-                play_from.append("115离线")
-                play_url.append("%s$%s%s?t=%d" % (
+                mb_src["115"] = ("115离线", "%s$%s%s?t=%d" % (
                     _sanitize_play(_offline_episode_label(
                         g, 0, size_text=size_plain)),
                     OFF_PREFIX_115, b64, int(time.time())))
+
+        # v1.9.14：磁力专区同样按 play_order 出（默认 115离线 在前）
+        for k in [x.strip() for x in _to_text(self.play_order).split(",")
+                  if x.strip()] + ["115", "magnet"]:
+            hit_src = mb_src.get(k)
+            if hit_src and hit_src[0] not in play_from:
+                play_from.append(hit_src[0])
+                play_url.append(hit_src[1])
 
         pics = data.get("preview_images")
         dpic = self._proxy_pic(
@@ -5608,6 +5816,79 @@ class Spider:
             "content_class": _to_text(meta.get("content_class") or ""),
             "playable": bool(meta.get("playable")),
         }
+
+    def _grab_links(self, vid, number, work, cache=None):
+        """详情页取磁链：缓存优先，最多两次网络；rt 疑似过期时刷 work 换新令牌。
+        v1.9.14：磁力 + 115离线 两个源就是靠这份 links 生成的，必须尽量拿到；
+        但也不能把详情预算耗光——整段硬上限 9s，失败即停，后台预热继续补。"""
+        number = _to_text(number)
+        if not number:
+            return []
+        cache = cache or {}
+        # ① 内存/磁盘缓存命中：0 次网络，磁力+115 立刻有
+        cached = self._links_cached(number)
+        if cached:
+            return cached
+        if not self.enable_magnet and not self.enable_offline_115:
+            return []
+        end_t = time.time() + 9.0
+
+        def _left_cap(want):
+            """本段剩余可用时间 → 本次请求超时（不低于 2s，不超过 want）。"""
+            room = end_t - time.time()
+            return min(float(want), max(2.0, room - 0.5))
+
+        rt = _to_text(work.get("res_token") or cache.get("res_token") or "")
+        # ② 缺 rt 时按番号反查完整 work（meta 兜底路径也走这里，短超时）
+        if not rt and self._call_left() > 7.0 and end_t - time.time() > 4.0:
+            try:
+                rec = self._get_work_by_code(number,
+                                             timeout=_left_cap(3.5)) or {}
+                rt = _to_text(rec.get("res_token") or "")
+                if rt:
+                    work["res_token"] = rt
+                    if not _to_text(work.get("code") or ""):
+                        work["code"] = _to_text(rec.get("code") or "") or number
+            except Exception:
+                pass
+        # ③ 用当前 rt 取一次
+        if self._call_left() > 2.0 and end_t - time.time() > 1.5:
+            links = self._work_links(number, res_token=rt,
+                                     timeout=_left_cap(self._detail_timeout()))
+            if links:
+                return links
+        # ④ rt 可能已过期（work 缓存 30min）：force 刷一次 work 换新 rt 再取
+        if self._call_left() > 8.0 and end_t - time.time() > 5.0:
+            try:
+                fresh = self._get_work(vid, force=True, timeout=_left_cap(4.0),
+                                       retry=False) or {}
+            except Exception:
+                fresh = {}
+            rt2 = _to_text(fresh.get("res_token") or "")
+            if rt2 and rt2 != rt:
+                work["res_token"] = rt2
+                if self._call_left() > 2.5 and end_t - time.time() > 1.5:
+                    links = self._work_links(
+                        number, res_token=rt2, force=True,
+                        timeout=_left_cap(self._detail_timeout()))
+                    if links:
+                        return links
+        # ⑤ 源站异步队列：本页内等一会儿再取一次，不让用户退出去重进
+        st = _to_text(((getattr(self, "_links_meta", None) or {})
+                       .get(number) or {}).get("status") or "")
+        if st in ("queued", "pending") and self._call_left() > 6.0 \
+                and end_t - time.time() > 3.5:
+            time.sleep(1.0)
+            links = self._work_links(number, res_token=rt, timeout=_left_cap(3.5),
+                                     force=True)
+            if links:
+                return links
+        # ⑥ 后台预热补抓（不占本次预算）
+        try:
+            self._prefetch_kick([{"vod_id": vid}], force=True)
+        except Exception:
+            pass
+        return []
 
     def _detail_work(self, vid):
         cache = self._vid_meta.get(vid) or {}
@@ -5702,34 +5983,25 @@ class Spider:
         makers = _enames("maker")
 
         # 磁力（rt=work.res_token，缺则 403 RES_TOKEN_REQUIRED）
-        # v1.9.13：不再「预算不足就跳过、让用户返回再进一次」。
-        # 本次预算内直接取；拿不到再用短超时补一次（无 rt 的试探请求 403 秒回，
-        # 不占时间）；仍没有就交给后台补抓，详情页照常可用预览/在线。
+        # v1.9.14：详情页必须能出「磁力」「115离线」两个源。
+        # 顺序：内存/磁盘缓存 → 用当前 rt 取一次 → rt 疑似过期就 force 刷 work 换新 rt
+        # 再取一次（全局最多两次网络，失败即停，不再拿旧 rt 连打 4 次把预算耗光）。
         links = []
         if number:
-            rt = _to_text(work.get("res_token") or "")
-            if self._call_left() > 2.0:
-                links = self._work_links(
-                    number, res_token=rt, timeout=self._detail_timeout())
-            if not links and self._call_left() > 6.0:
-                links = self._work_links(number, res_token=rt, timeout=4.0)
-            if not links and self._call_left() > 3.0 and not rt:
-                # 无 rt 也试一次：少数记录服务端允许按番号直出
-                links = self._work_links(number, res_token="", timeout=3.5)
-            if not links and self._call_left() > 5.0:
-                # 源站磁力是异步队列（queued/pending）：本页内等一下再取，
-                # 不让用户「退出去再进来」才能补齐
-                st = _to_text(((getattr(self, "_links_meta", None) or {})
-                               .get(number) or {}).get("status") or "")
-                if st in ("queued", "pending"):
-                    time.sleep(1.5)
-                    links = self._work_links(number, res_token=rt, timeout=4.0)
-            if not links:
-                # 后台补抓（预热 worker），不占本次调用；不提示用户重进
-                self._prefetch_kick([{"vod_id": vid}], force=True)
-        magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
+            links = self._grab_links(vid, number, work, cache)
+        magnets = [g for g in links
+                   if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
+        # 这一刻没取到磁链（站点校验/异步队列/网络）≠ 源站没有。
+        # 只要源站没明确关掉磁力服务，页签照样留一个「现取」入口：
+        # 详情只有 18s 预算，播放阶段有 90s，点播放再取成功率完全不是一个量级。
+        pending_mag = False
+        if not magnets and number:
+            st = _to_text(((getattr(self, "_links_meta", None) or {})
+                           .get(number) or {}).get("status") or "")
+            pending_mag = st != "disabled"
+
 
         info_lines = []
         if number:
@@ -5780,6 +6052,15 @@ class Spider:
                 info_lines.append("磁力抓取冷却中（源站限流）")
             elif st == "disabled":
                 info_lines.append("磁力服务未开放")
+            elif st == "unavailable":
+                # v1.9.14：接口/校验失败 ≠ 源站没磁链。别再显示「暂无磁力」误导，
+                # 也别让用户退出去重进——后台预热会自动补抓。
+                info_lines.append("磁力源暂时取不到（站点校验/网络），后台自动重试中")
+            elif pending_mag:
+                # 源站这一刻没回磁链，但页签留了「现取」入口：
+                # 播放阶段预算宽松，点播放会自动再取一轮
+                info_lines.append(
+                    "磁力暂未返回（点「磁力」或「115离线」会自动现取）")
             else:
                 msg = "暂无磁力（源站未提供磁链）"
                 if _safe_int(lm.get("other_works"), 0) > 0:
@@ -5790,26 +6071,27 @@ class Spider:
         if self.enable_offline_115:
             info_lines.append("115离线：提交到115云端，完成后自动直连播放 (v%s)" % VERSION)
 
-        # 播放源：预览 → 在线 → 磁力 → 115离线
+        # 播放源（v1.9.14 顺序可配，默认 115离线 → 磁力 → 预览 → 在线）
+        # 原来默认第一个页签是「预览」伪链，客户端一进去就播预览/在线，
+        # 用户要的磁力与115离线排在后面根本没用上；现在按 self.play_order 出。
         # （在线不受 playable 门控：实测 resolve 对 playable=false 仍返回 HLS；
         #  playable 过期只影响 info 文案/徽章，不挡源。磁力/115 与 javdbui 同构）
-        play_from = []
-        play_url = []
+        src = {}
 
         # 预览与在线一样先挂伪链：是否存在、候选是否失效延后到点击播放时
         # 探测。详情页不再为预览额外等待一次站点 API/WebView 往返。
         if number:
-            play_from.append("预览")
-            play_url.append("预览$%s" % _sanitize_play(PREVIEW_PREFIX + number))
-
-        # 在线解析（伪链，playerContent 取 variants）：只要番号在就挂，
-        # 播放时 resolve 无源再报错回退——对齐网页「完整影片」页签始终可见
-        if number:
-            play_from.append("在线")
-            play_url.append("在线$%s" % _sanitize_play(
+            src["preview"] = ("预览",
+                              "预览$%s" % _sanitize_play(PREVIEW_PREFIX + number))
+            # 在线解析（伪链，playerContent 取 variants）：只要番号在就挂，
+            # 播放时 resolve 无源再报错回退——对齐网页「完整影片」页签始终可见
+            src["online"] = ("在线", "在线$%s" % _sanitize_play(
                 RESOLVE_PREFIX + "%s|%s" % (number, content_class)))
 
         # 磁力源（与 javdbui 一致：只用 hash 重建干净磁力，不带上游 dn=）
+        if self.enable_magnet and not magnets and pending_mag:
+            src["magnet"] = ("磁力", "磁力$%s" % _sanitize_play(
+                MAGNET_LIVE_PREFIX + number))
         if self.enable_magnet and magnets:
             eps = []
             for i, g in enumerate(magnets):
@@ -5820,10 +6102,12 @@ class Spider:
                 label = _magnet_label(g, i)
                 eps.append("%s$%s" % (_sanitize_play(label), _sanitize_play(mag)))
             if eps:
-                play_from.append("磁力")
-                play_url.append("#".join(eps))
+                src["magnet"] = ("磁力", "#".join(eps))
 
         # 115离线源（与 javdbui 一致：裸 btih 磁力入 115，label/番号参与命名）
+        if self.enable_offline_115 and not magnets and pending_mag:
+            src["115"] = ("115离线", "115离线$%s" % _sanitize_play(
+                OFFLINE_LIVE_PREFIX + number))
         if self.enable_offline_115 and magnets:
             eps = []
             for i, g in enumerate(magnets):
@@ -5837,8 +6121,23 @@ class Spider:
                     _sanitize_play(_offline_episode_label(g, i)),
                     OFF_PREFIX_115, b64, int(time.time())))
             if eps:
-                play_from.append("115离线")
-                play_url.append("#".join(eps))
+                src["115"] = ("115离线", "#".join(eps))
+
+        play_from = []
+        play_url = []
+        for k in [x.strip() for x in _to_text(
+                self.play_order).split(",") if x.strip()]:
+            hit = src.get(k)
+            if not hit:
+                continue
+            play_from.append(hit[0])
+            play_url.append(hit[1])
+        # 万一 play_order 被配成无效值：按默认顺序兜底，绝不丢源
+        for k in ("115", "magnet", "preview", "online"):
+            hit = src.get(k)
+            if hit and hit[0] not in play_from:
+                play_from.append(hit[0])
+                play_url.append(hit[1])
 
         # 一行摘要：对齐 javdbui（番号 | 日期 | 片商 | 导演 | 演员）
         _blurb = " | ".join([b for b in (
@@ -6900,6 +7199,61 @@ class Spider:
         self._set_off_last("115离线：失败 %s" % res.get("msg"))
         return res
 
+    def _links_for_play(self, number):
+        """播放阶段取磁链（90s 预算）：缓存优先，不行就强制重取几轮。
+        详情页只有 18s，取不到是常事；播放阶段条件好得多，这里值得多等。"""
+        number = _to_text(number)
+        if not number:
+            return []
+        links = self._links_cached(number)
+        if links:
+            return links
+        work = {}
+        try:
+            work = self._get_work_by_code(number, timeout=8.0) or {}
+        except Exception:
+            work = {}
+        rt = _to_text(work.get("res_token") or "")
+        for i in range(3):
+            links = self._work_links(number, res_token=rt, timeout=10.0,
+                                     force=True)
+            if links:
+                return links
+            st = _to_text(((getattr(self, "_links_meta", None) or {})
+                           .get(number) or {}).get("status") or "")
+            if st == "disabled":
+                return []
+            if st in ("queued", "pending") and i < 2 and self._call_left() > 25.0:
+                time.sleep(2.0)
+                rt = _to_text((self._get_work_by_code(number, timeout=6.0) or {})
+                              .get("res_token") or rt)
+                continue
+            if i < 2 and self._call_left() > 25.0:
+                time.sleep(1.0)
+                rt = _to_text((self._get_work_by_code(number, timeout=6.0) or {})
+                              .get("res_token") or rt)
+                continue
+            break
+        return []
+
+    def _fallback_play(self, number):
+        """115 离线播不动时的回落链：站点在线解析 → 预览预告。
+        只走站点自己的接口，不依赖 115 账号，保证详情页第一个页签不会是死路。"""
+        number = _to_text(number)
+        if not number:
+            return None
+        cc = "fc2" if number.lower().startswith("fc2") else "av"
+        for u in ("%s%s|%s" % (RESOLVE_PREFIX, number, cc),
+                  "%s%s" % (PREVIEW_PREFIX, number)):
+            try:
+                r = self.playerContent("", [u])
+            except Exception:
+                continue
+            if isinstance(r, dict) and _to_text(r.get("url") or ""):
+                self._set_off_last("115不可播，已自动改走其它在线源")
+                return r
+        return None
+
     def _search_video(self, title, label):
         title = _to_text(title).strip()
         label = _to_text(label).strip()
@@ -7165,7 +7519,15 @@ class Spider:
             magnet, title, label, number = _off_id_decode(vid[len(OFF_PREFIX_115):])
             if not magnet:
                 return _play_err("磁力解码失败")
-            return self._play_offline_safe(magnet, title, label, number)
+            res115 = self._play_offline_safe(magnet, title, label, number)
+            if isinstance(res115, dict) and res115.get("url"):
+                return res115
+            # v1.9.14 回落：115 播不动（cookie 失效 / 云端无源 / 超时）时
+            # 自动改走站点在线解析与预览，别让默认页签「115离线」直接变死路。
+            fb = self._fallback_play(number)
+            if fb:
+                return fb
+            return res115
 
         if vid.startswith("115off:"):
             return self._play_offline_safe(vid[len("115off:"):].strip())
@@ -7176,21 +7538,24 @@ class Spider:
                 if vid.startswith("ms115:") else ""
             if not wid:
                 return _play_err("ms115 id 无效")
-            work = self._get_work(wid) or {}
+            # v1.9.14：优先吃缓存（播放有 90s 预算，但盒子上还是越少往返越好）
+            work = self._get_work(wid, timeout=8.0, retry=False) or {}
             number = _to_text(work.get("code") or "")
             title = _to_text(work.get("title") or number or wid)
             # 同 _detail_work：缺 res_token 时按番号反查，避免 /v1/ui/res 403
             if number and not _to_text(work.get("res_token") or ""):
                 try:
-                    rec = self._get_work_by_code(number) or {}
+                    rec = self._get_work_by_code(number, timeout=5.0) or {}
                     if _to_text(rec.get("res_token") or ""):
                         work = rec
                         title = _to_text(rec.get("title") or title)
                 except Exception:
                     pass
-            links = self._work_links(
-                number, res_token=_to_text(work.get("res_token") or "")
-            ) if number else []
+            links = self._links_cached(number) if number else []
+            if number and not links:
+                links = self._work_links(
+                    number, res_token=_to_text(work.get("res_token") or ""),
+                    timeout=8.0)
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
             if not magnets:
                 magnets = [g for g in links
@@ -7201,8 +7566,50 @@ class Spider:
                     continue
                 mag = "magnet:?xt=urn:btih:" + h
                 label = _magnet_label(g, i)
-                return self._play_offline_safe(mag, title, label, number)
+                res = self._play_offline_safe(mag, title, label, number)
+                if isinstance(res, dict) and res.get("url"):
+                    return res
+                fb = self._fallback_play(number)
+                return fb or res
+            fb = self._fallback_play(number)
+            if fb:
+                return fb
             return _play_err("该片没有可用磁力，无法115离线")
+
+        # v1.9.14 现取磁链入口（详情那一刻取不到时留的两个页签，播放时再取）
+        if vid.startswith(MAGNET_LIVE_PREFIX):
+            number = vid[len(MAGNET_LIVE_PREFIX):].strip()
+            for g in self._links_for_play(number):
+                h = _to_text(g.get("hash") or "")
+                if not h:
+                    continue
+                return {
+                    "parse": 0, "jx": 0, "playUrl": "",
+                    "url": _magnet_with_trackers(h),
+                    "header": {"User-Agent": self.ua, "Accept": "*/*"},
+                }
+            fb = self._fallback_play(number)
+            if fb:
+                return fb
+            return _play_err("源站此刻没给出磁链（站点校验/队列），稍后再点一次")
+
+        if vid.startswith(OFFLINE_LIVE_PREFIX):
+            number = vid[len(OFFLINE_LIVE_PREFIX):].strip()
+            for i, g in enumerate(self._links_for_play(number)):
+                h = _to_text(g.get("hash") or "")
+                if not h:
+                    continue
+                mag = "magnet:?xt=urn:btih:" + h
+                res = self._play_offline_safe(mag, number,
+                                              _magnet_label(g, i), number)
+                if isinstance(res, dict) and res.get("url"):
+                    return res
+                fb = self._fallback_play(number)
+                return fb or res
+            fb = self._fallback_play(number)
+            if fb:
+                return fb
+            return _play_err("源站此刻没给出磁链，115离线暂时提交不了")
 
         # 预览伪链：详情页只存番号，真正地址在这里逐候选探测
         if vid.startswith(PREVIEW_PREFIX):
