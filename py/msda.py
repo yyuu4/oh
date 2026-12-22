@@ -1,11 +1,20 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.16"
+VERSION = "1.9.17"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.17 实测定位「没效果、也没诊断卡」：①上游 /v1/ui/res 对当日新作首次请求
+# 会阻塞现场抓种子（实测某条 24.17s），其余 code 仅 0.3s；不带 rt 一律失败，
+# 故两跳无法并行、无法压掉；②上一版 403 恢复没有次数上限，挑战未解除时会一路
+# 空转到 deadline（等于转圈二十多秒后回退，再开两次 WebView，总时长推过客户端
+# 硬超时）；现恢复最多 2 次、耗尽立即结束；③挑战载体页由站点根（404/SPA）换成
+# 同源 robots.txt（百余字节实测 200），首抓等待 1500ms→400ms、首轮轮询 400→150ms；
+# ④合并抓取超时 12s（deadline 20s），失败后仅在已耗时 <8s 时才回退取 work、
+# <14s 时才回退取磁力，避免尾部长跑；⑤work 取不到但列表期 meta 在时不再静默——
+# 正文明确写出「详情接口未取到数据：<原因>」，客户端只显示「找不到数据」时也有据可查。
 # v1.9.16 设备端 AV 详情「一次进入齐全」：①上游 AV 详情必须两跳（/v1/ui/c/{id} 取
 # res_token → /v1/ui/res?code=&rt= 拿磁链），盒子上每个 API 都要过 CF 挑战，两次独立
 # WebView 往返把详情拖过客户端超时（转圈后「找不到数据」）；现新增 _webview_detail_bundle，
@@ -1833,7 +1842,7 @@ class Spider:
                 state["result_offset"] = 0
                 state["result_chunks"] = []
                 view.evaluateJavascript(fetch_script, None)
-                post(poll_result, 400)
+                post(poll_result, 150)
 
             def poll_result():
                 if done.is_set():
@@ -1897,6 +1906,13 @@ class Spider:
                     ct1 = _to_text(first.get("contentType")).lower()
                     if (st1 == 403 or ct1.startswith("text/html")) \
                             and time.time() < deadline:
+                        # 恢复最多两次：先把目标 URL 当文档加载触发挑战，再重抓。
+                        # 没有上限时 403 会一路空转到 deadline（盒子上等于转圈 26s）。
+                        tries = _safe_int(state.get("recover_tries"), 0)
+                        if tries >= 2:
+                            finish("WebView 403 after %d tries" % tries)
+                            return
+                        state["recover_tries"] = tries + 1
                         view = state.get("view")
                         if view is not None \
                                 and not state["target_challenge_loaded"]:
@@ -1922,6 +1938,11 @@ class Spider:
                 ctype = _to_text(payload.get("contentType")).lower()
                 if status == 403 or ctype.startswith("text/html"):
                     if time.time() < deadline:
+                        tries = _safe_int(state.get("recover_tries"), 0)
+                        if tries >= 2:
+                            finish("WebView 403 after %d tries" % tries)
+                            return
+                        state["recover_tries"] = tries + 1
                         # 根页未能解除挑战时再加载目标 URL；避免每次请求都先把
                         # 新人/日历的大 JSON 渲染一遍，随后又 fetch 一遍。
                         view = state.get("view")
@@ -1953,10 +1974,10 @@ class Spider:
                 for pair in cookie_text.split(";"):
                     if "=" in pair:
                         manager.setCookie(origin, pair.strip() + "; path=/")
-                # 先在同源轻量根页建立挑战/Cookie 上下文，再 fetch 目标 API；
-                # 不再默认把目标大 JSON 作为 WebView 文档完整渲染一次。
-                view.loadUrl(origin + "/")
-                post(start_fetch, 1500)
+                # 同源轻量文本页建立挑战/Cookie 上下文：robots.txt 只有百余字节，
+                # 比站点根页（SPA/404）快得多，且同样会走 CF 挑战与下发 clearance。
+                view.loadUrl(origin + "/robots.txt")
+                post(start_fetch, 400)
 
             post(start)
             if not done.wait(max(1.0, deadline - time.time() + 2.0)):
@@ -4230,7 +4251,7 @@ class Spider:
         })
         self._lru_put(self._work_cache, vid, (now, work))
 
-    def _webview_detail_bundle(self, vid):
+    def _webview_detail_bundle(self, vid, timeout=12):
         """设备端（无 TLS 指纹）用「一次 WebView」取齐 work + 磁力。
 
         上游 AV 详情必须两跳：/v1/ui/c/{id} 取 res_token → /v1/ui/res?code=&rt=
@@ -4239,7 +4260,7 @@ class Spider:
         同一个已解除挑战的页面内，只建一次 WebView、只载一次根页。
 
         返回 (work, links)；links 为 None 表示磁力那跳没取到（与「确实没有磁链」的
-        空列表区分）。整体失败返回 ({}, None)。
+        空列表区分）。整体失败返回 ({}, None)，失败原因写 _diag_local.error。
         """
         if jclass is None or dynamic_proxy is None:
             return {}, None
@@ -4248,15 +4269,17 @@ class Spider:
             return {}, None
         api = self._api_base()
         if not api:
+            self._bundle_err = "api_base_empty"
             return {}, None
         try:
             resp = self._webview_request(
                 "GET", api + "/v1/ui/c/" + quote(vid, safe=""),
-                headers=self._api_headers(), timeout=18,
+                headers=self._api_headers(), timeout=timeout,
                 follow_res_url=api + "/v1/ui/res")
         except Exception as e:
-            self._diag_local.error = ("bundle %s: %s" % (
-                type(e).__name__, _to_text(e)))[:300]
+            self._bundle_err = ("%s: %s" % (
+                type(e).__name__, _to_text(e)))[:200]
+            self._diag_local.error = ("bundle " + self._bundle_err)[:300]
             return {}, None
         payload = getattr(resp, "payload", None)
         if not isinstance(payload, dict):
@@ -4845,8 +4868,11 @@ class Spider:
         # used_bundle 用于区分「合并已跑过」与「根本没跑」，避免重复再取磁力。
         work, bundle_links = {}, None
         used_bundle = False
-        if jclass is not None and dynamic_proxy is not None \
-                and not self._has_impersonate():
+        t0 = time.time()
+        self._bundle_err = ""
+        device_mode = (jclass is not None and dynamic_proxy is not None
+                       and not self._has_impersonate())
+        if device_mode:
             # 300s 内重复进同一个详情直接读缓存，不再开 WebView（电视上返回再点很常见）
             hit = self._work_cache.get(_to_text(vid))
             if hit and time.time() - hit[0] < 300:
@@ -4858,7 +4884,10 @@ class Spider:
                 work, bundle_links = self._webview_detail_bundle(vid)
                 used_bundle = bool(work)
         if not work:
-            work = self._get_work(vid)
+            # 回退原逐请求路径，但要留时间余量：合并已花掉十几秒时再走两跳
+            # WebView，只会把总时长推到客户端硬超时，等于白干。
+            if time.time() - t0 < 8.0:
+                work = self._get_work(vid)
             bundle_links = None
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
@@ -4867,6 +4896,13 @@ class Spider:
 
         number = _to_text(work.get("code") or cache.get("number") or "")
         title = _to_text(work.get("title") or cache.get("title") or number or vid)
+        # work 没取到但列表期 meta 在：不出诊断卡，但必须把原因写进正文，
+        # 否则客户端只看到「找不到数据」，无从判断是哪一跳失败。
+        diag_note = ""
+        if not work:
+            reason = _to_text(getattr(self, "_bundle_err", "")) or _to_text(
+                getattr(self._diag_local, "error", "")) or "已用列表缓存"
+            diag_note = "详情接口未取到数据：%s" % reason[:160]
         # res_token 缺失兜底：详情接口偶发失败时 work 为空/被裁字段，只靠列表
         # meta 拿不到 rt → /v1/ui/res 必 403，磁力与 115 源全空。
         # 这里按番号反查一次完整 work（走 /v1/ui/c?code= 精确命中）。
@@ -4929,10 +4965,12 @@ class Spider:
             # 合并抓取已经跑过：磁力要么已带回，要么那跳失败（None）。
             # 不再补发 /v1/ui/res——否则又建一个 WebView，等于把省下的往返花回去。
             links = bundle_links or []
-        else:
+        elif number and (not device_mode or time.time() - t0 < 14.0):
             links = self._work_links(
-                number, res_token=_to_text(work.get("res_token") or "")
-            ) if number else []
+                number, res_token=_to_text(work.get("res_token") or ""))
+        else:
+            # 已经耗掉大半预算：再开 WebView 只会把总时长推过客户端超时
+            links = []
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
@@ -4993,6 +5031,8 @@ class Spider:
                 if _safe_int(lm.get("other_works"), 0) > 0:
                     msg += "；同番号其他作品有磁链"
                 info_lines.append(msg)
+        if diag_note:
+            info_lines.append(diag_note)
         if desc:
             info_lines.append(desc[:500])
         if self.enable_offline_115:
