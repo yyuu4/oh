@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.11"
+VERSION = "1.9.12"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.12 盒子详情一次进入即齐全：①WebView 挑战成功同时回写站点域与 API 域
+# Cookie（原先只回写站点域，API 域拿不到 cf_clearance → 盒子每个 API 请求都重开
+# WebView，AV 详情两次请求必然超时、UI 卡顿）；②详情路由在 OkHttp 失败时改用
+# 一次 WebView 合并抓取 works/{id} + /v1/ui/res（_webview_detail_bundle），
+# 磁力与 115 一次返回，取消“返回再进一次”的降级；③POW 解题每 256 nonce 让出
+# GIL，后台解题不再把 32 位盒子 CPU 占死。国产/欧美仅 1 请求，原路径不变。
 # v1.9.11 32 位盒子“转圈后找不到数据”修复：给 Home/分类/详情/播放每次调用加硬预算（20/25/20/90s），
 # _http_get 按剩余预算收敛单请求超时，预算不足直接快速失败并出诊断卡，不再让详情串行请求叠加超过
 # 客户端超时；详情预算不足时跳过磁力补取（先出预览/在线，回退再进一次即补齐）；POW 现场解题改为
@@ -1657,8 +1663,34 @@ class Spider:
             if response is not None:
                 response.close()
 
+    @staticmethod
+    def _js_detail_bundle(full_url, options, res_url):
+        """详情合并抓取脚本：works/{id} → res_token → /v1/ui/res。
+        独立成静态方法，便于离线校验 JS 语法（盒子端失败会整段不可用）。"""
+        return (
+            "(function(){window.msdaResult=null;fetch("
+            + json.dumps(full_url, ensure_ascii=False) + ","
+            + json.dumps(options, ensure_ascii=False) + ").then(function(r){"
+            + "return r.text().then(function(t){"
+            + "var first={status:r.status,contentType:"
+            + "r.headers.get('content-type')||'',text:t};"
+            + "var j=null;try{j=JSON.parse(t);}catch(e){}"
+            + "var rt=(j&&j.res_token)||'';var cd=(j&&j.code)||'';"
+            + "if(!rt||!cd){window.msdaResult=JSON.stringify({first:first});return;}"
+            + "var u2=" + json.dumps(res_url, ensure_ascii=False)
+            + "+'?code='+encodeURIComponent(cd)+'&rt='+encodeURIComponent(rt);"
+            + "fetch(u2,{credentials:'include',cache:'no-store',"
+            + "redirect:'follow'}).then(function(r2){return r2.text().then("
+            + "function(t2){window.msdaResult=JSON.stringify({first:first,"
+            + "second:{status:r2.status,text:t2}});});}).catch(function(e2){"
+            + "window.msdaResult=JSON.stringify({first:first,"
+            + "error:String(e2)});});"
+            + "});}).catch(function(e){window.msdaResult=JSON.stringify("
+            + "{error:String(e)});});return 'started';})()"
+        )
+
     def _webview_request(self, method, url, params=None, headers=None,
-                         timeout=None, json_body=None):
+                         timeout=None, json_body=None, follow_res=False):
         if jclass is None or dynamic_proxy is None:
             raise RuntimeError("WebView unavailable")
         parts = urlsplit(url)
@@ -1723,6 +1755,13 @@ class Spider:
             + ");});}).catch(function(e){window.msdaResult=JSON.stringify("
             + "{error:String(e)});});return 'started';})()"
         )
+        if follow_res:
+            # 详情专用：同一次 WebView 里先取 works/{id}，再用其 res_token 取
+            # /v1/ui/res。盒子上每次挑战要数秒，串行两次必然超时；合并成一次
+            # 才能做到「一次进入、磁力与 115 齐全」。
+            fetch_script = self._js_detail_bundle(
+                full_url, options,
+                urlunsplit((parts.scheme, parts.netloc, "/v1/ui/res", "", "")))
 
         with self._webview_lock:
             done = threading.Event()
@@ -1779,7 +1818,17 @@ class Spider:
             def capture_cookies():
                 try:
                     manager = state.get("cookie_manager")
-                    return _to_text(manager.getCookie(origin)) if manager else ""
+                    if not manager:
+                        return ""
+                    # 关键：挑战页在站点域，但数据接口在 API 域（不同子域）。
+                    # 只回写 origin 会丢掉 API 域自己的 cf_clearance，导致
+                    # 盒子每个 API 请求都重新开 WebView（每次数秒 → 详情超时）。
+                    merged = _to_text(manager.getCookie(origin))
+                    for u in state.get("cookie_urls") or []:
+                        ck = _to_text(manager.getCookie(u))
+                        if ck:
+                            merged = self._merge_auth_cookie(merged, ck)
+                    return merged
                 except Exception:
                     return ""
 
@@ -1882,11 +1931,15 @@ class Spider:
                 manager = cookie_manager_class.getInstance()
                 state["cookie_manager"] = manager
                 manager.setAcceptCookie(True)
+                # 同时向站点域与目标(API)域注入会话，挑战成功后两域都能直连
+                state["cookie_urls"] = list({
+                    origin, "%s://%s" % (parts.scheme, parts.netloc)})
                 cookie_text = self._merge_auth_cookie(
                     self.cookie, self._pow_cookie_full)
-                for pair in cookie_text.split(";"):
-                    if "=" in pair:
-                        manager.setCookie(origin, pair.strip() + "; path=/")
+                for target in state["cookie_urls"]:
+                    for pair in cookie_text.split(";"):
+                        if "=" in pair:
+                            manager.setCookie(target, pair.strip() + "; path=/")
                 # 先在同源轻量根页建立挑战/Cookie 上下文，再 fetch 目标 API；
                 # 不再默认把目标大 JSON 作为 WebView 文档完整渲染一次。
                 view.loadUrl(origin + "/")
@@ -2048,6 +2101,10 @@ class Spider:
             if ok:
                 return nonce
             nonce += 1
+            # 每 256 个 nonce 让出一次 GIL：后台解题时不把 32 位盒子 CPU 占死，
+            # 避免详情/列表加载期间 UI「卡着转」（累计开销 <0.1s）
+            if (nonce & 255) == 0:
+                time.sleep(0.001)
         return None
 
     def _pow_refresh(self):
@@ -4115,6 +4172,43 @@ class Spider:
                 "limit": len(out), "total": total or len(out)}
 
     # ---------- 磁力 / 预览 / 在线解析 ----------
+    def _links_from_payload(self, code, data, now=None):
+        """把 /v1/ui/res 载荷转成下游磁力列表（含 120s 缓存与在途状态）。"""
+        code = _to_text(code or "")
+        now = now or time.time()
+        if not isinstance(data, dict) or "error" in data or "links" not in data:
+            return []
+        status = _to_text(data.get("status") or "hit")
+        meta = getattr(self, "_links_meta", None)
+        if meta is None:
+            self._links_meta = {}
+            meta = self._links_meta
+        meta[code] = {
+            "status": status,
+            "other_works": _safe_int(data.get("other_works"), 0),
+            "refreshing": bool(data.get("refreshing")),
+        }
+        out = []
+        for g in data.get("links") or []:
+            if not isinstance(g, dict):
+                continue
+            uri = _to_text(g.get("uri") or "")
+            if not uri:
+                continue
+            m = re.search(r"btih:([0-9a-fA-F]{40}|[0-9a-zA-Z]{32})", uri)
+            item = dict(g)
+            if m:
+                item["hash"] = m.group(1).lower()
+            item["name"] = _to_text(g.get("file_name") or "") or code
+            raw = _safe_int(g.get("size_bytes"), 0)
+            item["size"] = (raw / (1024.0 * 1024)) if raw > 0 else 0
+            item["size_bytes"] = raw
+            out.append(item)
+        # 仅稳定态缓存；在途/限流态（queued/pending/budget/queue_full/timeout）留待重查
+        if status in ("hit", "cooldown", "disabled"):
+            self._lru_put(self._magnets_cache, code, (now, out))
+        return out
+
     def _work_links(self, code, number="", res_token=""):
         """GET /v1/ui/res?code=&rt= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
         FANZA 磁力挂在 code（番号）上，不是 work id。
@@ -4131,46 +4225,7 @@ class Spider:
         if rt:
             params["rt"] = rt
         data = self._api_get("/v1/ui/res", params)
-        # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
-        if not isinstance(data, dict) or "error" in data or "links" not in data:
-            return []
-        # 网页端磁力是异步抓取队列：status ∈ hit/cooldown/disabled/queued/pending/
-        # budget/queue_full/timeout/error。queued/pending 时 links 常为空但语义是
-        # 「正在抓取」，不能当「暂无磁力」；在途态也不写 120s 缓存（否则下次进来
-        # 两分钟内仍读到空）。状态与 other_works/refreshing 存 _links_meta 供详情消费。
-        status = _to_text(data.get("status") or "hit")
-        meta = getattr(self, "_links_meta", None)
-        if meta is None:
-            self._links_meta = {}
-            meta = self._links_meta
-        meta[code] = {
-            "status": status,
-            "other_works": _safe_int(data.get("other_works"), 0),
-            "refreshing": bool(data.get("refreshing")),
-        }
-        links = data.get("links")
-        out = []
-        for g in links or []:
-            if not isinstance(g, dict):
-                continue
-            uri = _to_text(g.get("uri") or "")
-            if not uri:
-                continue
-            # 统一成 hash 字段，下游 _magnet_with_trackers/_magnet_label 可复用
-            m = re.search(r"btih:([0-9a-fA-F]{40}|[0-9a-zA-Z]{32})", uri)
-            item = dict(g)
-            if m:
-                item["hash"] = m.group(1).lower()
-            item["name"] = _to_text(g.get("file_name") or "") or code
-            # FANZA 给 size_bytes（字节）；_format_size_mb/JavDB 约定是 MB → 换算
-            raw = _safe_int(g.get("size_bytes"), 0)
-            item["size"] = (raw / (1024.0 * 1024)) if raw > 0 else 0
-            item["size_bytes"] = raw
-            out.append(item)
-        # 仅稳定态缓存；在途/限流态（queued/pending/budget/queue_full/timeout）留待重查
-        if status in ("hit", "cooldown", "disabled"):
-            self._lru_put(self._magnets_cache, code, (now, out))
-        return out
+        return self._links_from_payload(code, data, now)
 
     def _get_work(self, vid, force=False):
         """GET /v1/ui/c/{id}，300s 缓存；失败返回 {}。"""
@@ -4732,8 +4787,8 @@ class Spider:
 
     # ---------- 详情 ----------
     def detailContent(self, ids):
-        # 盒子端给详情 20s 总预算：作品详情 + 磁力链接串行可能超过客户端超时
-        self._begin_call(20)
+        # 盒子端给详情 26s 总预算：作品详情 + 磁力链接串行可能超过客户端超时
+        self._begin_call(26)
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         self._diag_local.error = ""
@@ -4754,8 +4809,54 @@ class Spider:
                 type(e).__name__, _to_text(e)))[:500]
             return self._home_diagnostic({"list": []}, "详情")
 
+    def _webview_detail_bundle(self, vid):
+        """设备端一次 WebView 同时取 works/{id} 与 /v1/ui/res（work+磁力）。
+        返回 (work, links 或 None)；失败返回 ({}, None)，由调用方回退逐请求。"""
+        try:
+            api = (self.api or API_BASE).rstrip("/")
+            url = api + "/v1/ui/c/" + quote(_to_text(vid), safe="")
+            left = self._call_left()
+            r = self._webview_request(
+                "GET", url, headers=self._api_headers(),
+                timeout=max(8.0, min(20.0, left - 2.0)), follow_res=True)
+            payload = json.loads(_to_text(getattr(r, "text", "") or "") or "{}")
+            first = payload.get("first") or {}
+            work = {}
+            if _safe_int(first.get("status"), 0) == 200:
+                try:
+                    w = json.loads(_to_text(first.get("text") or "") or "{}")
+                    if isinstance(w, dict) and not w.get("error"):
+                        work = w
+                except Exception:
+                    work = {}
+            if not work:
+                return {}, None
+            self._lru_put(self._work_cache, _to_text(vid),
+                          (time.time(), work))
+            second = payload.get("second")
+            links = None
+            if isinstance(second, dict) \
+                    and _safe_int(second.get("status"), 0) == 200:
+                try:
+                    ld = json.loads(_to_text(second.get("text") or "") or "{}")
+                    links = self._links_from_payload(
+                        _to_text(work.get("code") or ""), ld)
+                except Exception:
+                    links = None
+            return work, links
+        except Exception:
+            return {}, None
+
     def _detail_work(self, vid):
         work = self._get_work(vid)
+        prefetched_links = None
+        # 盒子（无 TLS 指纹）走 OkHttp 常被 CF 403：一次 WebView 合并取
+        # 作品+磁力，避免两次串行挑战导致详情超时（国产/欧美只 1 请求故正常）。
+        if not work and jclass is not None and self._call_left() > 6:
+            w2, l2 = self._webview_detail_bundle(vid)
+            if w2:
+                work = w2
+                prefetched_links = l2
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
             # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页
@@ -4822,26 +4923,18 @@ class Spider:
         makers = _enames("maker")
 
         # 磁力（rt=work.res_token，缺则 403 RES_TOKEN_REQUIRED）
-        # 预算不足时不再发这次请求：先返回可点开的详情（预览/在线），
-        # 用户再点一次（缓存已热）即可补齐磁力/115，避免整页转圈超时。
+        # 必须本次取全：不允许「先出预览/在线、返回再进一次」的降级。
         links = []
-        links_skipped = False
         if number:
-            if self._call_left() > 6:
-                links = self._work_links(
-                    number, res_token=_to_text(work.get("res_token") or "")
-                )
-            else:
-                links_skipped = True
-                if not _to_text(getattr(self._diag_local, "error", "")):
-                    self._diag_local.error = "budget_exhausted"
+            links = (prefetched_links if prefetched_links is not None
+                     else self._work_links(
+                         number, res_token=_to_text(work.get("res_token") or "")
+                     ))
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
 
         info_lines = []
-        if links_skipped:
-            info_lines.append("磁力获取超时（本次未取，请返回再进一次）")
         if number:
             info_lines.append("番号: %s" % number)
         if date:
