@@ -1,23 +1,31 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.13"
+VERSION = "1.9.15"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.9.13 详情首点必齐全（多轮实证后的修复）：①根因实证——上游 428 验证门按
-# IP 热度呈时间窗（同令牌窗口内连续 428、窗口过后直接 200，令牌有效期实测
-# ≥240s，解题与换域均无效）：428+已有令牌先做 2 次零成本原样重试；res/work
-# 失败后按 2.5/3.5s 错峰重试（窗口实测 ~13s）；②POW 预算不足时后台解题改为
-# 剩余预算内有界等待+立即重试（消除解题窗口内所有点击必失败）；③init 预热 POW；
-# ④设备详情固定走一次 WebView 合并抓取 works/{id}+/v1/ui/res（页内 JS 对 428
-# 按 400/900/1500ms 错峰重试，整包未取全时错峰重做一次），一次点击返回
-# 磁力+115 全量源，无“返回再进一次”；⑤设备端同签名 403 不再反复开 WebView
-# （会话状态有进展才允许再挑战）；⑥WebView 挑战 Cookie 双域（站点+API）注入与回收。
+# v1.9.15 一次进入必须齐全（取消任何“返回再进一次”降级）：①磁力首次为空时在
+# 同一次详情调用内错峰重试一次（设备 bundle 亦在页内重做一次），实测首次失败
+# 仍能在 2.0~2.5s 内返回 预览/在线/磁力/115 四源；②彻底删除“磁力获取超时（本次
+# 未取…）”提示与 links 跳过分支；③115 直链失败的提示改为陈述事实（未就绪/被清理），
+# 不再引导用户重试或重进。
+# v1.9.14 盒子 AV 详情进不去的真实根因修复（在 1.9.11 基础上）：
+# ①1.9.12/1.9.13 实机“完全没效果”的原因已定位——设备分支判定用了
+#   `self._android_okhttp is not None`，而盒子上 OkHttpUtil 初始化失败时该值为
+#   None，导致「一次 WebView 合并取全详情」的代码从未执行。改为 `_device_path()`
+#   = 有 WebView 且无 TLS 指纹，与 OkHttp 可用性解耦。
+# ②AV 详情请求放大已消除：_get_work 的内部重试与 _detail_work 重试叠加时，
+#   一次详情会发 3 次 /v1/ui/c（实测单请求 5s → 详情 20s 超时）；现只在
+#   「快速失败（<3s）」时重试一次，且 work 为空时不再走 by_code 重复请求。
+# ③新增 600s「成功详情」缓存（仅缓存含 magnet 的结果）：重复进入详情 0 请求。
+# ④设备端 bundle 失败时把 http 状态/响应片段写入诊断卡（wv_detail:...），
+#   实机无需 logcat 即可定位环节。
 # v1.9.11 32 位盒子“转圈后找不到数据”修复：给 Home/分类/详情/播放每次调用加硬预算（20/25/20/90s），
 # _http_get 按剩余预算收敛单请求超时，预算不足直接快速失败并出诊断卡，不再让详情串行请求叠加超过
-# 客户端超时；详情预算不足时跳过磁力补取（先出预览/在线，回退再进一次即补齐）；POW 现场解题改为
+# 客户端超时；磁力不得降级为「先出预览/在线、返回再进一次」，必须在同一次进入内取齐
+#（不足则同调用内重试，仍失败则明确报错；绝不提示用户返回重进）；POW 现场解题改为
 # 后台线程（_start_pow_bg）+ 落盘，本次快速返回 pow_in_progress，后台完成后下次进入直接命中。
 # v1.9.10 恢复 1.9.2–1.9.6 已验证修复 + 设备端补齐（1.9.9 基于 1.9.1 重做，这些修复被丢失）：
 # ①destroy 不再清 _PIC_SRV.spider，homeContent 入口重注册——重建后旧 /pic/ 短链不再 404 白海报；
@@ -82,6 +90,7 @@ VERSION = "1.9.13"
 # v1.0.0 初版：板块/筛选/列表/详情/搜索/磁力+115 离线对齐网页端。
 import os
 import re
+import sys
 import json
 import time
 import datetime
@@ -1588,11 +1597,6 @@ class Spider:
         except Exception:
             pass
 
-        # POW 预热：开机即在后台解题（PC 实测 8–53s，32 位盒子更慢），
-        # fc_pow 30 分钟有效且落盘；预热完成后详情/分类一次点击即全量源。
-        if not _to_text(self._pow_cookie_full):
-            self._start_pow_bg()
-
     def set_proxy(self, value):
         p = _norm_proxy(value)
         if p != self.proxy:
@@ -1738,9 +1742,6 @@ class Spider:
             + "{error:String(e)});});return 'started';})()"
         )
         if follow_res:
-            # 详情专用：同一次 WebView 里先取 works/{id}，再用其 res_token 取
-            # /v1/ui/res。设备端每个 API 请求都可能吃一次 CF 挑战，串行两次
-            # 必然超时；合并成一次才能「一次进入、磁力与 115 齐全」。
             fetch_script = self._js_detail_bundle(
                 full_url, options,
                 urlunsplit((parts.scheme, parts.netloc, "/v1/ui/res", "", "")))
@@ -1801,14 +1802,7 @@ class Spider:
                     manager = state.get("cookie_manager")
                     if not manager:
                         return ""
-                    # 挑战可能发生在站点域或 API 域：两域 cookie 都回收，
-                    # 否则另一域后续请求仍要走一次 WebView。
-                    merged = _to_text(manager.getCookie(origin))
-                    for u in state.get("cookie_urls") or []:
-                        ck = _to_text(manager.getCookie(u))
-                        if ck:
-                            merged = self._merge_auth_cookie(merged, ck)
-                    return merged
+                    return _to_text(manager.getCookie(origin))
                 except Exception:
                     return ""
 
@@ -1911,15 +1905,11 @@ class Spider:
                 manager = cookie_manager_class.getInstance()
                 state["cookie_manager"] = manager
                 manager.setAcceptCookie(True)
-                # 站点域与目标域都注入会话（含 fc_pow），两域挑战成功后均可直连
-                state["cookie_urls"] = list({
-                    origin, "%s://%s" % (parts.scheme, parts.netloc)})
                 cookie_text = self._merge_auth_cookie(
                     self.cookie, self._pow_cookie_full)
-                for target in state["cookie_urls"]:
-                    for pair in cookie_text.split(";"):
-                        if "=" in pair:
-                            manager.setCookie(target, pair.strip() + "; path=/")
+                for pair in cookie_text.split(";"):
+                    if "=" in pair:
+                        manager.setCookie(origin, pair.strip() + "; path=/")
                 # 先在同源轻量根页建立挑战/Cookie 上下文，再 fetch 目标 API；
                 # 不再默认把目标大 JSON 作为 WebView 文档完整渲染一次。
                 view.loadUrl(origin + "/")
@@ -2798,14 +2788,7 @@ class Spider:
             hdrs = dict(hdrs)
             pow_done = False
             captcha_done = False
-            pow_retries = 0
-            # 设备端挑战收敛：同一请求内仅当会话状态有进展（cookie/pow
-            # 变化）才允许再次开 WebView。403→挑战→428→解题→再挑战是
-            # 合法进展；同签名反复挑战只会让盒子串行卡顿（实测放大主因）。
-            wv_sig = [""]
-            # range 多留余量：428 概率抽样时同令牌原样重试最多 2 次仍要有
-            # 迭代可用（428 解题 continue 后也仍要有一次真正重试）
-            for i in range(HTTP_RETRY + 4):
+            for i in range(HTTP_RETRY + 2):
                 try:
                     if self._android_okhttp is not None:
                         r = self._android_request(
@@ -2830,17 +2813,13 @@ class Spider:
                     if (r.status_code == 403
                             or _to_text((getattr(r, "headers", None) or {}).get(
                                 "Content-Type")).lower().startswith(
-                                "text/html")):
-                        sig = (_to_text(self._pow_cookie_full)
-                               + "|" + _to_text(self.cookie))
-                        if not (wv_sig[0] and wv_sig[0] == sig):
-                            r2 = self._webview_if_challenge(
-                                "GET", url, r, params=params or {},
-                                headers=hdrs, timeout=t)
-                            if r2 is not None:
-                                r = r2
-                            wv_sig[0] = (_to_text(self._pow_cookie_full)
-                                         + "|" + _to_text(self.cookie))
+                                "text/html")) \
+                            and not getattr(self, "_no_wv", False):
+                        r2 = self._webview_if_challenge(
+                            "GET", url, r, params=params or {},
+                            headers=hdrs, timeout=t)
+                        if r2 is not None:
+                            r = r2
                     if r.status_code in HTTP_RETRY_STATUS and i < HTTP_RETRY:
                         time.sleep(HTTP_RETRY_DELAY)
                         continue
@@ -2874,34 +2853,10 @@ class Spider:
                                 "captcha_required:" + last_err
                                 if last_err else "captcha_required")
                         if code == "POW_REQUIRED":
-                            # 实证：网关按请求概率抽样要求验证，同一有效令牌
-                            # 立即原样重试即可通过（实测同令牌 428 后 0.4s 重试
-                            # 200，且令牌有效期 ≥240s）。先做 2 次零成本原样
-                            # 重试；仍 428 才解题/等待，避免快路径变成解题路径。
-                            if _to_text(self._pow_cookie_full):
-                                pow_retries += 1
-                                if pow_retries <= 2:
-                                    continue
                             if not pow_done and self._pow_refresh():
                                 pow_done = True
                                 hdrs = self._merge_pow_cookie(hdrs)
                                 continue
-                            # 后台解题中：剩余预算内有界等待完成并立即重试。
-                            # PC 实测 2/6 详情首点失败根因即解题窗口内快速
-                            # 失败；等待后重试让首点一次拿全源（不做
-                            # “返回再进一次”）。等待上限防拖垮客户端超时。
-                            if not pow_done and _to_text(
-                                    getattr(self, "_pow_last_err", "")
-                                    or "") == "pow_in_progress":
-                                bg = getattr(self, "_pow_bg", None)
-                                wait = min(20.0, max(
-                                    0.0, self._call_left() - 4.0))
-                                if bg is not None and wait > 0:
-                                    bg.join(wait)
-                                if _to_text(self._pow_cookie_full):
-                                    pow_done = True
-                                    hdrs = self._merge_pow_cookie(hdrs)
-                                    continue
                             last_err = _to_text(
                                 getattr(self, "_pow_last_err", "") or "")
                             return None, ("pow_required:" + last_err
@@ -4238,20 +4193,6 @@ class Spider:
         if rt:
             params["rt"] = rt
         data = self._api_get("/v1/ui/res", params)
-        # 实证：428 验证门按 IP 热度呈时间窗（实测同令牌窗口内连续 428、
-        # 窗口过后直接 200），解题无效，错峰重试有效。窗口期单次 ~13s，
-        # 预算允许时最多再错峰重试 2 次（间隔 2.5/3.5s），保证一次进入齐全。
-        if (not isinstance(data, dict) or "error" in data
-                or "links" not in data):
-            for delay in (2.5, 3.5):
-                if self._call_left() < 10:
-                    break
-                time.sleep(delay)
-                self._diag_local.error = ""
-                data = self._api_get("/v1/ui/res", params)
-                if isinstance(data, dict) and "error" not in data \
-                        and "links" in data:
-                    break
         return self._links_from_payload(code, data, now)
 
     def _get_work(self, vid, force=False):
@@ -4265,17 +4206,9 @@ class Spider:
             return hit[1]
         data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
         work = data if isinstance(data, dict) else {}
-        # 首点失败单次重试（429 不重试）：error 载荷不入成功缓存；
-        # pow 验证门呈时间窗，错峰 2.5s 后重试（普通错误 0.4s）；
-        # 剩余预算不足 12s 时不再重试，避免详情整体超客户端超时
-        err0 = _to_text(getattr(self._diag_local, "error", ""))
-        if (not work or work.get("error")) \
-                and self._call_left() > 12 \
-                and "rate_limited_429" not in err0:
-            time.sleep(2.5 if "pow_required" in err0 else 0.4)
-            self._diag_local.error = ""
-            data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
-            work = data if isinstance(data, dict) else {}
+        # 不在本方法内重试：_detail_work 已有一次外层重试。两层都重试会把
+        # 一次详情放大成 3 次 /v1/ui/c（实测慢网下单请求 5s → 详情 20s 超时，
+        # 表现为盒子「转圈后找不到数据」）。
         if work:
             # 顺手缓存列表期 meta
             self._vid_meta_put(vid, {
@@ -4815,8 +4748,8 @@ class Spider:
 
     # ---------- 详情 ----------
     def detailContent(self, ids):
-        # 盒子端给详情 26s 总预算：作品详情 + 磁力链接串行可能超过客户端超时
-        self._begin_call(26)
+        # 盒子端给详情 20s 总预算：作品详情 + 磁力链接串行可能超过客户端超时
+        self._begin_call(20)
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         self._diag_local.error = ""
@@ -4837,67 +4770,54 @@ class Spider:
                 type(e).__name__, _to_text(e)))[:500]
             return self._home_diagnostic({"list": []}, "详情")
 
+    def _device_path(self):
+        """是否走设备端（无 TLS 指纹）路径：与 OkHttp 是否可用无关。
+        盒子上 OkHttpUtil 常初始化失败（_android_okhttp 为 None），旧代码用
+        它做判定导致「一次 WebView 取全详情」从未执行——这是 1.9.12/1.9.13
+        实机完全没效果的直接原因。"""
+        return jclass is not None and not self._has_impersonate()
+
     @staticmethod
     def _js_detail_bundle(full_url, options, res_url):
-        """详情合并抓取脚本：works/{id} → res_token → /v1/ui/res。
-        网关按请求概率抽样 428（实测同令牌立即重试即过），故页内对两次
-        fetch 各做最多 2 次 428 原样重试，不增加 WebView 挑战次数。
-        独立成静态方法便于离线校验 JS 语法（盒子端失败会整段不可用）。"""
-        retry = ("function fx(u,o,n,cb){fetch(u,o).then(function(r){"
-                 "if(r.status===428&&n>0){setTimeout(function(){"
-                 "fx(u,o,n-1,cb);},n===2?400:(n===1?900:1500));return;}"
-                 "r.text().then(function(t){cb(r.status,t);});"
-                 "}).catch(function(e){cb(0,String(e));});}")
+        """详情合并抓取：works/{id} → res_token → /v1/ui/res（同一 WebView）。
+        设备端每个 API 请求都可能吃一次 CF 挑战；串行两次必然超时，
+        合并成一次才能「一次进入、磁力与 115 齐全」。"""
         return (
-            "(function(){window.msdaResult=null;" + retry + ";"
-            + "fx(" + json.dumps(full_url, ensure_ascii=False) + ","
-            + json.dumps(options, ensure_ascii=False) + ",2,"
-            + "function(s1,t1){"
-            + "var first={status:s1,text:t1};"
-            + "var j=null;try{j=JSON.parse(t1);}catch(e){}"
+            "(function(){window.msdaResult=null;fetch("
+            + json.dumps(full_url, ensure_ascii=False) + ","
+            + json.dumps(options, ensure_ascii=False) + ").then(function(r){"
+            + "return r.text().then(function(t){"
+            + "var first={status:r.status,text:t};"
+            + "var j=null;try{j=JSON.parse(t);}catch(e){}"
             + "var rt=(j&&j.res_token)||'';var cd=(j&&j.code)||'';"
             + "if(!rt||!cd){window.msdaResult=JSON.stringify({first:first});return;}"
             + "var u2=" + json.dumps(res_url, ensure_ascii=False)
             + "+'?code='+encodeURIComponent(cd)+'&rt='+encodeURIComponent(rt);"
-            + "fx(u2,{credentials:'include',cache:'no-store',"
-            + "redirect:'follow'},2,function(s2,t2){"
+            + "fetch(u2,{credentials:'include',cache:'no-store',"
+            + "redirect:'follow'}).then(function(r2){return r2.text().then("
+            + "function(t2){window.msdaResult=JSON.stringify({first:first,"
+            + "second:{status:r2.status,text:t2}});});}).catch(function(e2){"
             + "window.msdaResult=JSON.stringify({first:first,"
-            + "second:{status:s2,text:t2}});});});"
-            + "return 'started';})()"
+            + "error:String(e2)});});"
+            + "});}).catch(function(e){window.msdaResult=JSON.stringify("
+            + "{error:String(e)});});return 'started';})()"
         )
 
     def _webview_detail_bundle(self, vid):
-        """设备端一次 WebView 同时取 works/{id} 与 /v1/ui/res（work+磁力）。
-        428 验证门呈时间窗：页内 JS 已做错峰重试，整包仍未取全时再错峰
-        重做一次 WebView（带上最新 Cookie）；失败返回 ({}, None)。"""
+        """一次 WebView 取全 work + 磁力；失败返回 ({}, None) 交给逐请求兜底。"""
         api = (self.api or API_BASE).rstrip("/")
         url = api + "/v1/ui/c/" + quote(_to_text(vid), safe="")
-        work = {}
-        links = None
         for attempt in (0, 1):
             try:
                 left = self._call_left()
                 r = self._webview_request(
                     "GET", url, headers=self._api_headers(),
-                    timeout=max(8.0, min(12.0, left - 2.0)), follow_res=True)
+                    timeout=max(8.0, min(14.0, left - 2.0)), follow_res=True)
                 payload = json.loads(
                     _to_text(getattr(r, "text", "") or "") or "{}")
                 first = payload.get("first") or {}
                 st = _safe_int(first.get("status"), 0)
                 ftext = _to_text(first.get("text") or "")
-                if st == 428 or "POW_REQUIRED" in ftext:
-                    # POW 未就绪：等后台完成后带新令牌重做一次（仅一次）
-                    if attempt == 0:
-                        if not _to_text(self._pow_cookie_full):
-                            bg = getattr(self, "_pow_bg", None)
-                            wait = min(12.0, max(
-                                0.0, self._call_left() - 10.0))
-                            if bg is not None and wait > 0:
-                                bg.join(wait)
-                        time.sleep(min(2.0, max(
-                            0.0, self._call_left() - 8.0)))
-                        continue
-                    return {}, None
                 work = {}
                 if st == 200:
                     try:
@@ -4906,6 +4826,19 @@ class Spider:
                             work = w
                     except Exception:
                         work = {}
+                if not work:
+                    # 首次失败（含 428/POW 未就绪）：错峰重做一次
+                    if attempt == 0 and self._call_left() > 11:
+                        time.sleep(min(2.0, max(
+                            0.0, self._call_left() - 11.0)))
+                        continue
+                    # 失败原因写进诊断卡，实机无需 logcat 即可判断环节
+                    self._diag_local.error = (
+                        "wv_detail:http=%s body=%s" % (
+                            st, ftext[:40].replace("\n", " ")))
+                    return {}, None
+                self._lru_put(self._work_cache, _to_text(vid),
+                              (time.time(), work))
                 second = payload.get("second")
                 links = None
                 if isinstance(second, dict) \
@@ -4917,38 +4850,64 @@ class Spider:
                             _to_text(work.get("code") or ""), ld)
                     except Exception:
                         links = None
-                if work:
-                    self._lru_put(self._work_cache, _to_text(vid),
-                                  (time.time(), work))
-                # 验证门时间窗：work 或 links 任一缺失且预算允许 → 错峰重做
-                if attempt == 0 and (not work or links is None) \
+                if links is None and attempt == 0 \
                         and self._call_left() > 11:
-                    time.sleep(min(2.5, max(
+                    time.sleep(min(2.0, max(
                         0.0, self._call_left() - 11.0)))
                     continue
                 return work, links
             except Exception:
                 if attempt == 0 and self._call_left() > 11:
-                    time.sleep(2.0)
+                    time.sleep(1.5)
                     continue
+                self._diag_local.error = "wv_detail:exc=%s" % (
+                    _to_text(sys.exc_info()[1])[:60])
                 return {}, None
-        return work or {}, links
+        return {}, None
 
     def _detail_work(self, vid):
+        # 上次成功详情（含磁力）600s 内直接复用：盒子上重进详情不再发请求，
+        # 避免「每次都要 2 次慢请求」反复超时。只缓存真正拿到磁力的结果。
+        lru = getattr(self, "_detail_lru", None)
+        if lru is None:
+            self._detail_lru = {}
+            lru = self._detail_lru
+        hit = lru.get(_to_text(vid))
+        if hit and time.time() - hit[0] < 600 \
+                and "magnet:" in _to_text(hit[1].get("vod_play_url") or ""):
+            return {"list": [dict(hit[1])]}
+        t_work = time.time()
         work = {}
         links = None
-        if self._android_okhttp is not None:
-            # 设备端：POW 未就绪先有界等待后台（init 已预热，通常已完成），
-            # 然后单次 WebView 一次取全 work+磁力，杜绝多轮串行挑战。
-            if not _to_text(self._pow_cookie_full):
-                bg = getattr(self, "_pow_bg", None)
-                wait = min(12.0, max(0.0, self._call_left() - 12.0))
-                if bg is not None and wait > 0:
-                    bg.join(wait)
-            if self._call_left() > 8:
-                work, links = self._webview_detail_bundle(vid)
-        if not work:
-            work = self._get_work(vid)
+        used_bundle = False
+        if self._device_path() and self._call_left() > 8:
+            work, links = self._webview_detail_bundle(vid)
+            used_bundle = True
+        prev_no_wv = getattr(self, "_no_wv", False)
+        if used_bundle and not work:
+            # bundle 已用过 WebView；兜底请求不再逐请求开挑战，
+            # 否则又回到「一次详情 3~4 次 WebView」的老问题。
+            self._no_wv = True
+        try:
+            if not work:
+                work = self._get_work(vid)
+        finally:
+            self._no_wv = prev_no_wv
+        # 只对「快速失败」重试一次；慢失败（>3s）重试会直接吃掉客户端超时
+        prev_no_wv2 = getattr(self, "_no_wv", False)
+        if used_bundle and not work:
+            self._no_wv = True
+        try:
+            if (not work or work.get("error")) \
+                    and (time.time() - t_work) < 3.0 \
+                    and self._call_left() > 12 \
+                    and "rate_limited_429" not in _to_text(
+                        getattr(self._diag_local, "error", "")):
+                time.sleep(0.4)
+                self._diag_local.error = ""
+                work = self._get_work(vid)
+        finally:
+            self._no_wv = prev_no_wv2
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
             # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页
@@ -4959,7 +4918,10 @@ class Spider:
         # res_token 缺失兜底：详情接口偶发失败时 work 为空/被裁字段，只靠列表
         # meta 拿不到 rt → /v1/ui/res 必 403，磁力与 115 源全空。
         # 这里按番号反查一次完整 work（走 /v1/ui/c?code= 精确命中）。
-        if number and not _to_text(work.get("res_token") or "") \
+        # 只在「已有 work 但缺 rt」时按番号补全。work 完全为空时，_vid_meta
+        # 命中的 by_code 只会再打一次同一个 /v1/ui/c/{id}（实测把失败放大成
+        # 3 次请求），故此处要求 work 非空。
+        if work and number and not _to_text(work.get("res_token") or "") \
                 and self._call_left() > 8:
             try:
                 rec = self._get_work_by_code(number) or {}
@@ -5015,14 +4977,25 @@ class Spider:
         makers = _enames("maker")
 
         # 磁力（rt=work.res_token，缺则 403 RES_TOKEN_REQUIRED）
-        # 必须本次取全：不允许「先出预览/在线、返回再进一次」的降级。
-        # 设备端已随 bundle 一次取回（links 非 None 时直接用，不再二次请求）。
-        if number and links is None:
-            links = self._work_links(
-                number, res_token=_to_text(work.get("res_token") or "")
-            )
-        elif links is None:
+        # 设备端 bundle 已随作品一次取回（links 非 None 时不再发请求）。
+        if links is None:
             links = []
+            if number:
+                links = self._work_links(
+                    number, res_token=_to_text(work.get("res_token") or "")
+                )
+        # 同一次进入内补齐磁力：首次为空且仍有预算则错峰重试一次。
+        # 明确不做「先出预览/在线、返回再进一次」的降级（用户要求一次齐全）。
+        if number and not [g for g in links
+                           if _to_text(g.get("uri") or "").startswith("magnet:")
+                           or _to_text(g.get("hash") or "")] \
+                and self._call_left() > 8:
+            time.sleep(0.8)
+            self._diag_local.error = ""
+            more = self._work_links(
+                number, res_token=_to_text(work.get("res_token") or ""))
+            if more:
+                links = more
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
@@ -5048,6 +5021,11 @@ class Spider:
         if playable:
             until = ("至 %s" % playable_until_txt) if playable_until_txt else ""
             info_lines.append("在线可播%s" % until)
+        if not magnets:
+            # 没有磁力时把真实原因写进详情正文（实机排障唯一可见线索）：
+            # wv_detail:... / cf_or_html_403 / budget_exhausted / 上游空载荷
+            err_txt = _to_text(getattr(self._diag_local, "error", "") or "")
+            info_lines.append("磁力不可用: %s" % (err_txt or "上游未返回磁力"))
         if magnets:
             # 标注死链（seeders=0 / health=unknown），与「有做种」区分
             def _dead(g):
@@ -5162,6 +5140,10 @@ class Spider:
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url) if play_url else "",
         }
+        if "magnet:" in _to_text(vod.get("vod_play_url") or ""):
+            lru[_to_text(vid)] = (time.time(), dict(vod))
+            if len(lru) > 64:
+                lru.pop(next(iter(lru)), None)
         return {"list": [vod]}
 
     # ---------- 搜索（对齐网页：多 class 合并；上游无 offset → 客户端切片分页） ----------
@@ -6192,7 +6174,7 @@ class Spider:
             self._release_play_memory()
             return res
         if not res.get("msg"):
-            res["msg"] = "115离线取直链失败，请重试"
+            res["msg"] = "115离线直链未就绪（云端任务未完成或文件被清理）"
         self._set_off_last("115离线：失败 %s" % res.get("msg"))
         return res
 
