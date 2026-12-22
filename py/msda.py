@@ -1,11 +1,20 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.9"
+VERSION = "1.9.10"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.10 恢复 1.9.2–1.9.6 已验证修复 + 设备端补齐（1.9.9 基于 1.9.1 重做，这些修复被丢失）：
+# ①destroy 不再清 _PIC_SRV.spider，homeContent 入口重注册——重建后旧 /pic/ 短链不再 404 白海报；
+# ②域名探测超时 8s→4s + 进程内 120s 复用，destroy→重建不再重复吃探测超时；
+# ③首页推荐 120s 成功缓存 + last-good 600s + 模块级跨实例回放，429 时不再兜底 q、不重试；
+# ④分类/作品详情/磁力专区详情首点失败单次重试（429 不重试），mb: 详情成功缓存 120s（有源才缓存）；
+# ⑤_api_get/_site_get/_site_get_raw 429 不再切备用域名（IP 级限流换域无效，只会放大请求）；
+# ⑥详情缺 res_token 时按番号反查补全：详情接口偶发失败不再出现「只有预览/在线、磁力与115全空」；
+# ⑦fc_pow 按服务端 Max-Age 落盘 + 进程内复用：新人等需 POW 的入口首次解题实测 11–53s，半小时内免重解；
+# ⑧CAPTCHA 拼图解码加 Android BitmapFactory 兜底：OK/Chaquopy 无 Pillow 时 428 仍可自动通过（实测 cap/b ok）。
 # v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
 # v1.9.8 CAPTCHA 拼图自动通过（428 CAPTCHA_REQUIRED，诊断卡曾误报 pow_required）：①_http_get 428 识别 CAPTCHA_REQUIRED 走 _captcha_refresh——GET /v1/ui/cap/a → PIL 按 tile alpha 不透明区做边缘不连续打分求缺口 x（实测 tile_x 不是答案）→ POST /v1/ui/cap/b {id,x,y:tile_y,duration_ms:2500} → fc_hpass 并会话 Cookie 后重试；②失败诊断串 captcha_required:*（cap_a_*/solve_*/cap_b_*）；③POW 分支保留，同请求先 captcha 后 pow 各解一次；④登录 428 也先过拼图再重登；失败原因写 _auth_last_err，401 出 login_required:ACCOUNT_BLOCKED 等，403 封号单独标 account_blocked（封号冷却 600s）。
 # v1.9.7 POW 主页修复（pow_required）：①恢复 alg=v2 memory-hard 解题 _pow_solve_v2（对齐 pow.worker），tick/b payload 补 alg/spec——1.9.1 纯 SHA256 对 v2 必 400；②解题带 exp 截止 + 失败重取挑战一次——挑战 TTL 120s，bits=12 实测解题可 ~120s，解完即过期 tick/b 400；③失败写 _pow_last_err，_http_get 428 返回附带分步标记。
@@ -189,6 +198,9 @@ OFF_PENDING_FILE = os.path.join(os.path.expanduser("~"), "javbus_off_pending.jso
 PIC_DISK_DIR = os.path.join(os.path.expanduser("~"), ".javdbui_pic_cache")
 # CF 会话（cf_clearance + 挑战 UA）跨重启落盘：进程重启后免冷启动 WebView 挑战
 WV_SESSION_FILE = os.path.join(os.path.expanduser("~"), ".msda_wv_session")
+# POW 会话（fc_pow）跨重启落盘：单次解题实测 5–50s，32 位盒子更慢；
+# tick/b 下发 Max-Age=1800，落盘后 30 分钟内免重复解题。
+POW_SESSION_FILE = os.path.join(os.path.expanduser("~"), ".msda_pow")
 
 
 def _trace_write(text):
@@ -1102,6 +1114,15 @@ _PIC_SRV_LOCK = threading.Lock()
 # 首启失败不再永久钉死：慢盒子上 3s 探活可能超时，冷却 60s 后允许再试
 #（原先 tried=True 直到进程重启，海报短链一直空、只能重启 OK 才出图）。
 _PIC_SRV_RETRY = 60.0
+# 域名探测结果进程内共享 120s：destroy→重建新实例免再吃 2×探测超时
+_MOD_PROBE = {"ts": 0.0, "api_idx": 0, "host_idx": 0,
+              "api_done": False, "host_done": False}
+_MOD_PROBE_LOCK = threading.Lock()
+_MOD_PROBE_TTL = 120.0
+# 首页推荐 last-good：跨实例回放，destroy 重建后 600s 内首页不裸奔
+_MOD_HOME_VIDEO = {"ts": 0.0, "list": None}
+# POW 令牌：跨实例/跨重启复用，避免每个新实例重新解题
+_MOD_POW = {"cookie": "", "exp": 0.0}
 # 显式 ext.proxy 永远优先；未配置时才在实际失败图片上探测常见本机代理端口。
 _PIC_AUTO_PROXY_PORTS = (7897, 7890, 10809, 10808, 1080)
 _PIC_AUTO_PROXY = {"active": "", "retry_after": 0.0}
@@ -1347,6 +1368,7 @@ class Spider:
         self._webview_lock = threading.Lock()
         self._webview_ua = ""
         self._load_wv_session()
+        self._load_pow_session()
 
         # 115 离线
         self.cookie_115 = DEFAULT_COOKIE_115
@@ -1381,6 +1403,9 @@ class Spider:
         self._cat_cache = {}      # 分类页 -> (ts, result)；TTL 120s，翻回/返回复用
         self._star_filter_cache = (0.0, [])   # 女优下拉首屏 → TTL 300s
         self._newface_cache = (0.0, [])       # 新人目录全量 → TTL 300s
+        self._home_video_cache = (0.0, [])    # 首页推荐成功缓存 120s
+        self._home_video_last_good = (0.0, [])  # 首页推荐 last-good 600s
+        self._mb_detail_cache = {}            # mb: 详情成功缓存 120s
         self._search_cache = {}   # "kw|class|page" -> (ts, list, total)
         # 共享 dict 缓存的读改写锁：封面服务 ThreadingHTTPServer 与主请求并发
         # 触达 _pic_cache/_cat_cache 等，裸 pop+reinsert 竞态可致丢更新或
@@ -2158,6 +2183,19 @@ class Spider:
                         continue
                     self._pow_cookie_full = "fc_pow=" + token
                     self._pow_last_err = ""
+                    # 按服务端 Max-Age 落盘（实测 1800s）：本次解题 5–50s，
+                    # 盒子重建实例/重启后不再重复解题
+                    ttl = 1500
+                    try:
+                        sc = _to_text(
+                            (getattr(r2, "headers", None) or {}).get(
+                                "Set-Cookie") or "")
+                        m = re.search(r"Max-Age=(\d+)", sc, re.I)
+                        if m:
+                            ttl = int(m.group(1))
+                    except Exception:
+                        pass
+                    self._save_pow_session(self._pow_cookie_full, ttl)
                     return True
                 self._pow_last_err = last_err or "unknown"
                 return False
@@ -2193,6 +2231,66 @@ class Spider:
             return b""
 
     @staticmethod
+    def _captcha_luma(master_bytes, tile_bytes):
+        """解码拼图两图 → (W,H,master_lum,tw,th,tile_lum,tile_alpha)。
+        PIL 优先；OK/Chaquopy 常无 Pillow，用 Android Bitmap 兜底，
+        否则 428 CAPTCHA_REQUIRED 在盒子上永远解不开。"""
+        try:
+            from PIL import Image
+            import io as _io
+            master = Image.open(_io.BytesIO(master_bytes)).convert("RGB")
+            tile = Image.open(_io.BytesIO(tile_bytes)).convert("RGBA")
+            W, H = master.size
+            tw, th = tile.size
+            if W <= 0 or H <= 0 or tw <= 0 or th <= 0:
+                return None
+            mp = master.load()
+            tp = tile.load()
+            ml = [0.0] * (W * H)
+            for y in range(H):
+                row = y * W
+                for x in range(W):
+                    p = mp[x, y]
+                    ml[row + x] = (p[0] + p[1] + p[2]) / 3.0
+            tl = [0.0] * (tw * th)
+            ta = [0] * (tw * th)
+            for y in range(th):
+                row = y * tw
+                for x in range(tw):
+                    p = tp[x, y]
+                    tl[row + x] = (p[0] + p[1] + p[2]) / 3.0
+                    ta[row + x] = p[3]
+            return W, H, ml, tw, th, tl, ta
+        except Exception:
+            pass
+        try:
+            from android.graphics import BitmapFactory
+            mb = BitmapFactory.decodeByteArray(
+                master_bytes, 0, len(master_bytes))
+            tb = BitmapFactory.decodeByteArray(
+                tile_bytes, 0, len(tile_bytes))
+            if mb is None or tb is None:
+                return None
+            W = int(mb.getWidth())
+            H = int(mb.getHeight())
+            tw = int(tb.getWidth())
+            th = int(tb.getHeight())
+            if W <= 0 or H <= 0 or tw <= 0 or th <= 0:
+                return None
+            mpx = [0] * (W * H)
+            tpx = [0] * (tw * th)
+            mb.getPixels(mpx, 0, W, 0, 0, W, H)
+            tb.getPixels(tpx, 0, tw, 0, 0, tw, th)
+            ml = [(((v >> 16) & 255) + ((v >> 8) & 255)
+                   + (v & 255)) / 3.0 for v in mpx]
+            tl = [(((v >> 16) & 255) + ((v >> 8) & 255)
+                   + (v & 255)) / 3.0 for v in tpx]
+            ta = [((v >> 24) & 255) for v in tpx]
+            return W, H, ml, tw, th, tl, ta
+        except Exception:
+            return None
+
+    @staticmethod
     def _captcha_solve_x(master_bytes, tile_bytes, tile_y):
         """拼图缺口左缘 x：tile alpha 不透明区在 master 上的边缘不连续打分。
 
@@ -2201,33 +2299,22 @@ class Spider:
         if not master_bytes or not tile_bytes:
             return None
         try:
-            from PIL import Image
-            import io as _io
+            data = Spider._captcha_luma(master_bytes, tile_bytes)
         except Exception:
             return None
+        if not data:
+            return None
         try:
-            master = Image.open(_io.BytesIO(master_bytes)).convert("RGB")
-            tile = Image.open(_io.BytesIO(tile_bytes)).convert("RGBA")
-            W, H = master.size
-            mp = master.load()
-            tp = tile.load()
-            tw, th = tile.size
-            opaque = []
-            for y in range(th):
-                for x in range(tw):
-                    if tp[x, y][3] > 128:
-                        opaque.append((x, y))
+            W, H, ml, tw, th, tl, ta = data
+            opaque = [(x, y) for y in range(th) for x in range(tw)
+                      if ta[y * tw + x] > 128]
             if not opaque:
                 opaque = [(x, y) for y in range(0, th, 2)
                           for x in range(0, tw, 2)]
             if not opaque:
                 return None
             ty = int(tile_y or 0)
-
-            def _lum(px):
-                return (px[0] + px[1] + px[2]) / 3.0
-
-            t_mean = sum(_lum(tp[x, y]) for x, y in opaque) / len(opaque)
+            t_mean = sum(tl[y * tw + x] for x, y in opaque) / len(opaque)
             oset = set(opaque)
             best = None
             for x0 in range(0, max(1, W - tw + 1)):
@@ -2236,14 +2323,14 @@ class Spider:
                 for x, y in opaque:
                     mx, my = x0 + x, ty + y
                     if 0 <= mx < W and 0 <= my < H:
-                        inner.append(_lum(mp[mx, my]))
+                        inner.append(ml[my * W + mx])
                     for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                         nx, ny = x + dx, y + dy
                         if (nx, ny) in oset:
                             continue
                         ox, oy = x0 + nx, ty + ny
                         if 0 <= ox < W and 0 <= oy < H:
-                            outer.append(_lum(mp[ox, oy]))
+                            outer.append(ml[oy * W + ox])
                 if not inner or not outer:
                     continue
                 m = sum(inner) / len(inner)
@@ -2424,6 +2511,46 @@ class Spider:
                 json.dump({"cookie": cookie, "ua": ua,
                            "ts": int(time.time())}, f, ensure_ascii=False)
             os.replace(tmp, WV_SESSION_FILE)
+        except Exception:
+            pass
+
+    def _load_pow_session(self):
+        """跨实例/跨重启恢复 fc_pow：单次解题实测 5–50s，盒子更慢。"""
+        now = time.time()
+        with _MOD_PROBE_LOCK:
+            cookie = _to_text(_MOD_POW.get("cookie") or "")
+            exp = float(_MOD_POW.get("exp") or 0)
+        if cookie and exp > now + 5:
+            self._pow_cookie_full = cookie
+            return
+        try:
+            with open(POW_SESSION_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            cookie = _to_text((data or {}).get("cookie") or "")
+            exp = float((data or {}).get("exp") or 0)
+            if cookie and exp > now + 5:
+                self._pow_cookie_full = cookie
+                with _MOD_PROBE_LOCK:
+                    _MOD_POW["cookie"] = cookie
+                    _MOD_POW["exp"] = exp
+        except Exception:
+            pass
+
+    def _save_pow_session(self, cookie, ttl=1500):
+        """落盘 fc_pow（带服务端 Max-Age）：30 分钟内免重复解题。"""
+        cookie = _to_text(cookie or "")
+        if not cookie:
+            return
+        exp = time.time() + max(60, _safe_int(ttl, 1500))
+        with _MOD_PROBE_LOCK:
+            _MOD_POW["cookie"] = cookie
+            _MOD_POW["exp"] = exp
+        try:
+            tmp = POW_SESSION_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"cookie": cookie, "exp": exp}, f,
+                          ensure_ascii=False)
+            os.replace(tmp, POW_SESSION_FILE)
         except Exception:
             pass
 
@@ -2768,16 +2895,17 @@ class Spider:
         return out
 
     def _base_alive(self, base):
-        """域名连通性探测：拿到任意 <500 的 HTTP 响应即视为可连。"""
+        """域名连通性探测：拿到任意 <500 的 HTTP 响应即视为可连。
+        超时 4s：黑洞代理 8s/次 × 2 域名会吃穿客户端首点预算。"""
         if self._android_okhttp is None and self.s is None:
             return False
         try:
             if self._android_okhttp is not None:
                 r = self._android_request(
-                    "GET", base + "/", timeout=min(8, self.timeout),
+                    "GET", base + "/", timeout=min(4, self.timeout),
                     allow_webview=False)
             else:
-                r = self.s.get(base + "/", timeout=min(8, self.timeout),
+                r = self.s.get(base + "/", timeout=min(4, self.timeout),
                                verify=self.verify, allow_redirects=True)
             # 探测只判断连通性：403/HTML 同样证明域名存活，无需执行挑战。
             code = _safe_int(getattr(r, "status_code", 0), 0)
@@ -2786,27 +2914,53 @@ class Spider:
             return False
 
     def _api_base(self):
-        """数据 API 域名：首次使用探测，优先当前可连的那个。"""
+        """数据 API 域名：首次使用探测；进程内 120s 复用探测结果。"""
         if not self._api_locked and not self._api_probed:
             self._api_probed = True
-            for i in range(len(self.apis)):
-                j = (self._api_idx + i) % len(self.apis)
-                if self._base_alive(self.apis[j]):
-                    self._api_idx = j
-                    self.api = self.apis[j]
-                    break
+            now = time.time()
+            with _MOD_PROBE_LOCK:
+                if (_MOD_PROBE.get("api_done")
+                        and now - float(_MOD_PROBE.get("ts") or 0)
+                        < _MOD_PROBE_TTL):
+                    idx = int(_MOD_PROBE.get("api_idx") or 0)
+                    if 0 <= idx < len(self.apis):
+                        self._api_idx = idx
+                        self.api = self.apis[idx]
+                    return self.api
+                for i in range(len(self.apis)):
+                    j = (self._api_idx + i) % len(self.apis)
+                    if self._base_alive(self.apis[j]):
+                        self._api_idx = j
+                        self.api = self.apis[j]
+                        _MOD_PROBE["api_idx"] = j
+                        _MOD_PROBE["api_done"] = True
+                        _MOD_PROBE["ts"] = now
+                        break
         return self.api
 
     def _host_base(self):
-        """站点前端域名：首次使用探测，优先当前可连的那个。"""
+        """站点前端域名：首次使用探测；进程内 120s 复用探测结果。"""
         if not self._host_locked and not self._host_probed:
             self._host_probed = True
-            for i in range(len(self.hosts)):
-                j = (self._host_idx + i) % len(self.hosts)
-                if self._base_alive(self.hosts[j]):
-                    self._host_idx = j
-                    self.host = self.hosts[j]
-                    break
+            now = time.time()
+            with _MOD_PROBE_LOCK:
+                if (_MOD_PROBE.get("host_done")
+                        and now - float(_MOD_PROBE.get("ts") or 0)
+                        < _MOD_PROBE_TTL):
+                    idx = int(_MOD_PROBE.get("host_idx") or 0)
+                    if 0 <= idx < len(self.hosts):
+                        self._host_idx = idx
+                        self.host = self.hosts[idx]
+                    return self.host
+                for i in range(len(self.hosts)):
+                    j = (self._host_idx + i) % len(self.hosts)
+                    if self._base_alive(self.hosts[j]):
+                        self._host_idx = j
+                        self.host = self.hosts[j]
+                        _MOD_PROBE["host_idx"] = j
+                        _MOD_PROBE["host_done"] = True
+                        _MOD_PROBE["ts"] = now
+                        break
         return self.host
 
     def _base_failover(self, kind):
@@ -2839,6 +2993,10 @@ class Spider:
         data = self._http_get(self._api_base() + path, params=params,
                               timeout=timeout)
         if not data:
+            # 429 为 IP 级限流：换域名不会改变客户端 IP，不再叠加请求
+            if "rate_limited_429" in _to_text(
+                    getattr(self._diag_local, "error", "")):
+                return {}
             alt = self._base_failover("api")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2863,6 +3021,9 @@ class Spider:
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout)
         if not data:
+            if "rate_limited_429" in _to_text(
+                    getattr(self._diag_local, "error", "")):
+                return {}
             alt = self._base_failover("host")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -2875,6 +3036,9 @@ class Spider:
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout, as_json=False)
         if not data:
+            if "rate_limited_429" in _to_text(
+                    getattr(self._diag_local, "error", "")):
+                return {}
             alt = self._base_failover("host")
             if alt:
                 data = self._http_get(alt + path, params=params,
@@ -3130,6 +3294,12 @@ class Spider:
         return vals
 
     def homeContent(self, filter=None):
+        # 每次进首页重新注册取图实例：destroy 不再清空旧实例，
+        # 旧 127.0.0.1 海报短链在重建后仍可出图（对齐每次刷新重注册）。
+        try:
+            _PIC_SRV["spider"] = self
+        except Exception:
+            pass
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）：
         # 失败回最小 class/filters，保证首页板块标签仍可渲染。
         try:
@@ -3196,12 +3366,31 @@ class Spider:
         # 首页推荐：AV 板块最新新作；异常不得穿 Chaquopy/Java 边界
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         self._diag_local.error = ""
-        try:
+        # 成功缓存 120s：返回首页/连点不再打上游（冷启动还含域名探测）
+        now = time.time()
+        with self._cache_lock:
+            hit = self._home_video_cache
+        if hit and now - hit[0] < 120:
+            return self._home_diagnostic({"list": list(hit[1])}, "首页推荐")
+        # 模块级 120s：destroy→重建新实例免裸奔 API（实例缓存随 destroy 丢失）
+        with _MOD_PROBE_LOCK:
+            mod_list = list(_MOD_HOME_VIDEO["list"]) if (
+                _MOD_HOME_VIDEO.get("list")
+                and now - float(_MOD_HOME_VIDEO.get("ts") or 0) < 120
+            ) else None
+        if mod_list:
+            return self._home_diagnostic({"list": mod_list}, "首页推荐")
+
+        def _fetch():
             data = self._api_get("/v1/ui/s/n",
                                  {"class": "av", "limit": 50, "page": 1})
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
             if not lst:
+                # 429 限流时兜底 q 也必然失败：不再叠加第二次请求
+                if "rate_limited_429" in _to_text(
+                        getattr(self._diag_local, "error", "")):
+                    return []
                 # 空 q 直接 400（"q must be at least 2 characters (or use
                 # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
                 data = self._api_get("/v1/ui/q",
@@ -3209,10 +3398,59 @@ class Spider:
                                       "playable": 1})
                 works = data.get("items") or data.get("works") or []
                 lst = self._works_to_list(works)
-            return self._home_diagnostic({"list": lst[:50]}, "首页推荐")
+            return lst
+
+        try:
+            # 首点失败短延迟单次重试（仅本请求内，不设全局冷却防级联）；
+            # 429 不重试，避免限流期请求量翻倍。
+            lst = _fetch()
+            if not lst and "rate_limited_429" not in _to_text(
+                    getattr(self._diag_local, "error", "")):
+                time.sleep(0.4)
+                self._diag_local.error = ""
+                lst = _fetch()
+            if lst:
+                out = lst[:50]
+                with self._cache_lock:
+                    self._home_video_cache = (time.time(), out)
+                    self._home_video_last_good = (time.time(), out)
+                with _MOD_PROBE_LOCK:
+                    _MOD_HOME_VIDEO["ts"] = time.time()
+                    _MOD_HOME_VIDEO["list"] = list(out)
+                return self._home_diagnostic({"list": out}, "首页推荐")
+            # 两次皆空：600s 内有 last-good 则回放，避免首页裸奔诊断卡
+            with self._cache_lock:
+                lg = self._home_video_last_good
+            if lg and now - lg[0] < 600:
+                self._diag_local.error = ""
+                return self._home_diagnostic({"list": list(lg[1])},
+                                             "首页推荐")
+            with _MOD_PROBE_LOCK:
+                mod_lg = list(_MOD_HOME_VIDEO["list"]) if (
+                    _MOD_HOME_VIDEO.get("list")
+                    and now - float(_MOD_HOME_VIDEO.get("ts") or 0) < 600
+                ) else None
+            if mod_lg:
+                self._diag_local.error = ""
+                return self._home_diagnostic({"list": mod_lg}, "首页推荐")
+            return self._home_diagnostic({"list": []}, "首页推荐")
         except Exception as e:
             self._diag_local.error = ("homeVideo %s: %s" % (
                 type(e).__name__, _to_text(e)))[:500]
+            with self._cache_lock:
+                lg = self._home_video_last_good
+            if lg and now - lg[0] < 600:
+                self._diag_local.error = ""
+                return self._home_diagnostic({"list": list(lg[1])},
+                                             "首页推荐")
+            with _MOD_PROBE_LOCK:
+                mod_lg = list(_MOD_HOME_VIDEO["list"]) if (
+                    _MOD_HOME_VIDEO.get("list")
+                    and now - float(_MOD_HOME_VIDEO.get("ts") or 0) < 600
+                ) else None
+            if mod_lg:
+                self._diag_local.error = ""
+                return self._home_diagnostic({"list": mod_lg}, "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
 
     def _list_params(self, fs, page, limit=None):
@@ -3682,6 +3920,18 @@ class Spider:
                 _to_text(tid), type(e).__name__, _to_text(e)))[:500]
             result = {"list": [], "page": 1, "pagecount": 1,
                       "limit": 0, "total": 0}
+        # 空列表且有 error 时单次重试（429 不重试：IP 级限流重打只会放大）
+        if not (result or {}).get("list"):
+            err = _to_text(getattr(self._diag_local, "error", ""))
+            if err and "rate_limited_429" not in err:
+                time.sleep(0.4)
+                self._diag_local.error = ""
+                try:
+                    result = self._category_content(tid, pg, filter, extend)
+                except Exception as e:
+                    self._diag_local.error = ("category=%s %s: %s" % (
+                        _to_text(tid), type(e).__name__,
+                        _to_text(e)))[:500]
         out = self._home_diagnostic(result, _to_text(tid) or "分类")
         # 只缓存真正拿到列表的结果：翻回上一页/返回列表可立即出图，
         # 失败或诊断卡不缓存，避免把错误钉住两分钟。
@@ -3871,6 +4121,14 @@ class Spider:
             return hit[1]
         data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
         work = data if isinstance(data, dict) else {}
+        # 首点失败单次重试（429 不重试）：error 载荷不入成功缓存
+        if (not work or work.get("error")) \
+                and "rate_limited_429" not in _to_text(
+                    getattr(self._diag_local, "error", "")):
+            time.sleep(0.4)
+            self._diag_local.error = ""
+            data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
+            work = data if isinstance(data, dict) else {}
         if work:
             # 顺手缓存列表期 meta
             self._vid_meta_put(vid, {
@@ -4269,8 +4527,20 @@ class Spider:
                 self._diag_local.error = "bad_magnet_id"
             return {"list": []}
         cat, mid = parts[1], parts[2]
+        now = time.time()
+        with self._cache_lock:
+            hit = self._mb_detail_cache.get(vid)
+        if hit and now - hit[0] < 120:
+            return hit[1]
         path = "/v1/ui/m/%s/%s" % (cat, mid)
         data = self._api_get(path)
+        # 首点失败单次重试：非 429 的超时/CF 抖动不再直接出诊断卡
+        if (not isinstance(data, dict) or not data or data.get("error")) \
+                and "rate_limited_429" not in _to_text(
+                    getattr(self._diag_local, "error", "")):
+            time.sleep(0.4)
+            self._diag_local.error = ""
+            data = self._api_get(path)
         if not isinstance(data, dict) or not data:
             if not _to_text(getattr(self._diag_local, "error", "")):
                 self._diag_local.error = "empty_magnet_detail"
@@ -4386,7 +4656,15 @@ class Spider:
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url) if play_url else "",
         }
-        return {"list": [vod]}
+        result = {"list": [vod]}
+        # 有播放源才落缓存：偶发缺 hash 的空详情不钉 120s
+        if play_url:
+            with self._cache_lock:
+                self._mb_detail_cache[vid] = (time.time(), result)
+                if len(self._mb_detail_cache) > 64:
+                    self._mb_detail_cache.pop(
+                        next(iter(self._mb_detail_cache)), None)
+        return result
 
     # ---------- 详情 ----------
     def detailContent(self, ids):
@@ -4419,6 +4697,20 @@ class Spider:
 
         number = _to_text(work.get("code") or cache.get("number") or "")
         title = _to_text(work.get("title") or cache.get("title") or number or vid)
+        # res_token 缺失兜底：详情接口偶发失败时 work 为空/被裁字段，只靠列表
+        # meta 拿不到 rt → /v1/ui/res 必 403，磁力与 115 源全空。
+        # 这里按番号反查一次完整 work（走 /v1/ui/c?code= 精确命中）。
+        if number and not _to_text(work.get("res_token") or ""):
+            try:
+                rec = self._get_work_by_code(number) or {}
+                if _to_text(rec.get("res_token") or ""):
+                    work = rec
+                    if not _to_text(rec.get("code") or ""):
+                        number = _to_text(rec.get("code") or number)
+                    title = _to_text(
+                        rec.get("title") or title or number or vid)
+            except Exception:
+                pass
         pic = self._proxy_pic(_to_text(
             work.get("cover_url") or cache.get("pic") or ""))
         date = _to_text(work.get("release_date") or cache.get("release_date") or "")
@@ -5916,6 +6208,15 @@ class Spider:
             work = self._get_work(wid) or {}
             number = _to_text(work.get("code") or "")
             title = _to_text(work.get("title") or number or wid)
+            # 同 _detail_work：缺 res_token 时按番号反查，避免 /v1/ui/res 403
+            if number and not _to_text(work.get("res_token") or ""):
+                try:
+                    rec = self._get_work_by_code(number) or {}
+                    if _to_text(rec.get("res_token") or ""):
+                        work = rec
+                        title = _to_text(rec.get("title") or title)
+                except Exception:
+                    pass
             links = self._work_links(
                 number, res_token=_to_text(work.get("res_token") or "")
             ) if number else []
@@ -6459,11 +6760,8 @@ class Spider:
                 self.s115.close()
         except Exception:
             pass
-        try:
-            if _PIC_SRV.get("spider") is self:
-                _PIC_SRV["spider"] = None
-        except Exception:
-            pass
+        # 注意：不清 _PIC_SRV["spider"]。destroy 后盒子已渲染的 /pic/ 短链
+        # 仍需旧实例取图，清空会导致整屏白海报；下次 homeContent 会重注册。
         try:
             if _HLS_SRV.get("spider") is self:
                 _HLS_SRV["spider"] = None
