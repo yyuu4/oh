@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.10"
+VERSION = "1.9.11"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.11 32 位盒子“转圈后找不到数据”修复：给 Home/分类/详情/播放每次调用加硬预算（20/25/20/90s），
+# _http_get 按剩余预算收敛单请求超时，预算不足直接快速失败并出诊断卡，不再让详情串行请求叠加超过
+# 客户端超时；详情预算不足时跳过磁力补取（先出预览/在线，回退再进一次即补齐）；POW 现场解题改为
+# 后台线程（_start_pow_bg）+ 落盘，本次快速返回 pow_in_progress，后台完成后下次进入直接命中。
 # v1.9.10 恢复 1.9.2–1.9.6 已验证修复 + 设备端补齐（1.9.9 基于 1.9.1 重做，这些修复被丢失）：
 # ①destroy 不再清 _PIC_SRV.spider，homeContent 入口重注册——重建后旧 /pic/ 短链不再 404 白海报；
 # ②域名探测超时 8s→4s + 进程内 120s 复用，destroy→重建不再重复吃探测超时；
@@ -1345,6 +1349,10 @@ class Spider:
         self._host_probed = False
         self.ua = WEB_UA
         self.timeout = 20
+        # 单次 Spider 调用的硬预算（秒）：盒子端串行请求叠加会超过 OK 的
+        # 客户端超时，表现为转圈后「找不到数据」。到点快速失败并给诊断卡。
+        self._call_until = 0.0
+        self._pow_bg = None
         self.page_size = PAGE_SIZE
         self.search_limit = SEARCH_LIMIT
         self.calendar_span = 15
@@ -2051,6 +2059,13 @@ class Spider:
         if lock is None:
             lock = threading.Lock()
             self._pow_lock = lock
+        # 预算不足时不做 POW：解题实测 11–53s（32 位盒子更慢），
+        # 超预算硬解只会让前端转圈后超时，改为快速失败并给出可读原因。
+        if self._call_left() < 45:
+            # 现场解会超过前端超时：转后台解，本次快速失败给出可读原因
+            self._pow_last_err = "pow_in_progress"
+            self._start_pow_bg()
+            return False
         with lock:
             api = (self.api or API_BASE).rstrip("/")
             host = (self.host or HOST).rstrip("/")
@@ -2672,6 +2687,40 @@ class Spider:
                 self._auth_block_until = time.time() + 60
                 return False
 
+    def _begin_call(self, budget):
+        """设置本次前端调用的总时间预算（秒）；0 表示不限制。"""
+        self._call_until = (time.time() + float(budget)) if budget else 0.0
+
+    def _call_left(self):
+        """剩余预算（秒）；未设置预算或后台线程返回大值。"""
+        if getattr(self._diag_local, "unbounded", False):
+            return 1e9
+        if not self._call_until:
+            return 1e9
+        return self._call_until - time.time()
+
+    def _start_pow_bg(self):
+        """后台解 POW：盒子现场解需 11–53s（更慢），会拖垮首点，
+        改为后台完成后落盘，用户下次进入直接复用 fc_pow。"""
+        try:
+            t = getattr(self, "_pow_bg", None)
+            if t is not None and t.is_alive():
+                return
+            def _run():
+                try:
+                    self._diag_local.unbounded = True
+                    self._pow_refresh()
+                except Exception:
+                    pass
+                finally:
+                    self._diag_local.unbounded = False
+            th = threading.Thread(target=_run)
+            th.daemon = True
+            self._pow_bg = th
+            th.start()
+        except Exception:
+            pass
+
     def _http_get(self, url, params=None, headers=None, timeout=None,
                   as_json=True):
         """GET url → dict/list（失败返回 {} / []）。
@@ -2681,6 +2730,12 @@ class Spider:
         428 POW_REQUIRED：自动 tick/a+tick/b 换 fc_pow 后重试一次。
         401 LOGIN_REQUIRED：有账号配置时自动登录并携带新会话重试一次。"""
         t = timeout or self.timeout
+        left = self._call_left()
+        if left <= 1.0:
+            # 预算已耗尽：不再发起新请求，直接快速失败（盒子端避免转圈）
+            self._diag_local.error = "budget_exhausted"
+            return {}
+        t = min(t, max(1.5, left))
         self._diag_local.error = ""
         self._diag_local.webview_error = ""
         self._diag_local.url = url
@@ -2774,6 +2829,9 @@ class Spider:
                                 pow_done = True
                                 hdrs = self._merge_pow_cookie(hdrs)
                                 continue
+                            # 不在本次调用里等后台解题：等待+重试会放大上游
+                            # 请求并可能触发 CF 403。快速返回可读原因，
+                            # 后台完成后下次进入直接命中（fc_pow 已落盘）。
                             last_err = _to_text(
                                 getattr(self, "_pow_last_err", "") or "")
                             return None, ("pow_required:" + last_err
@@ -3294,6 +3352,7 @@ class Spider:
         return vals
 
     def homeContent(self, filter=None):
+        self._begin_call(20)
         # 每次进首页重新注册取图实例：destroy 不再清空旧实例，
         # 旧 127.0.0.1 海报短链在重建后仍可出图（对齐每次刷新重注册）。
         try:
@@ -3363,6 +3422,7 @@ class Spider:
                     "filters": {c["type_id"]: [] for c in classes}}
 
     def homeVideoContent(self):
+        self._begin_call(22)
         # 首页推荐：AV 板块最新新作；异常不得穿 Chaquopy/Java 边界
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         self._diag_local.error = ""
@@ -3904,6 +3964,8 @@ class Spider:
                 "limit": len(out), "total": total}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
+        # 分类 25s 预算：慢盒子上翻页/多请求超过客户端超时会直接无数据
+        self._begin_call(25)
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         #（缓存命中路径不经 _http_get，不会清 error）
         self._diag_local.error = ""
@@ -4121,8 +4183,10 @@ class Spider:
             return hit[1]
         data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
         work = data if isinstance(data, dict) else {}
-        # 首点失败单次重试（429 不重试）：error 载荷不入成功缓存
+        # 首点失败单次重试（429 不重试）：error 载荷不入成功缓存；
+        # 剩余预算不足 12s 时不再重试，避免详情整体超客户端超时
         if (not work or work.get("error")) \
+                and self._call_left() > 12 \
                 and "rate_limited_429" not in _to_text(
                     getattr(self._diag_local, "error", "")):
             time.sleep(0.4)
@@ -4668,6 +4732,8 @@ class Spider:
 
     # ---------- 详情 ----------
     def detailContent(self, ids):
+        # 盒子端给详情 20s 总预算：作品详情 + 磁力链接串行可能超过客户端超时
+        self._begin_call(20)
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         self._diag_local.error = ""
@@ -4700,7 +4766,8 @@ class Spider:
         # res_token 缺失兜底：详情接口偶发失败时 work 为空/被裁字段，只靠列表
         # meta 拿不到 rt → /v1/ui/res 必 403，磁力与 115 源全空。
         # 这里按番号反查一次完整 work（走 /v1/ui/c?code= 精确命中）。
-        if number and not _to_text(work.get("res_token") or ""):
+        if number and not _to_text(work.get("res_token") or "") \
+                and self._call_left() > 8:
             try:
                 rec = self._get_work_by_code(number) or {}
                 if _to_text(rec.get("res_token") or ""):
@@ -4755,14 +4822,26 @@ class Spider:
         makers = _enames("maker")
 
         # 磁力（rt=work.res_token，缺则 403 RES_TOKEN_REQUIRED）
-        links = self._work_links(
-            number, res_token=_to_text(work.get("res_token") or "")
-        ) if number else []
+        # 预算不足时不再发这次请求：先返回可点开的详情（预览/在线），
+        # 用户再点一次（缓存已热）即可补齐磁力/115，避免整页转圈超时。
+        links = []
+        links_skipped = False
+        if number:
+            if self._call_left() > 6:
+                links = self._work_links(
+                    number, res_token=_to_text(work.get("res_token") or "")
+                )
+            else:
+                links_skipped = True
+                if not _to_text(getattr(self._diag_local, "error", "")):
+                    self._diag_local.error = "budget_exhausted"
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
 
         info_lines = []
+        if links_skipped:
+            info_lines.append("磁力获取超时（本次未取，请返回再进一次）")
         if number:
             info_lines.append("番号: %s" % number)
         if date:
@@ -6180,6 +6259,8 @@ class Spider:
         return res
 
     def playerContent(self, flag, ids, vipFlags=None):
+        # 播放 90s 预算：115 建任务/查询本身耗时，不能套用详情的短预算
+        self._begin_call(90)
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
         self._set_off_last("收到播放请求：%s" % _to_text(vid)[:50])
 
