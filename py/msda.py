@@ -1,11 +1,21 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.10"
+VERSION = "1.9.16"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.16 设备端 AV 详情「一次进入齐全」：①上游 AV 详情必须两跳（/v1/ui/c/{id} 取
+# res_token → /v1/ui/res?code=&rt= 拿磁链），盒子上每个 API 都要过 CF 挑战，两次独立
+# WebView 往返把详情拖过客户端超时（转圈后「找不到数据」）；现新增 _webview_detail_bundle，
+# 在同一个已解除挑战的页面内串行取完两跳，只建一次 WebView、只载一次根页；
+# ②poll_result 原先只认顶层 status，合并载荷 {first,second} 的 403 被当成成功返回、
+# 恢复分支从未生效——现按 first 判定并重载目标页重抓，磁力那跳失败再同页重试一次；
+# ③_links_from_payload 从 _work_links 抽出，两条路径共用磁力解析/缓存/meta 语义；
+# ④work 为空时不再按番号反查 _get_work_by_code（打的是同一个 /v1/ui/c，纯放大请求）；
+# ⑤磁力那跳失败时正文明确写「磁力获取失败」，不再伪装成「源站未提供磁链」；
+# ⑥有 TLS 指纹（PC/curl_cffi）或合并失败时仍走原路径，手机端快路不变。
 # v1.9.10 恢复 1.9.2–1.9.6 已验证修复 + 设备端补齐（1.9.9 基于 1.9.1 重做，这些修复被丢失）：
 # ①destroy 不再清 _PIC_SRV.spider，homeContent 入口重注册——重建后旧 /pic/ 短链不再 404 白海报；
 # ②域名探测超时 8s→4s + 进程内 120s 复用，destroy→重建不再重复吃探测超时；
@@ -423,6 +433,9 @@ class _AndroidResponse:
 
 class _WebViewResponse:
     def __init__(self, payload, cookie_header=""):
+        # 合并抓取（work+磁力）返回 {first,second}，无顶层 status；
+        # 原始载荷一并保留，供 _webview_detail_bundle 拆包。
+        self.payload = payload if isinstance(payload, dict) else {}
         self.status_code = int(payload.get("status") or 0)
         self.text = str(payload.get("text") or "")
         self.headers = {
@@ -435,6 +448,46 @@ class _WebViewResponse:
 
     def json(self):
         return json.loads(self.text)
+
+
+def _wv_fetch_script(full_url, options, follow_res_url=None):
+    """生成 WebView 内执行的抓取脚本。
+
+    follow_res_url 非空即「合并抓取」：先取 full_url，再从该响应里读
+    code/res_token 去取 follow_res_url?code=&rt=，结果装成 {first,second}。
+    """
+    opt = json.dumps(options, ensure_ascii=False)
+    if not follow_res_url:
+        return (
+            "(function(){window.msdaResult=null;fetch("
+            + json.dumps(full_url, ensure_ascii=False) + ","
+            + opt + ").then(function(r){"
+            + "return r.text().then(function(t){window.msdaResult=JSON.stringify("
+            + "{status:r.status,contentType:r.headers.get('content-type')||'',text:t}"
+            + ");});}).catch(function(e){window.msdaResult=JSON.stringify("
+            + "{error:String(e)});});return 'started';})()"
+        )
+    # rt（res_token）只存在于 work 响应里，两跳必须串行；但都在同一个页面内完成。
+    return (
+        "(function(){window.msdaResult=null;"
+        "function grab(u){return fetch(u," + opt + ")"
+        ".then(function(r){return r.text().then(function(t){return "
+        "{status:r.status,contentType:r.headers.get('content-type')||'',"
+        "text:t};});});}"
+        "function done(o){window.msdaResult=JSON.stringify(o);}"
+        "grab(" + json.dumps(full_url, ensure_ascii=False) + ")"
+        ".then(function(f){var rt='',code='';"
+        "try{var j=JSON.parse(f.text);"
+        "rt=(j&&j.res_token)||'';code=(j&&j.code)||'';}catch(e){}"
+        "if(!code){done({first:f,second:null});return null;}"
+        "var u=" + json.dumps(follow_res_url, ensure_ascii=False)
+        + "+'?code='+encodeURIComponent(code)"
+        "+(rt?'&rt='+encodeURIComponent(rt):'');"
+        "return grab(u).then(function(s){done({first:f,second:s});},"
+        "function(e){done({first:f,second:{error:String(e)}});});"
+        "}).catch(function(e){done({error:String(e)});});"
+        "return 'started';})()"
+    )
 
 
 def _format_size_mb(mb):
@@ -1650,7 +1703,7 @@ class Spider:
                 response.close()
 
     def _webview_request(self, method, url, params=None, headers=None,
-                         timeout=None, json_body=None):
+                         timeout=None, json_body=None, follow_res_url=None):
         if jclass is None or dynamic_proxy is None:
             raise RuntimeError("WebView unavailable")
         parts = urlsplit(url)
@@ -1706,15 +1759,7 @@ class Spider:
             options["body"] = (json.dumps(json_body, ensure_ascii=False,
                                           separators=(",", ":"))
                                if json_body is not None else "")
-        fetch_script = (
-            "(function(){window.msdaResult=null;fetch("
-            + json.dumps(full_url, ensure_ascii=False) + ","
-            + json.dumps(options, ensure_ascii=False) + ").then(function(r){"
-            + "return r.text().then(function(t){window.msdaResult=JSON.stringify("
-            + "{status:r.status,contentType:r.headers.get('content-type')||'',text:t}"
-            + ");});}).catch(function(e){window.msdaResult=JSON.stringify("
-            + "{error:String(e)});});return 'started';})()"
-        )
+        fetch_script = _wv_fetch_script(full_url, options, follow_res_url)
 
         with self._webview_lock:
             done = threading.Event()
@@ -1843,6 +1888,35 @@ class Spider:
                     raise ValueError("bad WebView response")
                 if payload.get("error"):
                     finish("WebView JS: " + _to_text(payload.get("error")))
+                    return
+                # 合并抓取（详情 work+磁力）：恢复分支必须按 first 的状态判断，
+                # 否则 403 会被当成成功返回，表现为「盒子上合并抓取直接失败」。
+                if isinstance(payload.get("first"), dict):
+                    first = payload["first"]
+                    st1 = _safe_int(first.get("status"), 0)
+                    ct1 = _to_text(first.get("contentType")).lower()
+                    if (st1 == 403 or ct1.startswith("text/html")) \
+                            and time.time() < deadline:
+                        view = state.get("view")
+                        if view is not None \
+                                and not state["target_challenge_loaded"]:
+                            state["target_challenge_loaded"] = True
+                            view.loadUrl(full_url)
+                        post(start_fetch, 1800)
+                        return
+                    # work 已通但磁力那跳没通（403/JS error）：同页重试一次。
+                    # 不重建 WebView、不重载根页，代价只有一跳 fetch。
+                    second = payload.get("second")
+                    if isinstance(second, dict) \
+                            and _safe_int(second.get("status"), 0) != 200 \
+                            and not state.get("res_retried") \
+                            and time.time() < deadline:
+                        state["res_retried"] = True
+                        post(start_fetch, 1000)
+                        return
+                    state["result"] = payload
+                    state["cookies"] = capture_cookies()
+                    finish()
                     return
                 status = int(payload.get("status") or 0)
                 ctype = _to_text(payload.get("contentType")).lower()
@@ -4069,9 +4143,18 @@ class Spider:
         if rt:
             params["rt"] = rt
         data = self._api_get("/v1/ui/res", params)
+        return self._links_from_payload(code, data)
+
+    def _links_from_payload(self, code, data):
+        """解析 /v1/ui/res 响应 → 链接列表，并写 _links_meta / 磁力缓存。
+        供 _work_links 与合并抓取 _webview_detail_bundle 共用同一套语义。"""
+        code = _to_text(code or "").strip()
+        if not code:
+            return []
         # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
         if not isinstance(data, dict) or "error" in data or "links" not in data:
             return []
+        now = time.time()
         # 网页端磁力是异步抓取队列：status ∈ hit/cooldown/disabled/queued/pending/
         # budget/queue_full/timeout/error。queued/pending 时 links 常为空但语义是
         # 「正在抓取」，不能当「暂无磁力」；在途态也不写 120s 缓存（否则下次进来
@@ -4130,18 +4213,85 @@ class Spider:
             data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
             work = data if isinstance(data, dict) else {}
         if work:
-            # 顺手缓存列表期 meta
-            self._vid_meta_put(vid, {
-                "number": _to_text(work.get("code") or ""),
-                "title": _to_text(work.get("title") or ""),
-                "pic": self._proxy_pic(_to_text(work.get("cover_url") or "")),
-                "duration": self._work_duration(work),
-                "release_date": _to_text(work.get("release_date") or ""),
-                "content_class": _to_text(work.get("content_class") or ""),
-                "playable": bool(work.get("playable")),
-            })
-            self._lru_put(self._work_cache, vid, (now, work))
+            self._cache_work(vid, work)
         return work
+
+    def _cache_work(self, vid, work):
+        """成功 work 入 _work_cache（300s）+ 顺手缓存列表期 meta。"""
+        now = time.time()
+        self._vid_meta_put(vid, {
+            "number": _to_text(work.get("code") or ""),
+            "title": _to_text(work.get("title") or ""),
+            "pic": self._proxy_pic(_to_text(work.get("cover_url") or "")),
+            "duration": self._work_duration(work),
+            "release_date": _to_text(work.get("release_date") or ""),
+            "content_class": _to_text(work.get("content_class") or ""),
+            "playable": bool(work.get("playable")),
+        })
+        self._lru_put(self._work_cache, vid, (now, work))
+
+    def _webview_detail_bundle(self, vid):
+        """设备端（无 TLS 指纹）用「一次 WebView」取齐 work + 磁力。
+
+        上游 AV 详情必须两跳：/v1/ui/c/{id} 取 res_token → /v1/ui/res?code=&rt=
+        拿磁链。盒子上每个 API 请求都要过 Cloudflare 挑战，两次独立 WebView 往返
+        直接把详情拖过客户端超时（表现为转圈后「找不到数据」）。这里把两跳合并到
+        同一个已解除挑战的页面内，只建一次 WebView、只载一次根页。
+
+        返回 (work, links)；links 为 None 表示磁力那跳没取到（与「确实没有磁链」的
+        空列表区分）。整体失败返回 ({}, None)。
+        """
+        if jclass is None or dynamic_proxy is None:
+            return {}, None
+        vid = _to_text(vid)
+        if not vid:
+            return {}, None
+        api = self._api_base()
+        if not api:
+            return {}, None
+        try:
+            resp = self._webview_request(
+                "GET", api + "/v1/ui/c/" + quote(vid, safe=""),
+                headers=self._api_headers(), timeout=18,
+                follow_res_url=api + "/v1/ui/res")
+        except Exception as e:
+            self._diag_local.error = ("bundle %s: %s" % (
+                type(e).__name__, _to_text(e)))[:300]
+            return {}, None
+        payload = getattr(resp, "payload", None)
+        if not isinstance(payload, dict):
+            return {}, None
+        first = payload.get("first")
+        if not isinstance(first, dict):
+            return {}, None
+        try:
+            work = json.loads(_to_text(first.get("text")) or "{}")
+        except Exception:
+            work = {}
+        if not isinstance(work, dict) or "error" in work:
+            return {}, None
+        code = _to_text(work.get("code") or "")
+        if work:
+            self._cache_work(vid, work)
+        links = None
+        second = payload.get("second")
+        if isinstance(second, dict) and _safe_int(second.get("status"), 0) == 200:
+            try:
+                data = json.loads(_to_text(second.get("text")) or "{}")
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                links = self._links_from_payload(code, data)
+        if links is None and code:
+            # 磁力那跳失败：标记 wv_error，详情正文明确说「获取失败」，
+            # 不再把它渲染成「暂无磁力（源站未提供磁链）」。
+            meta = getattr(self, "_links_meta", None)
+            if meta is None:
+                self._links_meta = {}
+                meta = self._links_meta
+            meta[code] = {"status": "wv_error", "other_works": 0,
+                          "refreshing": False}
+        return work, links
 
     def _get_work_by_code(self, code):
         """按番号反查 work（预览伪链播放时用），命中 _vid_meta 则直接取 id。"""
@@ -4689,7 +4839,27 @@ class Spider:
             return self._home_diagnostic({"list": []}, "详情")
 
     def _detail_work(self, vid):
-        work = self._get_work(vid)
+        # 设备端（无 TLS 指纹）先走「一次 WebView 取齐 work+磁力」：AV 详情两跳
+        # 上游请求，如果各建一次 WebView，盒子上两次挑战往返必超客户端超时。
+        # 合并成功后 links 可能为 None（磁力那跳失败）或 []（源站确实没磁链）；
+        # used_bundle 用于区分「合并已跑过」与「根本没跑」，避免重复再取磁力。
+        work, bundle_links = {}, None
+        used_bundle = False
+        if jclass is not None and dynamic_proxy is not None \
+                and not self._has_impersonate():
+            # 300s 内重复进同一个详情直接读缓存，不再开 WebView（电视上返回再点很常见）
+            hit = self._work_cache.get(_to_text(vid))
+            if hit and time.time() - hit[0] < 300:
+                code_hit = _to_text((hit[1] or {}).get("code") or "")
+                mh = self._magnets_cache.get(code_hit) if code_hit else None
+                if mh and time.time() - mh[0] < 120:
+                    work, bundle_links, used_bundle = hit[1], mh[1], True
+            if not work:
+                work, bundle_links = self._webview_detail_bundle(vid)
+                used_bundle = bool(work)
+        if not work:
+            work = self._get_work(vid)
+            bundle_links = None
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
             # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页
@@ -4700,7 +4870,8 @@ class Spider:
         # res_token 缺失兜底：详情接口偶发失败时 work 为空/被裁字段，只靠列表
         # meta 拿不到 rt → /v1/ui/res 必 403，磁力与 115 源全空。
         # 这里按番号反查一次完整 work（走 /v1/ui/c?code= 精确命中）。
-        if number and not _to_text(work.get("res_token") or ""):
+        # work 为空时不再反查：那条路径打的是同一个 /v1/ui/c 接口，只会放大请求。
+        if work and number and not _to_text(work.get("res_token") or ""):
             try:
                 rec = self._get_work_by_code(number) or {}
                 if _to_text(rec.get("res_token") or ""):
@@ -4754,10 +4925,14 @@ class Spider:
         labels = _enames("label")
         makers = _enames("maker")
 
-        # 磁力（rt=work.res_token，缺则 403 RES_TOKEN_REQUIRED）
-        links = self._work_links(
-            number, res_token=_to_text(work.get("res_token") or "")
-        ) if number else []
+        if used_bundle:
+            # 合并抓取已经跑过：磁力要么已带回，要么那跳失败（None）。
+            # 不再补发 /v1/ui/res——否则又建一个 WebView，等于把省下的往返花回去。
+            links = bundle_links or []
+        else:
+            links = self._work_links(
+                number, res_token=_to_text(work.get("res_token") or "")
+            ) if number else []
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
@@ -4811,6 +4986,8 @@ class Spider:
                 info_lines.append("磁力抓取冷却中（稍后重试）")
             elif st == "disabled":
                 info_lines.append("磁力服务未开放")
+            elif st == "wv_error":
+                info_lines.append("磁力获取失败（详情已加载，磁链请求未通过）")
             else:
                 msg = "暂无磁力（源站未提供磁链）"
                 if _safe_int(lm.get("other_works"), 0) > 0:
