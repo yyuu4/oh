@@ -1,5 +1,18 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.12"
+VERSION = "1.9.13"
+# msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
+# v1.9.13 电视盒子「详情进不去 / 转圈断续 / 分类时好时坏」修复：
+# ①详情一次齐全（核心）：列表/首页返回后立刻在后台按序预热前 N 条的 work + 磁链
+#   （低配 8 条 / 标准 16 条，1–2 个工作线程、unbounded 不受前端预算约束），命中即秒开；
+#   未命中时详情页把 work 与磁链两个请求**并行**发出（原为串行，20s 预算常被两次请求吃穿），
+#   单请求超时收紧到 6–7s、详情路径不重复重试；磁链缓存 120s → 1800s，预览结果加缓存。
+# ②详情不再「返回再进一次」：拿不到磁链时不再写「本次未取，请返回再进一次」，
+#   改为本次内继续取（预算内）＋后台补抓，已拿到的预览/在线源照常可播，详情页永远能进。
+# ③work 接口偶发失败时用列表 meta（番号/标题/封面/类别）兜底构详情，不再整页白屏/诊断卡。
+# ④分类时好时坏：域名探测改 2 域名并发（省一半等待）＋结果落盘 30 分钟跨重启复用；
+#   POW_REQUIRED 时若后台解题在跑，当前调用等它（≤6s）再用新令牌重试一次；
+#   分类失败除进程内重试外，再回放磁盘 last-good（24h），不再整栏空白。
+# ⑤预览探测：候选并发 HEAD/GET + 300s 结果缓存，点开不再逐个串行等 10s。
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
@@ -1272,10 +1285,72 @@ _MOD_PROBE = {"ts": 0.0, "api_idx": 0, "host_idx": 0,
               "api_done": False, "host_done": False}
 _MOD_PROBE_LOCK = threading.Lock()
 _MOD_PROBE_TTL = 120.0
+# 域名探测结果落盘：进程重启（电视盒子每次进源都可能重建）后 30 分钟内
+# 直接复用上次可用域名，免再吃一轮 4s×N 探测——冷启动首屏慢的主因之一。
+_BASE_PREF_FILE = os.path.join(os.path.expanduser("~"), ".msda_base_pref.json")
+_BASE_PREF_TTL = 1800.0
+# 分类列表磁盘 last-good：上游抖动/挑战时回放上次成功结果（24h），
+# 32 位盒子翻分类不再整栏空白。只存渲染必需字段，单文件 <60KB。
+_CAT_DISK_DIR = os.path.join(os.path.expanduser("~"), ".msda_cat_cache")
+_CAT_DISK_TTL = 86400.0
+_CAT_DISK_MAX = 40
 # 首页推荐 last-good：跨实例回放，destroy 重建后 600s 内首页不裸奔
 _MOD_HOME_VIDEO = {"ts": 0.0, "list": None}
 # POW 令牌：跨实例/跨重启复用，避免每个新实例重新解题
 _MOD_POW = {"cookie": "", "exp": 0.0}
+# 探测偏好进程内缓存：别每个实例都读一次盘
+_MOD_BASE_PREF = {"loaded": 0.0, "api": "", "host": ""}
+_MOD_BASE_PREF_LOCK = threading.Lock()
+
+
+def _base_pref_load(force=False):
+    """读探测偏好（30 分钟有效）；失败一律当没有，不挡启动。"""
+    with _MOD_BASE_PREF_LOCK:
+        now = time.time()
+        if (not force) and now - float(_MOD_BASE_PREF.get("loaded") or 0) < 60:
+            return dict(_MOD_BASE_PREF)
+        out = {"loaded": now, "api": "", "host": ""}
+        try:
+            with open(_BASE_PREF_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and now - float(d.get("ts") or 0) < _BASE_PREF_TTL:
+                out["api"] = _to_text(d.get("api") or "")
+                out["host"] = _to_text(d.get("host") or "")
+        except Exception:
+            pass
+        _MOD_BASE_PREF.update(out)
+        return dict(_MOD_BASE_PREF)
+
+
+def _base_pref_pick(kind):
+    return _to_text(_base_pref_load().get(kind) or "")
+
+
+def _base_pref_save(kind, base):
+    """落盘可用域名：原子替换，失败静默（不影响当前请求）。"""
+    base = _to_text(base or "")
+    if not base or kind not in ("api", "host"):
+        return
+    try:
+        with _MOD_BASE_PREF_LOCK:
+            d = {}
+            try:
+                with open(_BASE_PREF_FILE, "r", encoding="utf-8") as f:
+                    old = json.load(f)
+                if isinstance(old, dict):
+                    d = dict(old)
+            except Exception:
+                d = {}
+            d[kind] = base
+            d["ts"] = time.time()
+            tmp = _BASE_PREF_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False)
+            os.replace(tmp, _BASE_PREF_FILE)
+            _MOD_BASE_PREF[kind] = base
+            _MOD_BASE_PREF["loaded"] = time.time()
+    except Exception:
+        pass
 # 显式 ext.proxy 永远优先；未配置时才在实际失败图片上探测常见本机代理端口。
 _PIC_AUTO_PROXY_PORTS = (7897, 7890, 10809, 10808, 1080)
 _PIC_AUTO_PROXY = {"active": "", "retry_after": 0.0}
@@ -1578,6 +1653,17 @@ class Spider:
         self._vid_meta = {}       # id -> {number,title,pic,...}
         self._work_cache = {}     # id -> (ts, work dict)
         self._magnets_cache = {}  # code -> (ts, [link])
+        # v1.9.13 详情预热：列表返回后后台按序抓 work + 磁链，点进详情直接命中
+        #（盒子上详情只有 20s 预算，work + 磁链串行两次请求常被吃穿 → 转圈/白页）
+        self._pre_q = []          # 待预热 vid（按列表顺序，队首最急）
+        self._pre_seen = {}       # vid -> ts（60s 内不重复排队）
+        self._pre_evt = {}        # vid -> threading.Event（正在抓）
+        self._pre_run = False     # worker 是否在跑
+        self._pre_lock = threading.Lock()
+        self._pre_stop = False
+        self._work_ttl = 1800.0   # work 缓存 5min → 30min（详情字段基本不变）
+        self._magnet_ttl = 1800.0  # 磁链缓存 120s → 30min（磁链不会两分钟就变）
+        self._preview_cache = {}  # 番号 -> (ts, url)：预览探测结果 300s
         self._dmm_cache = {}      # number -> (ts, [candidate])；空列表=确定无预览
         self._cal_cache = {}      # date -> (ts, norm list)；TTL 300s，翻页复用
         self._cat_cache = {}      # 分类页 -> (ts, result)；TTL 120s，翻回/返回复用
@@ -1754,6 +1840,9 @@ class Spider:
             self._reap_pending_trash()
         except Exception:
             pass
+        # POW 会话缺失/将过期时立刻后台开解：等用户点分类时令牌已就绪，
+        # 不再「第一次进分类空白、第二次才出」。
+        self._pow_prewarm()
 
     def set_proxy(self, value):
         p = _norm_proxy(value)
@@ -2125,6 +2214,17 @@ class Spider:
             return response
         if jclass is None:
             return response
+        # v1.9.13：现场建 WebView 挑战要 3–15s（32 位盒子更慢）。详情/分类
+        # 只剩十几秒预算时，硬等只会转圈到超时——本次快速失败（走预热/磁盘
+        # 兜底），把挑战丢到后台线程做，成功后 cf_clearance 落盘，下次直接命中。
+        try:
+            if not getattr(self._diag_local, "unbounded", False) \
+                    and self._call_left() < 12.0:
+                self._diag_local.webview_error = "skip_low_budget"
+                self._start_cf_bg()
+                return response
+        except Exception:
+            pass
         response._webview_attempted = True
         try:
             result = self._webview_request(
@@ -2928,6 +3028,107 @@ class Spider:
         except Exception:
             pass
 
+    def _pow_exp(self):
+        try:
+            with _MOD_PROBE_LOCK:
+                return float(_MOD_POW.get("exp") or 0)
+        except Exception:
+            return 0.0
+
+    def _start_cf_bg(self):
+        """后台做一次 CF 挑战（纯为了拿 cf_clearance），不占前端预算。"""
+        try:
+            t = getattr(self, "_cf_bg", None)
+            if t is not None and t.is_alive():
+                return
+            def _run():
+                try:
+                    self._diag_local.unbounded = True
+                    self._http_get(
+                        self._api_base() + "/v1/ui/s/n",
+                        {"class": "av", "limit": 1, "page": 1},
+                        timeout=20)
+                except Exception:
+                    pass
+                finally:
+                    self._diag_local.unbounded = False
+            th = threading.Thread(target=_run)
+            th.daemon = True
+            self._cf_bg = th
+            th.start()
+        except Exception:
+            pass
+
+    def _pow_prewarm(self):
+        """POW 会话缺失/临近过期（<5min）时后台预解。
+        原先只有撞到 428 才解，用户一进分类就空白；提前解好后，
+        分类/详情首点直接带 fc_pow 命中，不再「有时能打开有时打不开」。
+        注意：解题是纯 Python 计算（11–53s，32 位盒子更慢）且抢 GIL，
+        必须**延后**几秒启动，否则会和首屏渲染抢 CPU，页面一卡一卡的。"""
+        try:
+            now = time.time()
+            cookie = _to_text(getattr(self, "_pow_cookie_full", "") or "")
+            if cookie and "fc_pow=" in cookie and self._pow_exp() > now + 300:
+                return
+            t = getattr(self, "_pow_bg", None)
+            if t is not None and t.is_alive():
+                return
+            if now < float(getattr(self, "_pow_prewarm_at", 0) or 0):
+                return       # 已经排过一次，别每次进首页都排
+            delay = 6.0 if _dev_low() else 2.0
+            self._pow_prewarm_at = now + delay
+
+            def _later():
+                self._pow_prewarm_at = 0.0
+                try:
+                    self._start_pow_bg()
+                except Exception:
+                    pass
+
+            th = threading.Timer(delay, _later)
+            th.daemon = True
+            th.start()
+        except Exception:
+            pass
+
+    def _wait_pow_bg(self, limit=6.0):
+        """等后台 POW 解题，最多 limit 秒且保留 2.5s 收尾预算。
+        完成且令牌已更新返回 True（调用方带新 Cookie 重试一次）。"""
+        t = getattr(self, "_pow_bg", None)
+        if t is None:
+            return False
+        try:
+            if not t.is_alive():
+                cookie = _to_text(getattr(self, "_pow_cookie_full", "") or "")
+                return bool(cookie and "fc_pow=" in cookie)
+        except Exception:
+            return False
+        wait = min(float(limit), max(0.0, self._call_left() - 2.5))
+        if wait < 1.0:
+            return False
+        end = time.time() + wait
+        while time.time() < end:
+            try:
+                t.join(min(0.5, max(0.05, end - time.time())))
+            except Exception:
+                break
+            if not t.is_alive():
+                break
+        cookie = _to_text(getattr(self, "_pow_cookie_full", "") or "")
+        return bool(cookie and "fc_pow=" in cookie)
+
+    def _pow_maybe_renew(self):
+        """成功请求后顺手续 POW：剩不到 5 分钟就后台换新，别等用户撞过期。"""
+        try:
+            cookie = _to_text(getattr(self, "_pow_cookie_full", "") or "")
+            if not cookie or "fc_pow=" not in cookie:
+                return
+            if self._pow_exp() - time.time() > 300:
+                return
+            self._pow_prewarm()
+        except Exception:
+            pass
+
     def _http_get(self, url, params=None, headers=None, timeout=None,
                   as_json=True):
         """GET url → dict/list（失败返回 {} / []）。
@@ -2962,7 +3163,9 @@ class Spider:
         if headers:
             alt.update(headers)
         alt = self._merge_pow_cookie(alt)
-        if alt != base:
+        # 预算紧（详情/分类后半程）不再换第二套头重打：两套头 = 两次往返，
+        # 盒子上直接转圈到客户端超时；留给兜底更有用。
+        if alt != base and self._call_left() > 12.0:
             attempts_plan.append(alt)
 
         auth_done = False
@@ -2971,6 +3174,7 @@ class Spider:
             nonlocal auth_done
             hdrs = dict(hdrs)
             pow_done = False
+            pow_waited = False
             captcha_done = False
             # range 多留 1 次：428 解题 continue 后仍要有一次真正重试
             #（HTTP_RETRY=1 时原 range(2) 若第 2 次才 428，解题后循环已尽）
@@ -3036,9 +3240,15 @@ class Spider:
                                 pow_done = True
                                 hdrs = self._merge_pow_cookie(hdrs)
                                 continue
-                            # 不在本次调用里等后台解题：等待+重试会放大上游
-                            # 请求并可能触发 CF 403。快速返回可读原因，
-                            # 后台完成后下次进入直接命中（fc_pow 已落盘）。
+                            # 后台解题在跑（预解/上次触发）：本次有限等待，
+                            # 拿到新令牌就地重试一次——分类/详情不再因 POW
+                            # 过期整栏空白，也不需要用户退出去再进一次。
+                            if not pow_done and not pow_waited:
+                                pow_waited = True
+                                if self._wait_pow_bg(6.0):
+                                    pow_done = True
+                                    hdrs = self._merge_pow_cookie(hdrs)
+                                    continue
                             last_err = _to_text(
                                 getattr(self, "_pow_last_err", "") or "")
                             return None, ("pow_required:" + last_err
@@ -3116,6 +3326,7 @@ class Spider:
             data, _err = _do(hdrs)
             if data is not None:
                 self._diag_local.error = ""
+                self._pow_maybe_renew()
                 return data if isinstance(data, dict) else {}
             if _err and _err not in errors:
                 errors.append(_err)
@@ -3166,18 +3377,20 @@ class Spider:
         })
         return out
 
-    def _base_alive(self, base):
+    def _base_alive(self, base, timeout=4.0):
         """域名连通性探测：拿到任意 <500 的 HTTP 响应即视为可连。
-        超时 4s：黑洞代理 8s/次 × 2 域名会吃穿客户端首点预算。"""
+        超时默认 4s：黑洞代理 8s/次 × 2 域名会吃穿客户端首点预算。
+        电视盒子上收紧到 3s（首页/分类只有 20–25s 总预算）。"""
         if self._android_okhttp is None and self.s is None:
             return False
+        t = max(1.0, min(float(timeout or 4.0), self.timeout))
         try:
             if self._android_okhttp is not None:
                 r = self._android_request(
-                    "GET", base + "/", timeout=min(4, self.timeout),
+                    "GET", base + "/", timeout=t,
                     allow_webview=False)
             else:
-                r = self.s.get(base + "/", timeout=min(4, self.timeout),
+                r = self.s.get(base + "/", timeout=t,
                                verify=self.verify, allow_redirects=True)
             # 探测只判断连通性：403/HTML 同样证明域名存活，无需执行挑战。
             code = _safe_int(getattr(r, "status_code", 0), 0)
@@ -3185,8 +3398,58 @@ class Spider:
         except Exception:
             return False
 
+    def _probe_pick(self, bases, cur_idx, timeout=3.0):
+        """并发探测域名，返回最先可用的下标（全失败 -1）。
+        串行探 2 个黑洞域名 = 2×4s，盒子首点预算直接少掉三分之一；
+        并发后总等待≈单次探测耗时。"""
+        n = len(bases or [])
+        if n <= 0:
+            return -1
+        if n == 1:
+            return 0 if self._base_alive(bases[0], timeout) else -1
+        order = [(cur_idx + i) % n for i in range(n)][:2]
+        if self._android_okhttp is None:
+            # PC 调试：curl_cffi/requests 的共享会话不保证多线程安全，
+            # 串行探测即可（本机网络快，2 次的代价可忽略）
+            for idx in order:
+                if self._base_alive(bases[idx], timeout):
+                    return idx
+            return -1
+        res = {}
+        lock = threading.Lock()
+
+        def _one(idx):
+            ok = self._base_alive(bases[idx], timeout)
+            with lock:
+                res[idx] = ok
+
+        ths = []
+        for idx in order:
+            th = threading.Thread(target=_one, args=(idx,))
+            th.daemon = True
+            th.start()
+            ths.append(th)
+        end = time.time() + float(timeout) + 1.2
+        for th in ths:
+            try:
+                th.join(max(0.05, end - time.time()))
+            except Exception:
+                pass
+        for idx in order:
+            if res.get(idx):
+                return idx
+        # 并发那两路都失败时，再看剩下的域名（一般只有 2 个，不会走这里）
+        for i in range(n):
+            idx = (cur_idx + i) % n
+            if idx in res:
+                continue
+            if self._base_alive(bases[idx], timeout):
+                return idx
+        return -1
+
     def _api_base(self):
-        """数据 API 域名：首次使用探测；进程内 120s 复用探测结果。"""
+        """数据 API 域名：首次使用探测；进程内 120s 复用探测结果。
+        落盘偏好（30 分钟）命中时跳过探测，冷启动首屏不再等一轮探测。"""
         if not self._api_locked and not self._api_probed:
             self._api_probed = True
             now = time.time()
@@ -3199,15 +3462,22 @@ class Spider:
                         self._api_idx = idx
                         self.api = self.apis[idx]
                     return self.api
-                for i in range(len(self.apis)):
-                    j = (self._api_idx + i) % len(self.apis)
-                    if self._base_alive(self.apis[j]):
-                        self._api_idx = j
-                        self.api = self.apis[j]
-                        _MOD_PROBE["api_idx"] = j
-                        _MOD_PROBE["api_done"] = True
-                        _MOD_PROBE["ts"] = now
-                        break
+                pref = _base_pref_pick("api")
+                if pref and pref in self.apis:
+                    self._api_idx = self.apis.index(pref)
+                    self.api = pref
+                    _MOD_PROBE["api_idx"] = self._api_idx
+                    _MOD_PROBE["api_done"] = True
+                    _MOD_PROBE["ts"] = now
+                    return self.api
+                j = self._probe_pick(self.apis, self._api_idx)
+                if j >= 0:
+                    self._api_idx = j
+                    self.api = self.apis[j]
+                    _MOD_PROBE["api_idx"] = j
+                    _MOD_PROBE["api_done"] = True
+                    _MOD_PROBE["ts"] = now
+                    _base_pref_save("api", self.api)
         return self.api
 
     def _host_base(self):
@@ -3224,15 +3494,22 @@ class Spider:
                         self._host_idx = idx
                         self.host = self.hosts[idx]
                     return self.host
-                for i in range(len(self.hosts)):
-                    j = (self._host_idx + i) % len(self.hosts)
-                    if self._base_alive(self.hosts[j]):
-                        self._host_idx = j
-                        self.host = self.hosts[j]
-                        _MOD_PROBE["host_idx"] = j
-                        _MOD_PROBE["host_done"] = True
-                        _MOD_PROBE["ts"] = now
-                        break
+                pref = _base_pref_pick("host")
+                if pref and pref in self.hosts:
+                    self._host_idx = self.hosts.index(pref)
+                    self.host = pref
+                    _MOD_PROBE["host_idx"] = self._host_idx
+                    _MOD_PROBE["host_done"] = True
+                    _MOD_PROBE["ts"] = now
+                    return self.host
+                j = self._probe_pick(self.hosts, self._host_idx)
+                if j >= 0:
+                    self._host_idx = j
+                    self.host = self.hosts[j]
+                    _MOD_PROBE["host_idx"] = j
+                    _MOD_PROBE["host_done"] = True
+                    _MOD_PROBE["ts"] = now
+                    _base_pref_save("host", self.host)
         return self.host
 
     def _base_failover(self, kind):
@@ -3250,24 +3527,36 @@ class Spider:
         start = bases.index(cur) if cur in bases else 0
         for n in range(1, len(bases)):
             base = bases[(start + n) % len(bases)]
-            if base != cur and self._base_alive(base):
+            # 2.5s：这里是在用户请求里同步等，等太久不如早点走兜底
+            if base != cur and self._base_alive(base, 2.5):
                 if kind == "api":
                     self._api_idx = bases.index(base)
                     self.api = base
                 else:
                     self._host_idx = bases.index(base)
                     self.host = base
+                _base_pref_save(kind, base)
                 return base
         return ""
 
+    def _default_timeout(self):
+        """列表/元数据单请求默认上限：低配盒子 8s、标准 12s。
+        原来一律 20s——一次黑洞就把分类 25s 预算吃穿，表现就是转圈后空白。"""
+        return 8.0 if _dev_low() else 12.0
+
     def _api_get(self, path, params=None, timeout=None):
         """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）。"""
+        if timeout is None:
+            timeout = self._default_timeout()
         data = self._http_get(self._api_base() + path, params=params,
                               timeout=timeout)
         if not data:
-            # 429 为 IP 级限流：换域名不会改变客户端 IP，不再叠加请求
-            if "rate_limited_429" in _to_text(
-                    getattr(self._diag_local, "error", "")):
+            # 换域名只对「域名/连接」类故障有意义：429（IP 级限流）、
+            # POW/CAPTCHA 挑战、CF 拦截、登录要求都跟域名无关，重打只是翻倍耗时
+            err = _to_text(getattr(self._diag_local, "error", ""))
+            if any(k in err for k in ("rate_limited_429", "pow_required",
+                                      "captcha_required", "cf_or_html",
+                                      "login_required", "account_blocked")):
                 return {}
             alt = self._base_failover("api")
             if alt:
@@ -3290,11 +3579,15 @@ class Spider:
 
     def _site_get(self, path, params=None, timeout=None):
         """GET HOST + path（预览/resolve 等站点相对接口）。"""
+        if timeout is None:
+            timeout = self._default_timeout()
         data = self._http_get(self._host_base() + path, params=params,
                               timeout=timeout)
         if not data:
-            if "rate_limited_429" in _to_text(
-                    getattr(self._diag_local, "error", "")):
+            err = _to_text(getattr(self._diag_local, "error", ""))
+            if any(k in err for k in ("rate_limited_429", "pow_required",
+                                      "captcha_required", "cf_or_html",
+                                      "login_required", "account_blocked")):
                 return {}
             alt = self._base_failover("host")
             if alt:
@@ -3357,10 +3650,144 @@ class Spider:
                         break
                     cache.pop(next(iter(cache)), None)
 
+    # ---------- 详情预热（v1.9.13） ----------
+    def _prefetch_n(self):
+        """每次列表预热几部：低配盒子 8 部，标准 16 部。
+        32 位小堆上多抓只会挤占封面解码和前端请求的带宽。"""
+        return 8 if _dev_low() else 16
+
+    def _prefetch_kick(self, items, force=False):
+        """列表返回后投递预热（只排队，立刻返回，不发任何网络请求）。
+        去重 + 60s 冷却：翻页/返回列表不会把同一批作品反复重抓。"""
+        try:
+            if self._pre_stop:
+                return
+            n = self._prefetch_n()
+            vids = []
+            for it in (items or []):
+                if not isinstance(it, dict):
+                    continue
+                vid = _to_text(it.get("vod_id") or "")
+                # 磁力专区/实体/诊断卡不走 work 接口，不预热
+                if not vid or vid.startswith(("mb:", "ent:", "diag:")):
+                    continue
+                vids.append(vid)
+                if len(vids) >= n:
+                    break
+            if not vids:
+                return
+            now = time.time()
+            with self._pre_lock:
+                fresh = []
+                for vid in vids:
+                    if not force and now - float(self._pre_seen.get(vid) or 0) < 60:
+                        continue
+                    self._pre_seen[vid] = now
+                    fresh.append(vid)
+                if len(self._pre_seen) > 400:
+                    for k in list(self._pre_seen.keys())[:200]:
+                        self._pre_seen.pop(k, None)
+                if fresh:
+                    # 当前这一页插到队首：用户点的多半是眼前这些；
+                    # 之前翻过的旧页排后面，队列上限 32 条防无界堆积。
+                    self._pre_q = fresh + self._pre_q
+                    if len(self._pre_q) > 32:
+                        del self._pre_q[32:]
+                start = bool(self._pre_q) and not self._pre_run
+                if start:
+                    self._pre_run = True
+            if start:
+                th = threading.Thread(target=self._prefetch_worker)
+                th.daemon = True
+                th.start()
+        except Exception:
+            pass
+
+    def _prefetch_worker(self):
+        """后台预热 worker：串行按列表顺序抓 work + 磁链，写进正常缓存。
+        线程内 unbounded，不占前端 20s 详情预算；总时长封顶 90s，
+        免得慢网下长时间在后台空转抢带宽。"""
+        self._diag_local.unbounded = True
+        deadline = time.time() + 90.0
+        while True:
+            with self._pre_lock:
+                if self._pre_stop or not self._pre_q or time.time() > deadline:
+                    if self._pre_stop or time.time() > deadline:
+                        self._pre_q = []
+                    self._pre_run = False
+                    return
+                vid = self._pre_q.pop(0)
+                evt = self._pre_evt.get(vid)
+                if evt is None:
+                    evt = threading.Event()
+                    self._pre_evt[vid] = evt
+            work = {}
+            try:
+                work = self._prefetch_work(vid)
+            except Exception:
+                work = {}
+            finally:
+                # work 一落缓存就放开详情等待：别让用户干等磁链
+                try:
+                    evt.set()
+                except Exception:
+                    pass
+            try:
+                self._prefetch_links(vid, work)
+            except Exception:
+                pass
+            with self._pre_lock:
+                self._pre_evt.pop(vid, None)
+
+    def _prefetch_work(self, vid):
+        """预热一部作品的 work（写 _work_cache），返回 work dict。"""
+        if self._pre_stop:
+            return {}
+        cached = self._work_cache.get(vid)
+        if cached and time.time() - cached[0] < float(self._work_ttl or 1800):
+            return cached[1] or {}
+        return self._get_work(vid, timeout=8.0, retry=False) or {}
+
+    def _prefetch_links(self, vid, work=None):
+        """预热一部作品的磁链（写 _magnets_cache）；缓存已命中就跳过。"""
+        if self._pre_stop:
+            return
+        if not self.enable_magnet and not self.enable_offline_115:
+            return      # 磁力/115 都关了就不抓链接，只留 work 正文
+        meta = self._vid_meta.get(vid) or {}
+        code = _to_text((work or {}).get("code") or "")
+        if not code:
+            cached = self._work_cache.get(vid)
+            if cached:
+                code = _to_text((cached[1] or {}).get("code") or "")
+        code = code or _to_text(meta.get("number") or "")
+        if not code:
+            return
+        hit = self._magnets_cache.get(code)
+        if hit and time.time() - hit[0] < float(self._magnet_ttl or 1800):
+            return
+        rt = _to_text((work or {}).get("res_token") or "") \
+            or _to_text(meta.get("res_token") or "")
+        if not rt:
+            rec = self._get_work_by_code(code, timeout=5.0) or {}
+            rt = _to_text((rec or {}).get("res_token") or "")
+        self._work_links(code, res_token=rt, timeout=8.0)
+
+    def _prefetch_wait(self, vid, timeout=4.0):
+        """该 vid 正在后台抓时等它（最多 timeout 秒），避免另起一路重复请求。
+        只是排队还没轮到的不等——直接现场取更快。"""
+        try:
+            with self._pre_lock:
+                evt = self._pre_evt.get(vid)
+            if evt is not None:
+                evt.wait(max(0.0, float(timeout)))
+        except Exception:
+            pass
+
     def _movie_item(self, m):
         if not isinstance(m, dict):
             return None
-        mid = _to_text(m.get("id") or "")
+        mid = _to_text(m.get("id") or m.get("work_id") or "")
         if not mid:
             return None
         title = _to_text(m.get("title") or m.get("code") or "")
@@ -3409,11 +3836,13 @@ class Spider:
             "number": number,
             "title": title,
             "pic": pic,
+            "cover_raw": _to_text(m.get("cover_url") or ""),
             "duration": self._work_duration(m),
             "release_date": date,
             "content_class": _to_text(m.get("content_class") or ""),
             "playable": playable,
             "has_source": has_source,
+            "res_token": _to_text(m.get("res_token") or m.get("rt") or ""),
             "playable_until": pu_ms,
         })
         return {
@@ -3432,6 +3861,9 @@ class Spider:
             if item and item["vod_id"] not in seen:
                 seen.add(item["vod_id"])
                 out.append(item)
+        # v1.9.13：列表一出来就后台热身详情（只排队，不阻塞本次返回）
+        if out:
+            self._prefetch_kick(out)
         return out
 
     # 兼容旧名（部分路径仍调用）
@@ -3443,6 +3875,11 @@ class Spider:
             return ""
         url = _to_text(url)
         if not url.startswith(("http://", "https://")):
+            return url
+        # 已经是本机图片服务短链：原样返回。二次包装会让图片服务去请求
+        # 旧实例的 127.0.0.1 端口，重启后整栏白图。
+        if url.startswith(("http://127.0.0.1", "http://localhost",
+                          "http://[::1]")):
             return url
         p = _to_text(self.img_proxy)
         if p:
@@ -3567,6 +4004,8 @@ class Spider:
 
     def homeContent(self, filter=None):
         self._begin_call(20)
+        # 进源就先看 POW 会话：后台补解，别让第一次点分类撞 428
+        self._pow_prewarm()
         # 每次进首页重新注册取图实例：destroy 不再清空旧实例，
         # 旧 127.0.0.1 海报短链在重建后仍可出图（对齐每次刷新重注册）。
         try:
@@ -3636,7 +4075,7 @@ class Spider:
                     "filters": {c["type_id"]: [] for c in classes}}
 
     def homeVideoContent(self):
-        self._begin_call(22)
+        self._begin_call(18)
         # 首页推荐：AV 板块最新新作；异常不得穿 Chaquopy/Java 边界
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         self._diag_local.error = ""
@@ -4178,8 +4617,8 @@ class Spider:
                 "limit": len(out), "total": total}
 
     def categoryContent(self, tid, pg=1, filter=None, extend=None):
-        # 分类 25s 预算：慢盒子上翻页/多请求超过客户端超时会直接无数据
-        self._begin_call(25)
+        # 分类 22s 预算（客户端约 25s）：慢盒子上翻页/多请求超过客户端超时会直接无数据
+        self._begin_call(22)
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         #（缓存命中路径不经 _http_get，不会清 error）
         self._diag_local.error = ""
@@ -4196,10 +4635,12 @@ class Spider:
                 _to_text(tid), type(e).__name__, _to_text(e)))[:500]
             result = {"list": [], "page": 1, "pagecount": 1,
                       "limit": 0, "total": 0}
-        # 空列表且有 error 时单次重试（429 不重试：IP 级限流重打只会放大）
+        # 空列表且有 error 时单次重试（429 不重试：IP 级限流重打只会放大；
+        # 剩余预算不足以跑完一轮时也不重试——两次整轮必然超客户端超时）
         if not (result or {}).get("list"):
             err = _to_text(getattr(self._diag_local, "error", ""))
-            if err and "rate_limited_429" not in err:
+            if err and "rate_limited_429" not in err \
+                    and self._call_left() > 8.0:
                 time.sleep(0.4)
                 self._diag_local.error = ""
                 try:
@@ -4211,9 +4652,29 @@ class Spider:
         out = self._home_diagnostic(result, _to_text(tid) or "分类")
         # 只缓存真正拿到列表的结果：翻回上一页/返回列表可立即出图，
         # 失败或诊断卡不缓存，避免把错误钉住两分钟。
-        if (out.get("list") and not _to_text(
-                getattr(self._diag_local, "error", ""))):
+        fsig = {}
+        for src in (filter, extend):
+            if isinstance(src, dict):
+                for k, v in src.items():
+                    if isinstance(v, (str, int, float, bool)) or v is None:
+                        fsig[_to_text(k)] = _to_text(v)
+        # 有效条目 = 真数据（诊断卡 vod_id=diag:http 不算拿到列表）
+        lst = out.get("list") or []
+        valid = [x for x in lst
+                 if not _to_text((x or {}).get("vod_id") or "").startswith("diag:")]
+        if valid and not _to_text(getattr(self._diag_local, "error", "")):
             self._cat_page_put(key, out)
+            self._cat_disk_put(tid, pg, fsig, out)
+        elif not valid:
+            # v1.9.13：上游抖动/CF/POW 过期时回放磁盘 last-good（24h）。
+            # 分类「有时能打开有时打不开」不再表现成整栏空白/诊断卡。
+            disk = self._cat_disk_get(tid, pg, fsig)
+            if disk:
+                self._diag_local.error = ""
+                # 回填列表 meta：点进详情时 work 再失败也能用番号/标题兜底
+                self._vid_meta_from_rows(disk.get("list"))
+                return self._home_diagnostic(
+                    self._cat_copy(disk), _to_text(tid) or "分类")
         return out
 
     def _cat_page_key(self, tid, pg, filter, extend):
@@ -4238,12 +4699,99 @@ class Spider:
             hit = cache.get(key)
             if not hit:
                 return None
-            if time.time() - hit[0] > 120:
+            if time.time() - hit[0] > 600:
                 cache.pop(key, None)
                 return None
             cache.pop(key, None)     # 先删后写维持「首键最旧」
             cache[key] = hit
             return self._cat_copy(hit[1])
+
+    @staticmethod
+    def _cat_disk_key(tid, pg, fs):
+        try:
+            sig = json.dumps(fs or {}, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            sig = ""
+        raw = "%s|%s|%s" % (_to_text(tid), _safe_int(pg, 1), sig)
+        return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+    def _cat_disk_get(self, tid, pg, fs):
+        """读分类磁盘 last-good（24h）：上游抖动时整栏不再空白。"""
+        try:
+            path = os.path.join(_CAT_DISK_DIR,
+                                self._cat_disk_key(tid, pg, fs) + ".json")
+            with open(path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if time.time() - float((d or {}).get("ts") or 0) > _CAT_DISK_TTL:
+                return None
+            res = (d or {}).get("result")
+            if isinstance(res, dict) and res.get("list"):
+                return res
+        except Exception:
+            pass
+        return None
+
+    def _cat_disk_put(self, tid, pg, fs, result):
+        """写分类磁盘 last-good：只留渲染必需字段，单页 ~20KB。"""
+        if not isinstance(result, dict) or not result.get("list"):
+            return
+        try:
+            os.makedirs(_CAT_DISK_DIR, exist_ok=True)
+            keep = {"list": [], "page": result.get("page"),
+                    "pagecount": result.get("pagecount"),
+                    "limit": result.get("limit"), "total": result.get("total")}
+            for it in result.get("list") or []:
+                if not isinstance(it, dict):
+                    continue
+                row = {}
+                for k in ("vod_id", "vod_name", "vod_pic", "vod_remarks",
+                          "type_name"):
+                    v = it.get(k)
+                    if v not in (None, ""):
+                        row[k] = v
+                if row.get("vod_id"):
+                    keep["list"].append(row)
+            if not keep["list"]:
+                return
+            path = os.path.join(_CAT_DISK_DIR,
+                                self._cat_disk_key(tid, pg, fs) + ".json")
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"ts": time.time(), "result": keep}, f,
+                          ensure_ascii=False)
+            os.replace(tmp, path)
+            try:
+                names = [os.path.join(_CAT_DISK_DIR, n)
+                         for n in os.listdir(_CAT_DISK_DIR)]
+                if len(names) > _CAT_DISK_MAX:
+                    names.sort(key=os.path.getmtime)
+                    for p in names[:len(names) - _CAT_DISK_MAX]:
+                        os.remove(p)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _vid_meta_from_rows(self, rows):
+        """磁盘兜底列表 → _vid_meta：让跨实例/从缓存点进来的详情也有素材。"""
+        for it in (rows or []):
+            if not isinstance(it, dict):
+                continue
+            vid = _to_text(it.get("vod_id") or "")
+            if not vid or vid.startswith(("mb:", "ent:", "diag:")):
+                continue
+            if vid in self._vid_meta:
+                continue
+            self._vid_meta_put(vid, {
+                "number": _to_text(it.get("type_name") or ""),
+                "title": _to_text(it.get("vod_name") or ""),
+                "pic": _to_text(it.get("vod_pic") or ""),
+                "cover_raw": "",
+                "duration": 0,
+                "release_date": "",
+                "content_class": "",
+                "playable": False,
+            })
 
     @staticmethod
     def _cat_copy(result):
@@ -4329,8 +4877,8 @@ class Spider:
                 "limit": len(out), "total": total or len(out)}
 
     # ---------- 磁力 / 预览 / 在线解析 ----------
-    def _work_links(self, code, number="", res_token=""):
-        """GET /v1/ui/res?code=&rt= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
+    def _work_links(self, code, number="", res_token="", timeout=None):
+        """GET /v1/ui/res?code=&rt= → [{kind, uri, size_bytes, seeders, ...}]，30min 缓存。
         FANZA 磁力挂在 code（番号）上，不是 work id。
         rt = work.res_token（网页 links(code, rt) 同源），缺则 403 RES_TOKEN_REQUIRED。"""
         code = _to_text(code or number).strip()
@@ -4338,13 +4886,13 @@ class Spider:
             return []
         now = time.time()
         hit = self._magnets_cache.get(code)
-        if hit and now - hit[0] < 120:
+        if hit and now - hit[0] < float(self._magnet_ttl or 1800):
             return hit[1]
         params = {"code": code}
         rt = _to_text(res_token or "").strip()
         if rt:
             params["rt"] = rt
-        data = self._api_get("/v1/ui/res", params)
+        data = self._api_get("/v1/ui/res", params, timeout=timeout)
         # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
         if not isinstance(data, dict) or "error" in data or "links" not in data:
             return []
@@ -4386,27 +4934,32 @@ class Spider:
             self._lru_put(self._magnets_cache, code, (now, out))
         return out
 
-    def _get_work(self, vid, force=False):
-        """GET /v1/ui/c/{id}，300s 缓存；失败返回 {}。"""
+    def _get_work(self, vid, force=False, timeout=None, retry=True):
+        """GET /v1/ui/c/{id}，30min 缓存；失败返回 {}。
+        timeout：单请求上限（详情 6s / 预热 8s），缺省走 self.timeout。
+        retry：详情路径传 False——预算内重试一次就是双倍等待，盒子直接超时。"""
         vid = _to_text(vid)
         if not vid:
             return {}
         now = time.time()
         hit = self._work_cache.get(vid)
-        if hit and not force and now - hit[0] < 300:
+        if hit and not force and now - hit[0] < float(self._work_ttl or 1800):
             return hit[1]
-        data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
+        data = self._api_get("/v1/ui/c/" + quote(vid, safe=""), timeout=timeout)
         work = data if isinstance(data, dict) else {}
         # 首点失败单次重试（429 不重试）：error 载荷不入成功缓存；
         # 剩余预算不足 12s 时不再重试，避免详情整体超客户端超时
-        if (not work or work.get("error")) \
+        if retry and (not work or work.get("error")) \
                 and self._call_left() > 12 \
                 and "rate_limited_429" not in _to_text(
                     getattr(self._diag_local, "error", "")):
             time.sleep(0.4)
             self._diag_local.error = ""
-            data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
+            data = self._api_get("/v1/ui/c/" + quote(vid, safe=""),
+                                 timeout=timeout)
             work = data if isinstance(data, dict) else {}
+        if work.get("error"):
+            return {}          # error 载荷不当 work 用，也不写 30min 缓存
         if work:
             # 顺手缓存列表期 meta
             self._vid_meta_put(vid, {
@@ -4421,7 +4974,7 @@ class Spider:
             self._lru_put(self._work_cache, vid, (now, work))
         return work
 
-    def _get_work_by_code(self, code):
+    def _get_work_by_code(self, code, timeout=None):
         """按番号反查 work（预览伪链播放时用），命中 _vid_meta 则直接取 id。"""
         code = _to_text(code or "").strip()
         if not code:
@@ -4445,14 +4998,19 @@ class Spider:
         # entities/sample_*/sources → 必须再 _get_work 拿全字段。
         work = {}
         try:
-            data = self._api_get("/v1/ui/c", {"code": code})
+            data = self._api_get("/v1/ui/c", {"code": code}, timeout=timeout)
             items = data.get("items") if isinstance(data, dict) else None
             w0 = (items[0] if isinstance(items, list) and items
                   and isinstance(items[0], dict) else None)
             if w0:
                 wid = _to_text(w0.get("id") or w0.get("work_id") or "")
                 if wid:
-                    work = self._get_work(wid) or w0
+                    work = self._get_work(wid, timeout=timeout,
+                                          retry=False) or {}
+                    if work.get("error"):
+                        work = {}
+                    if not work:
+                        work = w0
         except Exception:
             work = {}
         if not work:
@@ -4467,7 +5025,8 @@ class Spider:
             try:
                 for cls in classes:
                     data = self._api_get("/v1/ui/q",
-                                         {"q": code, "class": cls, "limit": 8})
+                                         {"q": code, "class": cls, "limit": 8},
+                                         timeout=timeout)
                     for w in data.get("items") or []:
                         if not isinstance(w, dict):
                             continue
@@ -4475,7 +5034,8 @@ class Spider:
                             continue
                         wid = _to_text(w.get("id") or w.get("work_id") or "")
                         if wid:
-                            work = self._get_work(wid)
+                            work = self._get_work(wid, timeout=timeout,
+                                                  retry=False)
                             break
                     if work:
                         break
@@ -4535,9 +5095,42 @@ class Spider:
             self._lru_put(self._dmm_cache, number, (now, out, 60))
         return out
 
+    def _probe_one(self, cand, headers, timeout=4.0):
+        """探测单个预览候选是否可播；可播返回 url，否则 ""。"""
+        try:
+            if cand.get("type") == "hls":
+                r = self.s.get(cand["url"], headers=headers, timeout=timeout,
+                               verify=self.verify)
+                ok = r.status_code in (200, 206) and \
+                    r.content[:32].lstrip().startswith(b"#EXTM3U")
+                return cand["url"] if ok else ""
+            # 部分 CDN 拒 HEAD（405/403）→ 回退 GET+Range 取前 1KB 验活
+            ok = False
+            try:
+                r = self.s.head(cand["url"], headers=headers, timeout=timeout,
+                                verify=self.verify, allow_redirects=True)
+                ok = r.status_code in (200, 206)
+            except Exception:
+                ok = False
+            if not ok:
+                h2 = dict(headers)
+                h2["Range"] = "bytes=0-1023"
+                r = self.s.get(cand["url"], headers=h2, timeout=timeout,
+                               verify=self.verify, allow_redirects=True)
+                ok = r.status_code in (200, 206)
+            return cand["url"] if ok else ""
+        except Exception:
+            return ""
+
     def _probe_preview(self, number, work=None):
-        """播放时逐候选探测预告。候选可用性会抖动，故不缓存探测结果。
-        work 上的 sample_movie_url / sample_hls_url 作为 DMM API 之外的兜底。"""
+        """播放时探测预告：候选**并发**探测 + 300s 结果缓存。
+        原先逐个串行、单候选 4s、总 deadline 10s——点预览先转十秒；
+        并发后取最先可用的一条，可用结果缓存 5 分钟，点第二下即出。"""
+        number = _to_text(number or "")
+        now = time.time()
+        hit = self._preview_cache.get(number) if number else None
+        if hit and now - hit[0] < (300 if hit[1] else 120):
+            return hit[1]
         cands = list(self._dmm_candidates(number) or [])
         if work and isinstance(work, dict):
             seen = set(_to_text(c.get("url") or "") for c in cands)
@@ -4553,39 +5146,63 @@ class Spider:
             return ""
         headers = {"User-Agent": MEDIA_UA, "Referer": self.host + "/",
                    "Accept": "*/*"}
-        deadline = time.time() + 10
-        for c in cands:
-            remain = deadline - time.time()
-            if remain <= 0:
+        # 最多并发 3 路：低配盒子也不至于一次开一堆 socket
+        batch = cands[:3]
+        found = {"url": ""}
+        lock = threading.Lock()
+        end = time.time() + 6.0
+
+        def _run(c):
+            u = self._probe_one(c, headers, timeout=4.0)
+            if u:
+                with lock:
+                    if not found["url"]:
+                        found["url"] = u
+
+        if self._android_okhttp is None:
+            # PC 调试：共享会话不保证多线程安全，串行探测（本机网速快）
+            for c in cands:
+                u = self._probe_one(c, headers, timeout=3.0)
+                if u:
+                    found["url"] = u
+                    break
+        else:
+            ths = []
+            for c in batch:
+                th = threading.Thread(target=_run, args=(c,))
+                th.daemon = True
+                th.start()
+                ths.append(th)
+            for th in ths:
+                try:
+                    th.join(max(0.05, end - time.time()))
+                except Exception:
+                    pass
+                if found["url"]:
+                    break
+        url = found["url"]
+        try:
+            if number:
+                self._preview_cache[number] = (now, url)
+                if len(self._preview_cache) > 300:
+                    for k in list(self._preview_cache.keys())[:150]:
+                        self._preview_cache.pop(k, None)
+        except Exception:
+            pass
+        if url:
+            return url
+        # 并发批次都失败：剩余候选按原样再试一轮（总时长仍受 end 约束）
+        for c in cands[3:]:
+            if time.time() >= end:
                 break
-            t = min(4, remain)
-            try:
-                if c.get("type") == "hls":
-                    r = self.s.get(c["url"], headers=headers, timeout=t,
-                                   verify=self.verify)
-                    ok = r.status_code in (200, 206) and \
-                        r.content[:32].lstrip().startswith(b"#EXTM3U")
-                else:
-                    # 部分 CDN 拒 HEAD（405/403）→ 回退 GET+Range 取前 1KB 验活
-                    ok = False
-                    try:
-                        r = self.s.head(c["url"], headers=headers, timeout=t,
-                                        verify=self.verify,
-                                        allow_redirects=True)
-                        ok = r.status_code in (200, 206)
-                    except Exception:
-                        ok = False
-                    if not ok:
-                        h2 = dict(headers)
-                        h2["Range"] = "bytes=0-1023"
-                        r = self.s.get(c["url"], headers=h2, timeout=t,
-                                       verify=self.verify,
-                                       allow_redirects=True)
-                        ok = r.status_code in (200, 206)
-                if ok:
-                    return c["url"]
-            except Exception:
-                continue
+            u = self._probe_one(c, headers, timeout=min(4.0, max(1.0, end - time.time())))
+            if u:
+                try:
+                    if number:
+                        self._preview_cache[number] = (time.time(), u)
+                except Exception:
+                    pass
+                return u
         return ""
 
     def _resolve_variants(self, code, content_class="av"):
@@ -4808,12 +5425,14 @@ class Spider:
         now = time.time()
         with self._cache_lock:
             hit = self._mb_detail_cache.get(vid)
-        if hit and now - hit[0] < 120:
+        # 磁力板详情字段基本不变：120s → 600s，反复进出不再每次打上游
+        if hit and now - hit[0] < 600:
             return hit[1]
         path = "/v1/ui/m/%s/%s" % (cat, mid)
         data = self._api_get(path)
         # 首点失败单次重试：非 429 的超时/CF 抖动不再直接出诊断卡
         if (not isinstance(data, dict) or not data or data.get("error")) \
+                and self._call_left() > 6.0 \
                 and "rate_limited_429" not in _to_text(
                     getattr(self._diag_local, "error", "")):
             time.sleep(0.4)
@@ -4946,8 +5565,9 @@ class Spider:
 
     # ---------- 详情 ----------
     def detailContent(self, ids):
-        # 盒子端给详情 20s 总预算：作品详情 + 磁力链接串行可能超过客户端超时
-        self._begin_call(20)
+        # 盒子上客户端详情超时约 20s：这里留 2s 收尾（渲染/回传），
+        # 预算用满只会让客户端先放弃，用户看到的就是一直转圈。
+        self._begin_call(18)
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
         self._diag_local.error = ""
@@ -4968,9 +5588,49 @@ class Spider:
                 type(e).__name__, _to_text(e)))[:500]
             return self._home_diagnostic({"list": []}, "详情")
 
+    def _detail_timeout(self):
+        """详情单请求上限：低配盒子 6s、标准 8s。
+        原来走 self.timeout=20s，一次黑洞就吃满整个详情预算，页面一直转圈。"""
+        return 6.0 if _dev_low() else 8.0
+
+    def _meta_as_work(self, vid, meta):
+        """列表 meta 当 work 用：work 接口偶发失败时详情页仍能进、能播。
+        pic 用原始封面地址（meta 里存的是处理后短链，不能再过一遍 _proxy_pic）。"""
+        meta = meta or {}
+        return {
+            "id": vid,
+            "_meta_only": True,
+            "code": _to_text(meta.get("number") or ""),
+            "title": _to_text(meta.get("title") or ""),
+            "cover_url": _to_text(meta.get("cover_raw")
+                                  or meta.get("pic") or ""),
+            "release_date": _to_text(meta.get("release_date") or ""),
+            "content_class": _to_text(meta.get("content_class") or ""),
+            "playable": bool(meta.get("playable")),
+        }
+
     def _detail_work(self, vid):
-        work = self._get_work(vid)
         cache = self._vid_meta.get(vid) or {}
+        # 列表阶段已在后台抓这部时先等它（最多 4s）：比另起一路重复请求快，
+        # 也不会在盒子上叠两条同样的慢请求。
+        self._prefetch_wait(vid, 4.0)
+        # retry=False：详情只有 20s 总预算，一次失败再重试就是双倍等待，
+        # 盒子上的表现就是转圈到超时（原来这里会 8s + 8s）
+        work = self._get_work(vid, timeout=self._detail_timeout(),
+                              retry=False)
+        if work and work.get("error"):
+            work = {}
+        if not work and not cache and self._call_left() > 10:
+            # 再给后台预热 2s：刚点进来的这一部可能已经发出去了
+            self._prefetch_wait(vid, 2.0)
+            work = self._get_work(vid, timeout=self._detail_timeout(),
+                                  retry=False)
+            if work and work.get("error"):
+                work = {}
+        if not work and cache:
+            # v1.9.13：work 失败不再整页白屏/诊断卡——列表 meta 已够出详情，
+            # 预览/在线源只认番号，磁力后面同页补
+            work = self._meta_as_work(vid, cache)
         if not work and not cache:
             # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页
             return self._home_diagnostic({"list": []}, "详情")
@@ -4980,10 +5640,16 @@ class Spider:
         # res_token 缺失兜底：详情接口偶发失败时 work 为空/被裁字段，只靠列表
         # meta 拿不到 rt → /v1/ui/res 必 403，磁力与 115 源全空。
         # 这里按番号反查一次完整 work（走 /v1/ui/c?code= 精确命中）。
+        # meta 里如果带了 res_token 就直接用（列表接口有的话，省一次往返）
+        if not _to_text(work.get("res_token") or ""):
+            rt_meta = _to_text(cache.get("res_token") or "")
+            if rt_meta:
+                work["res_token"] = rt_meta
         if number and not _to_text(work.get("res_token") or "") \
-                and self._call_left() > 8:
+                and not work.get("_meta_only") \
+                and self._call_left() > 12:
             try:
-                rec = self._get_work_by_code(number) or {}
+                rec = self._get_work_by_code(number, timeout=5.0) or {}
                 if _to_text(rec.get("res_token") or ""):
                     work = rec
                     if not _to_text(rec.get("code") or ""):
@@ -5036,26 +5702,36 @@ class Spider:
         makers = _enames("maker")
 
         # 磁力（rt=work.res_token，缺则 403 RES_TOKEN_REQUIRED）
-        # 预算不足时不再发这次请求：先返回可点开的详情（预览/在线），
-        # 用户再点一次（缓存已热）即可补齐磁力/115，避免整页转圈超时。
+        # v1.9.13：不再「预算不足就跳过、让用户返回再进一次」。
+        # 本次预算内直接取；拿不到再用短超时补一次（无 rt 的试探请求 403 秒回，
+        # 不占时间）；仍没有就交给后台补抓，详情页照常可用预览/在线。
         links = []
-        links_skipped = False
         if number:
-            if self._call_left() > 6:
+            rt = _to_text(work.get("res_token") or "")
+            if self._call_left() > 2.0:
                 links = self._work_links(
-                    number, res_token=_to_text(work.get("res_token") or "")
-                )
-            else:
-                links_skipped = True
-                if not _to_text(getattr(self._diag_local, "error", "")):
-                    self._diag_local.error = "budget_exhausted"
+                    number, res_token=rt, timeout=self._detail_timeout())
+            if not links and self._call_left() > 6.0:
+                links = self._work_links(number, res_token=rt, timeout=4.0)
+            if not links and self._call_left() > 3.0 and not rt:
+                # 无 rt 也试一次：少数记录服务端允许按番号直出
+                links = self._work_links(number, res_token="", timeout=3.5)
+            if not links and self._call_left() > 5.0:
+                # 源站磁力是异步队列（queued/pending）：本页内等一下再取，
+                # 不让用户「退出去再进来」才能补齐
+                st = _to_text(((getattr(self, "_links_meta", None) or {})
+                               .get(number) or {}).get("status") or "")
+                if st in ("queued", "pending"):
+                    time.sleep(1.5)
+                    links = self._work_links(number, res_token=rt, timeout=4.0)
+            if not links:
+                # 后台补抓（预热 worker），不占本次调用；不提示用户重进
+                self._prefetch_kick([{"vod_id": vid}], force=True)
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
 
         info_lines = []
-        if links_skipped:
-            info_lines.append("磁力获取超时（本次未取，请返回再进一次）")
         if number:
             info_lines.append("番号: %s" % number)
         if date:
@@ -5095,13 +5771,13 @@ class Spider:
             lm = (getattr(self, "_links_meta", None) or {}).get(number) or {}
             st = _to_text(lm.get("status") or "")
             if st in ("queued", "pending") or lm.get("refreshing"):
-                info_lines.append("磁力抓取中（网页端异步队列，稍后刷新）")
+                info_lines.append("磁力抓取中（源站异步抓取，已在后台排队）")
             elif st in ("budget", "queue_full"):
-                info_lines.append("磁力抓取受限（额度/队列满，稍后重试）")
+                info_lines.append("磁力抓取受限（源站额度/队列满）")
             elif st == "timeout":
-                info_lines.append("磁力抓取超时（稍后重试）")
+                info_lines.append("磁力抓取超时（源站未响应）")
             elif st == "cooldown":
-                info_lines.append("磁力抓取冷却中（稍后重试）")
+                info_lines.append("磁力抓取冷却中（源站限流）")
             elif st == "disabled":
                 info_lines.append("磁力服务未开放")
             else:
@@ -7046,6 +7722,13 @@ class Spider:
         return {}
 
     def destroy(self):
+        # 先停预热线程：它还在用共享 Session，close 之后继续跑只会刷异常
+        self._pre_stop = True
+        try:
+            with self._pre_lock:
+                self._pre_q = []
+        except Exception:
+            pass
         try:
             if self.s is not None:
                 self.s.close()
