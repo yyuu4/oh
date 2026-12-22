@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.8"
+VERSION = "1.9.9"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
 # v1.9.8 CAPTCHA 拼图自动通过（428 CAPTCHA_REQUIRED，诊断卡曾误报 pow_required）：①_http_get 428 识别 CAPTCHA_REQUIRED 走 _captcha_refresh——GET /v1/ui/cap/a → PIL 按 tile alpha 不透明区做边缘不连续打分求缺口 x（实测 tile_x 不是答案）→ POST /v1/ui/cap/b {id,x,y:tile_y,duration_ms:2500} → fc_hpass 并会话 Cookie 后重试；②失败诊断串 captcha_required:*（cap_a_*/solve_*/cap_b_*）；③POW 分支保留，同请求先 captcha 后 pow 各解一次；④登录 428 也先过拼图再重登；失败原因写 _auth_last_err，401 出 login_required:ACCOUNT_BLOCKED 等，403 封号单独标 account_blocked（封号冷却 600s）。
 # v1.9.7 POW 主页修复（pow_required）：①恢复 alg=v2 memory-hard 解题 _pow_solve_v2（对齐 pow.worker），tick/b payload 补 alg/spec——1.9.1 纯 SHA256 对 v2 必 400；②解题带 exp 截止 + 失败重取挑战一次——挑战 TTL 120s，bits=12 实测解题可 ~120s，解完即过期 tick/b 400；③失败写 _pow_last_err，_http_get 428 返回附带分步标记。
 # v1.9.1 欧美详情空白修复：①诊断卡补全 vod 字段（含 vod_play_from/vod_play_url 空串），客户端详情渲染不再因缺播放字段白屏；②_magnet_board_detail 空返回（非法 vid/空 data）强制写 diag error，保证出诊断卡而非空 list；③尺寸仍受上游限制（多数条目无 size_bytes），有数据时 v1.9.0 标签路径不变。
@@ -3802,9 +3803,10 @@ class Spider:
                 "limit": len(out), "total": total or len(out)}
 
     # ---------- 磁力 / 预览 / 在线解析 ----------
-    def _work_links(self, code, number=""):
-        """GET /v1/ui/res?code= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
-        FANZA 磁力挂在 code（番号）上，不是 work id。"""
+    def _work_links(self, code, number="", res_token=""):
+        """GET /v1/ui/res?code=&rt= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
+        FANZA 磁力挂在 code（番号）上，不是 work id。
+        rt = work.res_token（网页 links(code, rt) 同源），缺则 403 RES_TOKEN_REQUIRED。"""
         code = _to_text(code or number).strip()
         if not code:
             return []
@@ -3813,6 +3815,9 @@ class Spider:
         if hit and now - hit[0] < 120:
             return hit[1]
         params = {"code": code}
+        rt = _to_text(res_token or "").strip()
+        if rt:
+            params["rt"] = rt
         data = self._api_get("/v1/ui/res", params)
         # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
         if not isinstance(data, dict) or "error" in data or "links" not in data:
@@ -4457,8 +4462,10 @@ class Spider:
         labels = _enames("label")
         makers = _enames("maker")
 
-        # 磁力
-        links = self._work_links(number) if number else []
+        # 磁力（rt=work.res_token，缺则 403 RES_TOKEN_REQUIRED）
+        links = self._work_links(
+            number, res_token=_to_text(work.get("res_token") or "")
+        ) if number else []
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
@@ -5909,7 +5916,9 @@ class Spider:
             work = self._get_work(wid) or {}
             number = _to_text(work.get("code") or "")
             title = _to_text(work.get("title") or number or wid)
-            links = self._work_links(number) if number else []
+            links = self._work_links(
+                number, res_token=_to_text(work.get("res_token") or "")
+            ) if number else []
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
             if not magnets:
                 magnets = [g for g in links
