@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.12"
+VERSION = "1.9.11"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.9.12 首页海报点 2 次才进详情（32 位 OK）：①根因排除代理——7144/7890 与直连同量级可达，CF 根路径同为 403；真因是首页缓存（实例/模块/last-good）回放不回填 _vid_meta，destroy 重建后首点无 meta 只能同步等 WebView 冷挑战（deadline≥15s），OK 客户端先掐成「找不到数据」，二次点击才命中已写入的 _work_cache；②homeVideoContent 所有缓存回放路径 _seed_vid_meta_from_list 回填列表 meta；③有 meta 且无 work 时首点立即出详情（预览/在线可进页），后台线程预热 _webview_detail_bundle 填磁力，二次进入出全量；④webview 静默失败路径补写 _bundle_err/error，禁「无 error 空 list」。
 # v1.9.11 移植 1.9.17 高价值修复：①详情 bundle——设备端一次 WebView 两跳（/v1/ui/c 拿 work+res_token 再 /v1/ui/res 拿磁力），_links_from_payload 抽出复用，时间预算（work 回退 <8s、磁力 <14s），work 空但列表 meta 在出「详情接口未取到数据」，磁力跳失败标 wv_error 显示「磁力获取失败」；②首页 120s 成功缓存 + 600s last-good（实例+模块级）、分类/详情/mb 首点单次重试（429 不重试）、mb 详情 120s 缓存；③域名探测 4s + 120s 进程复用、429 不切域；④WebView 根页 robots.txt、轮询 150ms、403 最多恢复 2 次；⑤destroy 不清海报实例、homeContent 重注册；⑥POW fc_pow 按 Max-Age 落盘 ~/.msda_pow + 进程内 _MOD_POW 复用（单次解题 5–50s，30 分钟免重解）；⑦CAPTCHA 拼图解码加 Android BitmapFactory 兜底（OK/Chaquopy 无 Pillow 时 428 仍可自动过）。
 # v1.9.10 连接类错误快速失败（盒子偶发「找不到数据」）：_http_get 命中 timeout/connection refused/DNS 等连接类异常时不重试、不换头，立即写诊断返回——慢盒子最坏 12×20s≈240s 超时链会先被 OK 客户端掐成空列表；换头对代理/网络不通无意义（对齐 429 不换头）。
 # v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
@@ -3168,33 +3167,6 @@ class Spider:
                         break
                     self._vid_meta.pop(next(iter(self._vid_meta)), None)
 
-    def _seed_vid_meta_from_list(self, lst):
-        """首页缓存回放时回填列表 meta：destroy→重建后实例 _vid_meta 为空，
-        仅回放 vod 列表会让海报墙有点可点、detail 却无 meta 只能同步等网络
-        （32 位盒子 WebView 冷挑战 ≥15s，OK 先超时 → 点 2 次才进详情）。"""
-        for item in lst or ():
-            if not isinstance(item, dict):
-                continue
-            vid = _to_text(item.get("vod_id") or "")
-            if not vid or vid.startswith(("ent:", "mb:", "diag:")):
-                continue
-            with self._cache_lock:
-                have = vid in self._vid_meta
-            if have:
-                continue
-            remarks = _to_text(item.get("vod_remarks") or "")
-            self._vid_meta_put(vid, {
-                "number": _to_text(item.get("type_name") or ""),
-                "title": _to_text(item.get("vod_name") or ""),
-                "pic": _to_text(item.get("vod_pic") or ""),
-                "duration": 0,
-                "release_date": "",
-                "content_class": "av",
-                "playable": "●可播" in remarks,
-                "has_source": "●可播" in remarks,
-                "playable_until": 0,
-            })
-
     def _lru_put(self, cache, key, val, cap=256):
         """通用 LRU 写：先删后写（dict 保序，首键即最旧）；超 cap 淘汰最旧 1/4。"""
         with self._cache_lock:
@@ -3492,7 +3464,6 @@ class Spider:
         with self._cache_lock:
             hit = self._home_video_cache
         if hit and now - hit[0] < 120:
-            self._seed_vid_meta_from_list(hit[1])
             return self._home_diagnostic({"list": list(hit[1])}, "首页推荐")
         # 模块级 120s：destroy→重建新实例免裸奔 API（实例缓存随 destroy 丢失）
         with _MOD_PROBE_LOCK:
@@ -3501,7 +3472,6 @@ class Spider:
                 and now - float(_MOD_HOME_VIDEO.get("ts") or 0) < 120
             ) else None
         if mod_list:
-            self._seed_vid_meta_from_list(mod_list)
             return self._home_diagnostic({"list": mod_list}, "首页推荐")
 
         def _fetch():
@@ -3546,7 +3516,6 @@ class Spider:
                 lg = self._home_video_last_good
             if lg and now - lg[0] < 600:
                 self._diag_local.error = ""
-                self._seed_vid_meta_from_list(lg[1])
                 return self._home_diagnostic({"list": list(lg[1])},
                                              "首页推荐")
             with _MOD_PROBE_LOCK:
@@ -3556,7 +3525,6 @@ class Spider:
                 ) else None
             if mod_lg:
                 self._diag_local.error = ""
-                self._seed_vid_meta_from_list(mod_lg)
                 return self._home_diagnostic({"list": mod_lg},
                                              "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
@@ -3567,7 +3535,6 @@ class Spider:
                 lg = self._home_video_last_good
             if lg and now - lg[0] < 600:
                 self._diag_local.error = ""
-                self._seed_vid_meta_from_list(lg[1])
                 return self._home_diagnostic({"list": list(lg[1])},
                                              "首页推荐")
             with _MOD_PROBE_LOCK:
@@ -3577,7 +3544,6 @@ class Spider:
                 ) else None
             if mod_lg:
                 self._diag_local.error = ""
-                self._seed_vid_meta_from_list(mod_lg)
                 return self._home_diagnostic({"list": mod_lg},
                                              "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
@@ -4317,21 +4283,15 @@ class Spider:
             return {}, None
         payload = getattr(resp, "payload", None)
         if not isinstance(payload, dict):
-            self._bundle_err = "bad_bundle_payload"
-            self._diag_local.error = "bundle bad_bundle_payload"
             return {}, None
         first = payload.get("first")
         if not isinstance(first, dict):
-            self._bundle_err = "bundle_first_missing"
-            self._diag_local.error = "bundle first_missing"
             return {}, None
         try:
             work = json.loads(_to_text(first.get("text")) or "{}")
         except Exception:
             work = {}
         if not isinstance(work, dict) or "error" in work:
-            self._bundle_err = "bundle_work_error"
-            self._diag_local.error = "bundle work_error"
             return {}, None
         code = _to_text(work.get("code") or "")
         if work:
@@ -4908,77 +4868,22 @@ class Spider:
         # used_bundle 用于区分「合并已跑过」与「根本没跑」，避免重复再取磁力。
         work, bundle_links = {}, None
         used_bundle = False
-        fast_path = False
         t0 = time.time()
         self._bundle_err = ""
-        vid = _to_text(vid)
-        cache = self._vid_meta.get(vid) or {}
         device_mode = (jclass is not None and dynamic_proxy is not None
                        and not self._has_impersonate())
         if device_mode:
             # 300s 内重复进同一个详情直接读缓存，不再开 WebView（电视上返回再点很常见）
-            hit = self._work_cache.get(vid)
+            hit = self._work_cache.get(_to_text(vid))
             if hit and time.time() - hit[0] < 300:
                 code_hit = _to_text((hit[1] or {}).get("code") or "")
                 mh = self._magnets_cache.get(code_hit) if code_hit else None
                 if mh and time.time() - mh[0] < 120:
                     work, bundle_links, used_bundle = hit[1], mh[1], True
-                elif hit[1]:
-                    # work 已在、磁力未齐：先用 work 出详情，不再开 WebView/同步 links；
-                    # 磁力由后台预热补齐（与 fast_path 同策略，防二次点击再被阻塞）
-                    work, bundle_links, used_bundle = hit[1], [], True
-                    if not getattr(self, "_detail_warming", None):
-                        self._detail_warming = set()
-                    if vid not in self._detail_warming:
-                        self._detail_warming.add(vid)
-
-                        def _warm2(vid=vid):
-                            try:
-                                self._webview_detail_bundle(vid)
-                            except Exception:
-                                pass
-                            finally:
-                                try:
-                                    self._detail_warming.discard(vid)
-                                except Exception:
-                                    pass
-
-                        threading.Thread(target=_warm2, daemon=True).start()
-            if not work and cache:
-                # v1.9.12 首点快路径：列表 meta 已在 → 立即出详情（预览/在线
-                # 可进页），WebView 冷挑战改后台预热，避免 32 位盒子同步等
-                # ≥15s 被 OK 客户端掐成「找不到数据」（表现为点 2 次）。
-                fast_path = True
-                if not getattr(self, "_detail_warming", None):
-                    self._detail_warming = set()
-                if vid not in self._detail_warming:
-                    self._detail_warming.add(vid)
-
-                    def _warm(vid=vid):
-                        try:
-                            self._webview_detail_bundle(vid)
-                        except Exception:
-                            pass
-                        finally:
-                            try:
-                                self._detail_warming.discard(vid)
-                            except Exception:
-                                pass
-
-                    threading.Thread(target=_warm, daemon=True).start()
-            elif not work:
-                # 后台预热正占用 WebView 锁：同步再开只会排队到超时；
-                # 有 meta 则改走快路径，无 meta 仍尝试（冷启动无并发热）。
-                if cache and getattr(self, "_webview_lock", None) is not None \
-                        and self._webview_lock.locked():
-                    fast_path = True
-                    if not getattr(self, "_detail_warming", None):
-                        self._detail_warming = set()
-                    # 本 vid 可能不在 warming 集合（热的是别的 id）：不重复开线程
-                else:
-                    work, bundle_links = self._webview_detail_bundle(vid)
-                    used_bundle = bool(work)
-        if not work and not fast_path:
+            if not work:
+                work, bundle_links = self._webview_detail_bundle(vid)
+                used_bundle = bool(work)
+        if not work:
             # 回退原逐请求路径，但要留时间余量：合并已花掉十几秒时再走两跳
             # WebView，只会把总时长推到客户端硬超时，等于白干。
             if time.time() - t0 < 8.0:
@@ -4986,10 +4891,7 @@ class Spider:
             bundle_links = None
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
-            # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页。
-            # 无 error 也强制写，禁「静默空 list」（OK 表现为点不进详情）。
-            if not _to_text(getattr(self._diag_local, "error", "")):
-                self._diag_local.error = "detail_empty_no_meta"
+            # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页
             return self._home_diagnostic({"list": []}, "详情")
 
         number = _to_text(work.get("code") or cache.get("number") or "")
@@ -4998,13 +4900,9 @@ class Spider:
         # 否则客户端只看到「找不到数据」，无从判断是哪一跳失败。
         diag_note = ""
         if not work:
-            if fast_path:
-                # 快路径：meta 可进页，磁力在后台预热，文案勿报「接口失败」
-                diag_note = "磁力后台加载中，稍后返回本页可出全量源"
-            else:
-                reason = _to_text(getattr(self, "_bundle_err", "")) or _to_text(
-                    getattr(self._diag_local, "error", "")) or "已用列表缓存"
-                diag_note = "详情接口未取到数据：%s" % reason[:160]
+            reason = _to_text(getattr(self, "_bundle_err", "")) or _to_text(
+                getattr(self._diag_local, "error", "")) or "已用列表缓存"
+            diag_note = "详情接口未取到数据：%s" % reason[:160]
         # res_token 缺失兜底：详情接口偶发失败时 work 为空/被裁字段，只靠列表
         # meta 拿不到 rt → /v1/ui/res 必 403，磁力与 115 源全空。
         # 这里按番号反查一次完整 work（走 /v1/ui/c?code= 精确命中）。
@@ -5067,9 +4965,6 @@ class Spider:
             # 合并抓取已经跑过：磁力要么已带回，要么那跳失败（None）。
             # 不再补发 /v1/ui/res——否则又建一个 WebView，等于把省下的往返花回去。
             links = bundle_links or []
-        elif fast_path:
-            # v1.9.12 快路径：首点不阻塞取磁力，后台预热完成后二次进入出全量
-            links = []
         elif number and (not device_mode or time.time() - t0 < 14.0):
             links = self._work_links(
                 number, res_token=_to_text(work.get("res_token") or ""))
