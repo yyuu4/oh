@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.14"
+VERSION = "1.9.11"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.9.14 回退 1.9.13 后重修「点一次海报出全四选项」（预览/在线/磁力/115离线同帧返回，禁后台占位文案）：①homeVideoContent 6 处缓存回放（实例/模块 120s、last-good 实例/模块 ×2 路径）补 _seed_vid_meta_from_list 回填 _vid_meta（number=type_name、title=vod_name、pic=vod_pic，跳过含 : 的 vid，不覆盖已有 meta），destroy 重建首点即有 number/title/pic，预览/在线不再依赖同步 bundle 等待；②详情路径保持 1.9.11 同步取齐（_webview_detail_bundle 同步取 work+磁力，无后台线程、无 bundle_pending、无「后台进行稍后刷新可见」占位）；③work 空且无 meta 强制写 detail_empty_no_meta 诊断卡，禁静默空 list；④_webview_detail_bundle 三处静默失败补 _bundle_err（bundle_payload_invalid/bundle_first_missing/bundle_work_error）。
 # v1.9.11 移植 1.9.17 高价值修复：①详情 bundle——设备端一次 WebView 两跳（/v1/ui/c 拿 work+res_token 再 /v1/ui/res 拿磁力），_links_from_payload 抽出复用，时间预算（work 回退 <8s、磁力 <14s），work 空但列表 meta 在出「详情接口未取到数据」，磁力跳失败标 wv_error 显示「磁力获取失败」；②首页 120s 成功缓存 + 600s last-good（实例+模块级）、分类/详情/mb 首点单次重试（429 不重试）、mb 详情 120s 缓存；③域名探测 4s + 120s 进程复用、429 不切域；④WebView 根页 robots.txt、轮询 150ms、403 最多恢复 2 次；⑤destroy 不清海报实例、homeContent 重注册；⑥POW fc_pow 按 Max-Age 落盘 ~/.msda_pow + 进程内 _MOD_POW 复用（单次解题 5–50s，30 分钟免重解）；⑦CAPTCHA 拼图解码加 Android BitmapFactory 兜底（OK/Chaquopy 无 Pillow 时 428 仍可自动过）。
 # v1.9.10 连接类错误快速失败（盒子偶发「找不到数据」）：_http_get 命中 timeout/connection refused/DNS 等连接类异常时不重试、不换头，立即写诊断返回——慢盒子最坏 12×20s≈240s 超时链会先被 OK 客户端掐成空列表；换头对代理/网络不通无意义（对齐 429 不换头）。
 # v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
@@ -3465,7 +3464,6 @@ class Spider:
         with self._cache_lock:
             hit = self._home_video_cache
         if hit and now - hit[0] < 120:
-            self._seed_vid_meta_from_list(hit[1])
             return self._home_diagnostic({"list": list(hit[1])}, "首页推荐")
         # 模块级 120s：destroy→重建新实例免裸奔 API（实例缓存随 destroy 丢失）
         with _MOD_PROBE_LOCK:
@@ -3474,7 +3472,6 @@ class Spider:
                 and now - float(_MOD_HOME_VIDEO.get("ts") or 0) < 120
             ) else None
         if mod_list:
-            self._seed_vid_meta_from_list(mod_list)
             return self._home_diagnostic({"list": mod_list}, "首页推荐")
 
         def _fetch():
@@ -3519,7 +3516,6 @@ class Spider:
                 lg = self._home_video_last_good
             if lg and now - lg[0] < 600:
                 self._diag_local.error = ""
-                self._seed_vid_meta_from_list(lg[1])
                 return self._home_diagnostic({"list": list(lg[1])},
                                              "首页推荐")
             with _MOD_PROBE_LOCK:
@@ -3529,7 +3525,6 @@ class Spider:
                 ) else None
             if mod_lg:
                 self._diag_local.error = ""
-                self._seed_vid_meta_from_list(mod_lg)
                 return self._home_diagnostic({"list": mod_lg},
                                              "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
@@ -3540,7 +3535,6 @@ class Spider:
                 lg = self._home_video_last_good
             if lg and now - lg[0] < 600:
                 self._diag_local.error = ""
-                self._seed_vid_meta_from_list(lg[1])
                 return self._home_diagnostic({"list": list(lg[1])},
                                              "首页推荐")
             with _MOD_PROBE_LOCK:
@@ -3550,36 +3544,9 @@ class Spider:
                 ) else None
             if mod_lg:
                 self._diag_local.error = ""
-                self._seed_vid_meta_from_list(mod_lg)
                 return self._home_diagnostic({"list": mod_lg},
                                              "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
-
-    def _seed_vid_meta_from_list(self, items):
-        """列表缓存回放补 _vid_meta：回放不走 _movie_item → 不回填 meta，
-        destroy 重建首点详情无 number/title/pic。从 vod_list 字段回填；
-        跳过含 : 的 vid（diag:/mb:/ent: 非 work id）；不覆盖已有 meta
-        （fresh 路径 _movie_item 写入的是全字段版本）。"""
-        for it in items or []:
-            if not isinstance(it, dict):
-                continue
-            vid = _to_text(it.get("vod_id") or "")
-            if not vid or ":" in vid:
-                continue
-            with self._cache_lock:
-                if vid in self._vid_meta:
-                    continue
-            self._vid_meta_put(vid, {
-                "number": _to_text(it.get("type_name") or ""),
-                "title": _to_text(it.get("vod_name") or ""),
-                "pic": _to_text(it.get("vod_pic") or ""),
-                "duration": 0,
-                "release_date": "",
-                "content_class": "",
-                "playable": False,
-                "has_source": False,
-                "playable_until": 0,
-            })
 
     def _list_params(self, fs, page, limit=None):
         """筛选 → ui/s/n|s/m|s/p|s/r 查询参数"""
@@ -4316,22 +4283,15 @@ class Spider:
             return {}, None
         payload = getattr(resp, "payload", None)
         if not isinstance(payload, dict):
-            # 1.9.14：静默失败落 _bundle_err，_detail_work 的 diag_note 才能
-            # 把失败原因写进正文（原先无标记，客户端只见「找不到数据」）。
-            self._bundle_err = "bundle_payload_invalid"
             return {}, None
         first = payload.get("first")
         if not isinstance(first, dict):
-            self._bundle_err = "bundle_first_missing"
             return {}, None
         try:
             work = json.loads(_to_text(first.get("text")) or "{}")
         except Exception:
             work = {}
         if not isinstance(work, dict) or "error" in work:
-            detail = (_to_text(work.get("error")) if isinstance(work, dict)
-                      else type(work).__name__)
-            self._bundle_err = ("bundle_work_error: " + detail)[:200]
             return {}, None
         code = _to_text(work.get("code") or "")
         if work:
@@ -4931,14 +4891,7 @@ class Spider:
             bundle_links = None
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
-            # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页。
-            # 1.9.14：连 error 都没有（上游空载荷/静默失败）也强制落点，
-            # 禁止无诊断的静默空 list（客户端只见「找不到数据」无从排查）。
-            if not _to_text(getattr(self._diag_local, "error", "")):
-                self._diag_local.error = (
-                    "detail_empty_no_meta: 详情无数据且列表无 meta（%s）" % (
-                        _to_text(getattr(self, "_bundle_err", "")) or "unknown")
-                )[:300]
+            # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页
             return self._home_diagnostic({"list": []}, "详情")
 
         number = _to_text(work.get("code") or cache.get("number") or "")
