@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.21"
+VERSION = "1.9.22"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.22 默认出口改直连：PROXY/PIC_PROXY 默认 7144 出口被 CF 整 IP 封禁（无 cookie 也 Sorry, you have been blocked），clearance 绑出口 IP 重解无用；默认改 "" 直连（会话同出口可过挑战），ext.proxy/ext.picProxy 仍可覆盖回代理。
 # v1.9.21 POW node 快路径：_pow_solve_v2 有 node 时先 subprocess 跑 /tmp/msda_pow_v2.js（bits=14 实测 ~2371/s vs 纯 Python ~62/s——挑战 TTL~120s 内 Python 必超时 pow_budget，磁力/115 全空），失败/超时回退纯 Python；node 缺失行为不变。
 # v1.9.20 CF 会话恢复 UA 对齐：①_api_headers 有 impersonate 时不再提前 return——clearance 与挑战 UA 绑定，回落 WEB_UA 必 403（实测 WEB_UA+clearance=403，webview_ua+clearance=200）；②_http_get 备用头、Session 创建时默认头同步覆盖为 _webview_ua，首请求/第二跳不再回落错误 UA。
 # v1.9.19 磁力失败态与 POW 会话对齐：①_links_from_payload 接口失败/{"error"}/缺 links 键早退前写 _links_meta status=error，详情渲染「磁力获取失败（接口异常，稍后重试）」不再误报「暂无磁力」；②tick/b 落盘 ttl=min(body ttl, Set-Cookie Max-Age, 默认1500)，防 false-fresh（body 实测 ttl=300 而 Max-Age 可 1800）；③_http_get 428 POW_REQUIRED 先清 _MOD_POW（cookie/exp/fail_until）再 _pow_refresh，服务端拒本地会话后不再假新鲜。
@@ -107,10 +108,10 @@ except Exception:
 # 配置区
 # ===========================================================================
 # (1) 网页代理：只管「爬虫抓网页/下图片」，播放地址由 App 自己去取。
-# 默认走用户提供的局域网代理；ext.proxy 可覆盖，0/off 可切换直连。
-PROXY = "http://192.168.1.8:7144"
+# 默认直连（1.9.22：7144 出口被 CF 封禁）；ext.proxy 可覆盖，0/off 直连。
+PROXY = ""
 # 图片专用回退代理：未设置 ext.proxy 时，在原图直连失败后启用；ext.picProxy 可覆盖，0/off 置空（自动探测仍保留）。
-PIC_PROXY = "http://192.168.1.8:7144"
+PIC_PROXY = ""
 
 # (2) 图片反代：图片显示不出来时再开（默认关闭）
 IMG_PROXY = ""
