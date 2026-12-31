@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.23"
+VERSION = "1.9.24"
 # 内置 Cloudflare 会话凭据：由本机 Chrome 完成人机验证后自动写入，开箱即用。
 # ext.clearance / ext.ua 显式提供时优先，便于自行更新；过期后由 WebView 重新挑战。
 _BUNDLED_CLR = "Cupgf0KKtHqfKxVIZu1borD_PcfbEg9LI0UGkdw9KnFAWmPuRVh3dXwv_pEq953KmP3inM1g5sp2u80mtQInzlh_ow0TqYqy3TB2GAP1nkD4BjH_gVRYKBuIDDeLwQRMxJZXeyEWEeV6Rum4piPZJab0VwVjywO_hx5EnNdK9-2PT1SvLgjW4KQM2T5eSlH8VOpLIkjgN5775oj-xt0VlvW8z2m70YYKlk_7G2lOkHaJ-7Ub_wOdZpiYYrEK11N-MRBfBLBY7WMTm8D5m049J86NGw-JKieoZfJc_M1B_AMaDRvXS6ZcLWpwmnpC34lVPCVSzH_MzqyTwIZPYLcs4tRxoQDzhnm4ithKQPc1mMZGQZ0S-LpZM53-f7e8HPfMmFR1UG0DLb7va7BaKrl583qhrYLm_yY1EqwKOwXCk5XE82hysWYRihicBTiwlLaauhgYf31ySR6Jey2X2qQmaPOdeiex-LEiNOrp8y-KnD5uKSYRrb6NcBLhegtMD3XlWQeDJopWK6FjKZbiZB7KoIfWiHFDtDhjmVVaJQPt_O9rrvUFzodKDB0_k0eVBP7848EeUdkv2Z-acGGuVOqpobxK8jfsPDJzwd48YTxVUxKKy-xqTfgD3Tv9thEkN-zn_WNzvrJQG4MDEKt0A8wJpfe_NRkdewYJqxSinCbgH3UqznXjuNeDgFT2eX1uVNn1-DXhYUgAwDXgy4zelDSvga4JcYqoPV81YQ91RC2H3y7V7JVo4xjzWG0Rlfk0UZYAB3g_gQg9cB0csBstzW04ZBAaKjy4XEBplbykF-llc6lLLwmcjKJuijjTRFU5zr10TNMc_3BFCYFipMGBPNr5X8C1HsZ5rHb33PYGcKG--MRPUXz6di_cAeR849aYxAiuwa0WK2kcoWzDoFKz7bxxZy17PbsLvqWYK3hh-v9JRz6mrFHpNKfT3coIYrE3bPoRueKkpEhTUDRiONPBIL2OMTvSlnyUfpEJIq8XnjuAwQK5MulptpWhDlJ3bvhx1i1kgJmyf9ZZbGO-u3eRBLjf_sjEBsdbdPKBg62NVj4o763H16utUgskCD3vJgPYMzFAdrfYhD98sjlDxT4sqBACA2w8kN8TuIQFgOMONu6Rkfw-rym2cNqWYAtG9QnAo-40Z9dSpz9O"
@@ -2021,6 +2021,34 @@ class Spider:
             # 挑战等待只占预算的 60%，余下留给抓取与 403 恢复，避免等满整段后再无时间取数
             probe_tries = max(1, int((deadline - time.time()) * 0.6 / 1.6))
 
+            def tap_challenge():
+                """后台 WebView 没有人能点验证框：直接向 WebView 派发一次触摸事件。
+                挑战页在 1024x616 视口下复选框中心实测约 (72,316)，按视口比例换算。
+                全程 try/except：失败只是回到原来的超时路径，不影响其他分支。"""
+                view = state.get("view")
+                if view is None or state.get("tapped"):
+                    return
+                state["tapped"] = True
+                try:
+                    w = _safe_int(view.getWidth(), 0)
+                    h = _safe_int(view.getHeight(), 0)
+                    if w <= 0 or h <= 0:
+                        w, h = 1024, 616
+                        view.measure(w, h)
+                        view.layout(0, 0, w, h)
+                    me = jclass("android.view.MotionEvent")
+                    x = float(w) * 0.0703
+                    y = float(h) * 0.5130
+                    ts = int(time.time() * 1000)
+                    down = me.obtain(ts, ts, 0, x, y, 0)
+                    view.dispatchTouchEvent(down)
+                    down.recycle()
+                    up = me.obtain(ts, ts, 1, x, y, 0)
+                    view.dispatchTouchEvent(up)
+                    up.recycle()
+                except Exception as e:
+                    state["tap_error"] = _to_text(e)[:60]
+
             def wait_challenge(left):
                 if done.is_set() or state.get("fetch_started"):
                     return
@@ -2048,6 +2076,12 @@ class Spider:
                     if "complete" in txt and "moment" not in txt.lower():
                         state["fetch_started"] = True
                         start_fetch()
+                        return
+                    # 连续两轮仍停在挑战页 → 尝试自动点一次「请验证您是真人」
+                    n = _safe_int(state.get("probe_n"), 0) + 1
+                    state["probe_n"] = n
+                    if n >= 2 and not state.get("tapped"):
+                        post(tap_challenge)
                     # 未通过不在此排下一轮：统一由下面的定时器推进，避免双排
 
                 cb = JsCallback(_on_probe)
