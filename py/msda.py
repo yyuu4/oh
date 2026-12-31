@@ -1,21 +1,53 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.22"
+VERSION = "1.9.20"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
-# v1.9.22 默认出口改直连：PROXY/PIC_PROXY 默认 7144 出口被 CF 整 IP 封禁（无 cookie 也 Sorry, you have been blocked），clearance 绑出口 IP 重解无用；默认改 "" 直连（会话同出口可过挑战），ext.proxy/ext.picProxy 仍可覆盖回代理。
-# v1.9.21 POW node 快路径：_pow_solve_v2 有 node 时先 subprocess 跑 /tmp/msda_pow_v2.js（bits=14 实测 ~2371/s vs 纯 Python ~62/s——挑战 TTL~120s 内 Python 必超时 pow_budget，磁力/115 全空），失败/超时回退纯 Python；node 缺失行为不变。
-# v1.9.20 CF 会话恢复 UA 对齐：①_api_headers 有 impersonate 时不再提前 return——clearance 与挑战 UA 绑定，回落 WEB_UA 必 403（实测 WEB_UA+clearance=403，webview_ua+clearance=200）；②_http_get 备用头、Session 创建时默认头同步覆盖为 _webview_ua，首请求/第二跳不再回落错误 UA。
-# v1.9.19 磁力失败态与 POW 会话对齐：①_links_from_payload 接口失败/{"error"}/缺 links 键早退前写 _links_meta status=error，详情渲染「磁力获取失败（接口异常，稍后重试）」不再误报「暂无磁力」；②tick/b 落盘 ttl=min(body ttl, Set-Cookie Max-Age, 默认1500)，防 false-fresh（body 实测 ttl=300 而 Max-Age 可 1800）；③_http_get 428 POW_REQUIRED 先清 _MOD_POW（cookie/exp/fail_until）再 _pow_refresh，服务端拒本地会话后不再假新鲜。
-# v1.9.18 详情入口 POW 预热对齐高难度挑战：①_ensure_pow_fresh 预算 40→90s——bits=14 的 v2 实测 >40s 必 pow_budget（bits=10 ~4–12s），海报详情只剩预览/在线；②解题失败后 20s 负缓存（_MOD_POW.fail_until），同进程重复 detail 不再连烧多段预算（自检 4 次 detail × 40s 超 180s 根因）；③失败仍不阻断详情，降级无磁力出预览/在线。
-# v1.9.17 详情入口 POW 预热：detailContent 先 _ensure_pow_fresh（fc_pow 过期则独立预算 ~40s 解题，实测 ~21s）再进 16s 详情预算——原先过期态在 16s 内解题必 pow_budget，磁力/115 源全空（poster 详情只剩预览/在线）；解题失败不阻断详情，降级无磁力仍出预览/在线。
-# v1.9.16 详情首点 POW 穿预算修复：①_pow_refresh 加 deadline——锁 acquire 超时、解题截止取 min(exp-5, 调用方预算)、tick/a·tick/b HTTP 按剩余收口，预算尽快速回 pow_budget（原实现只受挑战 exp(~120s) 约束，fc_pow 过期后单次解题 5–50s×2 挑战×重试/failover 可把 16s 预算穿到 60s+，表现为首点转圈约 1 分钟）；②_detail_work 把绝对预算 t0+16 挂到 self._budget_deadline，detailContent 出口清空防泄漏；③_http_get 入口按预算收口 timeout、预算尽不发起请求，428 POW 分支把 deadline 传入 _pow_refresh；④_api_get failover 前、_get_work 单次重试前查预算，预算尽不再切域/叠第二跳。
-# v1.9.15 详情首点 ~1 分钟根因修复：①缓存门控——work 缓存（300s）单独命中即用，磁力 miss 不再整段重跑 WebView bundle（1.9.11 要求 work+磁力双命中，磁力仅稳定态写 120s，二次点击常被迫重跑 bundle）；②_detail_work 全程 16s 硬预算，bundle/_get_work/_work_links 按剩余时间传 timeout，消除「8s/14s 只挡开始不挡时长」的 60s+ HTTP 回退链（每 header 变体 webview 挑战 deadline≈28s ×2 ×failover ×重试）；③_webview_lock 获取加 2s 超时，并发详情不再无限排队；④WebView 退出前无条件从 CookieManager 回存 cf_clearance——挑战失败也留会话，后续 OkHttp 直连免重复挑战；⑤显式短 timeout 不再被 deadline 15s 下限抬高，预算内调用按时长收口。
-# v1.9.11 移植 1.9.17 高价值修复：①详情 bundle——设备端一次 WebView 两跳（/v1/ui/c 拿 work+res_token 再 /v1/ui/res 拿磁力），_links_from_payload 抽出复用，时间预算（work 回退 <8s、磁力 <14s），work 空但列表 meta 在出「详情接口未取到数据」，磁力跳失败标 wv_error 显示「磁力获取失败」；②首页 120s 成功缓存 + 600s last-good（实例+模块级）、分类/详情/mb 首点单次重试（429 不重试）、mb 详情 120s 缓存；③域名探测 4s + 120s 进程复用、429 不切域；④WebView 根页 robots.txt、轮询 150ms、403 最多恢复 2 次；⑤destroy 不清海报实例、homeContent 重注册；⑥POW fc_pow 按 Max-Age 落盘 ~/.msda_pow + 进程内 _MOD_POW 复用（单次解题 5–50s，30 分钟免重解）；⑦CAPTCHA 拼图解码加 Android BitmapFactory 兜底（OK/Chaquopy 无 Pillow 时 428 仍可自动过）。
-# v1.9.10 连接类错误快速失败（盒子偶发「找不到数据」）：_http_get 命中 timeout/connection refused/DNS 等连接类异常时不重试、不换头，立即写诊断返回——慢盒子最坏 12×20s≈240s 超时链会先被 OK 客户端掐成空列表；换头对代理/网络不通无意义（对齐 429 不换头）。
+# v1.9.20 新增 ext.ua：上游 Cloudflare 已从「按 TLS 指纹放行」改为下发给人工点选的
+# Turnstile（实测命令行与自动化浏览器均停在挑战页，人工点一次即可进站）。Android
+# WebView 在后台不可见、无人可点，故设备端无法自行通过。改为在电脑浏览器人工通过后，
+# 把该次会话的 Cookie（含 cf_clearance）与 User-Agent 一并写入 ext.cookie / ext.ua：
+# cf_clearance 与 UA、出口 IP 三者绑定，故 UA 必须原样导入——①_webview_request 不再
+# 用真实 WebView UA 覆盖它；②_api_headers 优先使用导入的 UA；③带 cf_clearance+ext.ua
+# 时详情不再走 WebView，直接原生直连，省掉整轮挑战。前提是盒子与电脑同一出口 IP。
+# v1.9.19 修 1.9.17 引入的主页打不开回归：①挑战载体页由 robots.txt 改回
+# 同源根路径——纯文本资源可能被 WebView 当附件处理而停在空白页，origin 变 null 后
+# fetch 跨域必失败；根路径是 404 HTML，必定内联导航并建好 JS 上下文。
+# ②抓取时机不再用固定延时，改为轮询探针：等 document.readyState=complete 且标题
+# 不再是 Cloudflare「Just a moment...」挑战页，才真正发起 fetch。实测当前上游对
+# 两个 API 域的任意路径（含 /）都回 403 挑战页，固定 400ms 必然抢在挑战完成前抓。
+# 首页正是冷启动第一个 WebView 请求，故表现为主页打不开而详情正常。
+# v1.9.17 实测定位「没效果、也没诊断卡」：①上游 /v1/ui/res 对当日新作首次请求
+# 会阻塞现场抓种子（实测某条 24.17s），其余 code 仅 0.3s；不带 rt 一律失败，
+# 故两跳无法并行、无法压掉；②上一版 403 恢复没有次数上限，挑战未解除时会一路
+# 空转到 deadline（等于转圈二十多秒后回退，再开两次 WebView，总时长推过客户端
+# 硬超时）；现恢复最多 2 次、耗尽立即结束；③挑战载体页由站点根（404/SPA）换成
+# 同源 robots.txt（百余字节实测 200），首抓等待 1500ms→400ms、首轮轮询 400→150ms；
+# ④合并抓取超时 12s（deadline 20s），失败后仅在已耗时 <8s 时才回退取 work、
+# <14s 时才回退取磁力，避免尾部长跑；⑤work 取不到但列表期 meta 在时不再静默——
+# 正文明确写出「详情接口未取到数据：<原因>」，客户端只显示「找不到数据」时也有据可查。
+# v1.9.16 设备端 AV 详情「一次进入齐全」：①上游 AV 详情必须两跳（/v1/ui/c/{id} 取
+# res_token → /v1/ui/res?code=&rt= 拿磁链），盒子上每个 API 都要过 CF 挑战，两次独立
+# WebView 往返把详情拖过客户端超时（转圈后「找不到数据」）；现新增 _webview_detail_bundle，
+# 在同一个已解除挑战的页面内串行取完两跳，只建一次 WebView、只载一次根页；
+# ②poll_result 原先只认顶层 status，合并载荷 {first,second} 的 403 被当成成功返回、
+# 恢复分支从未生效——现按 first 判定并重载目标页重抓，磁力那跳失败再同页重试一次；
+# ③_links_from_payload 从 _work_links 抽出，两条路径共用磁力解析/缓存/meta 语义；
+# ④work 为空时不再按番号反查 _get_work_by_code（打的是同一个 /v1/ui/c，纯放大请求）；
+# ⑤磁力那跳失败时正文明确写「磁力获取失败」，不再伪装成「源站未提供磁链」；
+# ⑥有 TLS 指纹（PC/curl_cffi）或合并失败时仍走原路径，手机端快路不变。
+# v1.9.10 恢复 1.9.2–1.9.6 已验证修复 + 设备端补齐（1.9.9 基于 1.9.1 重做，这些修复被丢失）：
+# ①destroy 不再清 _PIC_SRV.spider，homeContent 入口重注册——重建后旧 /pic/ 短链不再 404 白海报；
+# ②域名探测超时 8s→4s + 进程内 120s 复用，destroy→重建不再重复吃探测超时；
+# ③首页推荐 120s 成功缓存 + last-good 600s + 模块级跨实例回放，429 时不再兜底 q、不重试；
+# ④分类/作品详情/磁力专区详情首点失败单次重试（429 不重试），mb: 详情成功缓存 120s（有源才缓存）；
+# ⑤_api_get/_site_get/_site_get_raw 429 不再切备用域名（IP 级限流换域无效，只会放大请求）；
+# ⑥详情缺 res_token 时按番号反查补全：详情接口偶发失败不再出现「只有预览/在线、磁力与115全空」；
+# ⑦fc_pow 按服务端 Max-Age 落盘 + 进程内复用：新人等需 POW 的入口首次解题实测 11–53s，半小时内免重解；
+# ⑧CAPTCHA 拼图解码加 Android BitmapFactory 兜底：OK/Chaquopy 无 Pillow 时 428 仍可自动通过（实测 cap/b ok）。
 # v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
 # v1.9.8 CAPTCHA 拼图自动通过（428 CAPTCHA_REQUIRED，诊断卡曾误报 pow_required）：①_http_get 428 识别 CAPTCHA_REQUIRED 走 _captcha_refresh——GET /v1/ui/cap/a → PIL 按 tile alpha 不透明区做边缘不连续打分求缺口 x（实测 tile_x 不是答案）→ POST /v1/ui/cap/b {id,x,y:tile_y,duration_ms:2500} → fc_hpass 并会话 Cookie 后重试；②失败诊断串 captcha_required:*（cap_a_*/solve_*/cap_b_*）；③POW 分支保留，同请求先 captcha 后 pow 各解一次；④登录 428 也先过拼图再重登；失败原因写 _auth_last_err，401 出 login_required:ACCOUNT_BLOCKED 等，403 封号单独标 account_blocked（封号冷却 600s）。
 # v1.9.7 POW 主页修复（pow_required）：①恢复 alg=v2 memory-hard 解题 _pow_solve_v2（对齐 pow.worker），tick/b payload 补 alg/spec——1.9.1 纯 SHA256 对 v2 必 400；②解题带 exp 截止 + 失败重取挑战一次——挑战 TTL 120s，bits=12 实测解题可 ~120s，解完即过期 tick/b 400；③失败写 _pow_last_err，_http_get 428 返回附带分步标记。
@@ -108,10 +140,10 @@ except Exception:
 # 配置区
 # ===========================================================================
 # (1) 网页代理：只管「爬虫抓网页/下图片」，播放地址由 App 自己去取。
-# 默认直连（1.9.22：7144 出口被 CF 封禁）；ext.proxy 可覆盖，0/off 直连。
-PROXY = ""
+# 默认走用户提供的局域网代理；ext.proxy 可覆盖，0/off 可切换直连。
+PROXY = "http://192.168.1.8:7144"
 # 图片专用回退代理：未设置 ext.proxy 时，在原图直连失败后启用；ext.picProxy 可覆盖，0/off 置空（自动探测仍保留）。
-PIC_PROXY = ""
+PIC_PROXY = "http://192.168.1.8:7144"
 
 # (2) 图片反代：图片显示不出来时再开（默认关闭）
 IMG_PROXY = ""
@@ -169,21 +201,6 @@ HTTP_RETRY = 1
 HTTP_RETRY_DELAY = 0.5
 # 429 不自动重试（对齐网页端「HTTP 429 · 不自动重试」），避免限流时反复打接口
 HTTP_RETRY_STATUS = (500, 502, 503, 504)
-# 连接类错误（代理不通/超时/DNS）：换头与重试无意义，快速失败让诊断卡
-# 在 OK 客户端超时前返回（慢盒子最坏 12×20s=240s 会先被客户端掐成「找不到数据」）
-_CONN_ERR_MARKERS = (
-    "timeout", "timed out", "connection refused", "failed to connect",
-    "connectexception", "sockettimeout", "unreachable", "unknownhost",
-    "no route to host", "connection reset", "broken pipe",
-    "econnrefused", "etimedout", "enotfound", "ehostunreach",
-    "network is unreachable", "host is unreachable", "connection closed",
-    "connect timed out", "read timed out", "write timed out",
-)
-
-
-def _is_conn_err(msg):
-    m = _to_text(msg or "").lower()
-    return any(k in m for k in _CONN_ERR_MARKERS)
 
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -1173,14 +1190,14 @@ _PIC_SRV_LOCK = threading.Lock()
 # 首启失败不再永久钉死：慢盒子上 3s 探活可能超时，冷却 60s 后允许再试
 #（原先 tried=True 直到进程重启，海报短链一直空、只能重启 OK 才出图）。
 _PIC_SRV_RETRY = 60.0
-# 域名探测结果进程内共享 120s：destroy→重建新实例免再吃探测超时
+# 域名探测结果进程内共享 120s：destroy→重建新实例免再吃 2×探测超时
 _MOD_PROBE = {"ts": 0.0, "api_idx": 0, "host_idx": 0,
               "api_done": False, "host_done": False}
 _MOD_PROBE_LOCK = threading.Lock()
 _MOD_PROBE_TTL = 120.0
 # 首页推荐 last-good：跨实例回放，destroy 重建后 600s 内首页不裸奔
 _MOD_HOME_VIDEO = {"ts": 0.0, "list": None}
-# POW 会话进程内复用：tick/b 成功后 30 分钟内同进程免重解（落盘见 POW_SESSION_FILE）
+# POW 令牌：跨实例/跨重启复用，避免每个新实例重新解题
 _MOD_POW = {"cookie": "", "exp": 0.0}
 # 显式 ext.proxy 永远优先；未配置时才在实际失败图片上探测常见本机代理端口。
 _PIC_AUTO_PROXY_PORTS = (7897, 7890, 10809, 10808, 1080)
@@ -1426,6 +1443,9 @@ class Spider:
         self._diag_local = threading.local()
         self._webview_lock = threading.Lock()
         self._webview_ua = ""
+        # 浏览器侧人工通过 Cloudflare Turnstile 后导入的 UA（ext.ua）。
+        # cf_clearance 与 UA、出口 IP 三者绑定，盒子必须用同一个 UA 才能复用该凭据。
+        self._ext_ua = ""
         self._load_wv_session()
         self._load_pow_session()
 
@@ -1484,17 +1504,12 @@ class Spider:
             try:
                 self.s = creq.Session(impersonate="chrome")
                 self.s.headers.update(LIST_HEADERS)
-                # 恢复的 clearance 绑挑战 UA：会话默认头必须同步，否则首请求回落 WEB_UA 403
-                if "cf_clearance=" in _to_text(self.cookie) and self._webview_ua:
-                    self.s.headers["User-Agent"] = self._webview_ua
                 self._apply_proxy()
             except Exception:
                 self.s = None
         if self.s is None and requests:
             self.s = requests.Session()
             self.s.headers.update(LIST_HEADERS_PLAIN)
-            if "cf_clearance=" in _to_text(self.cookie) and self._webview_ua:
-                self.s.headers["User-Agent"] = self._webview_ua
             self._plain_ua = True
             self._apply_proxy()
 
@@ -1565,6 +1580,12 @@ class Spider:
                 extend.get("key") or extend.get("siteKey") or "").strip()
         if extend.get("cookie"):
             self.cookie = str(extend["cookie"])
+        # ext.ua：与 ext.cookie 里的 cf_clearance 配套的浏览器 UA。
+        # 两者必须来自同一次浏览器会话（同一出口 IP），否则 CF 仍判 403。
+        ext_ua = _to_text(extend.get("ua") or extend.get("userAgent") or "")
+        if ext_ua:
+            self._ext_ua = ext_ua
+            self._webview_ua = ext_ua
         self.auth_username = _to_text(
             extend.get("username") or extend.get("user")
             or DEFAULT_FANZA_USERNAME)
@@ -1772,25 +1793,9 @@ class Spider:
                                if json_body is not None else "")
         fetch_script = _wv_fetch_script(full_url, options, follow_res_url)
 
-        # v1.9.15 锁获取 2s 超时：并发详情不再无限排队（原 with lock 无超时，
-        # 前一个 WebView 挑战占锁时后一个请求可挂到客户端超时）。
-        class _WvLock(object):
-            def __enter__(_self):
-                if not self._webview_lock.acquire(timeout=2.0):
-                    raise RuntimeError("WebView busy")
-                return _self
-
-            def __exit__(_self, *exc):
-                self._webview_lock.release()
-                return False
-
-        with _WvLock():
+        with self._webview_lock:
             done = threading.Event()
-            # 显式短 timeout（详情硬预算内）按 timeout+8 收口，不再被 15s 下限
-            # 抬高；未传参保持原 max(15, self.timeout+8)。
-            deadline = time.time() + (
-                float(timeout) + 8.0 if timeout is not None
-                else max(15.0, float(self.timeout) + 8.0))
+            deadline = time.time() + max(15.0, float(timeout or self.timeout) + 8.0)
             state = {"view": None, "cookie_manager": None, "result": None,
                      "error": "", "cookies": "", "tasks": [],
                      "result_offset": 0, "result_chunks": [],
@@ -1956,8 +1961,6 @@ class Spider:
                 ctype = _to_text(payload.get("contentType")).lower()
                 if status == 403 or ctype.startswith("text/html"):
                     if time.time() < deadline:
-                        # 恢复最多两次：先把目标 URL 当文档加载触发挑战，再重抓。
-                        # 没有上限时 403 会一路空转到 deadline（盒子上等于转圈 26s）。
                         tries = _safe_int(state.get("recover_tries"), 0)
                         if tries >= 2:
                             finish("WebView 403 after %d tries" % tries)
@@ -1977,6 +1980,46 @@ class Spider:
                 state["cookies"] = capture_cookies()
                 finish()
 
+            # 上游对任意路径都下发 Cloudflare「Just a moment...」JS 挑战时，固定等待
+            # 几百毫秒必然在挑战完成前就 fetch（拿回 403 HTML）。这里改为轮询探针：
+            # 文档 readyState=complete 且标题不再是挑战页，才真正发起 fetch。
+            # 挑战等待只占预算的 60%，余下留给抓取与 403 恢复，避免等满整段后再无时间取数
+            probe_tries = max(1, int((deadline - time.time()) * 0.6 / 1.6))
+
+            def wait_challenge(left):
+                if done.is_set() or state.get("fetch_started"):
+                    return
+                if time.time() >= deadline:
+                    finish("WebView challenge timeout")
+                    return
+                view = state.get("view")
+                if view is None:
+                    finish("WebView was destroyed")
+                    return
+                if left <= 0:
+                    # 探测次数用尽：直接抓一次，403 由恢复分支兜底
+                    state["fetch_started"] = True
+                    start_fetch()
+                    return
+
+                def _on_probe(v):
+                    if done.is_set() or state.get("fetch_started"):
+                        return
+                    txt = _to_text(v)
+                    if "complete" in txt and "moment" not in txt.lower():
+                        state["fetch_started"] = True
+                        start_fetch()
+                    # 未通过不在此排下一轮：统一由下面的定时器推进，避免双排
+
+                cb = JsCallback(_on_probe)
+                state["tasks"].append(cb)
+                view.evaluateJavascript(
+                    "(function(){var t=(document.title||'')+'|'+"
+                    "(document.readyState||'');return t;})()", cb)
+                # JS 上下文未就绪时 Android 会静默丢弃这次 evaluateJavascript，
+                # 回调永不触发；用无条件定时器推进下一轮，保证探针自己会醒。
+                post(lambda: wait_challenge(left - 1), 1600)
+
             def start():
                 view = webview_class(app)
                 state["view"] = view
@@ -1985,7 +2028,10 @@ class Spider:
                 settings.setDomStorageEnabled(True)
                 settings.setLoadsImagesAutomatically(False)
                 settings.setBlockNetworkImage(True)
-                self._webview_ua = _to_text(settings.getUserAgentString())
+                # ext.ua 存在时必须保留它：cf_clearance 与 UA 绑定，被 WebView 的
+                # 真实 UA 覆盖后，导入的凭据立刻失效。
+                if not self._ext_ua:
+                    self._webview_ua = _to_text(settings.getUserAgentString())
                 manager = cookie_manager_class.getInstance()
                 state["cookie_manager"] = manager
                 manager.setAcceptCookie(True)
@@ -1994,26 +2040,17 @@ class Spider:
                 for pair in cookie_text.split(";"):
                     if "=" in pair:
                         manager.setCookie(origin, pair.strip() + "; path=/")
-                # 同源轻量文本页建立挑战/Cookie 上下文：robots.txt 只有百余字节，
-                # 比站点根页（SPA/404）快得多，且同样会走 CF 挑战与下发 clearance。
-                view.loadUrl(origin + "/robots.txt")
-                post(start_fetch, 400)
+                # 载体页必须是会内联渲染的 HTML：API 域根路径是 404 HTML 页（实测
+                # 19 字节），WebView 一定会走导航并建好 JS 上下文。纯文本路径可能被
+                # 当附件处理、停在空白页，origin 变 null 后 fetch 直接跨域失败——
+                # 首页是进程内第一个 WebView 请求，踩中就直接打不开。
+                view.loadUrl(origin + "/")
+                post(lambda: wait_challenge(probe_tries), 300)
 
             post(start)
             if not done.wait(max(1.0, deadline - time.time() + 2.0)):
                 post(lambda: finish("WebView callback timeout"))
                 done.wait(2.0)
-            # v1.9.15 无条件回存：挑战可能已在 CookieManager 下发 cf_clearance，
-            # 即使本次 fetch 失败也保留会话，后续 OkHttp 直连免重复挑战
-            #（原仅成功路径存 Cookie，失败后下一请求必 403 再开 WebView）。
-            try:
-                _cm_ck = _to_text(cookie_manager_class.getInstance()
- .getCookie(origin))
-                if _cm_ck and "cf_clearance=" in _cm_ck:
-                    self.cookie = self._merge_auth_cookie(self.cookie, _cm_ck)
-                    self._save_wv_session()
-            except Exception:
-                pass
             if state.get("error"):
                 raise RuntimeError(state["error"])
             payload = state.get("result")
@@ -2060,65 +2097,23 @@ class Spider:
         """有 TLS 指纹用 Chrome 头；无指纹用 okhttp 头（Chrome UA 会 403）。"""
         if self._has_impersonate():
             headers = dict(LIST_HEADERS)
-        else:
-            headers = dict(LIST_HEADERS_PLAIN)
-        # cf_clearance 与 UA 绑定；挑战成功后用同一 UA（含 impersonate 分支）。
-        # 有指纹时提前 return 会漏掉 webview_ua：恢复的 clearance 因 UA 不匹配
-        # 被 CF 403（实测 WEB_UA+clearance=403，webview_ua+clearance=200）。
-        if "cf_clearance=" in _to_text(self.cookie) and self._webview_ua:
+            if self._ext_ua:
+                headers["User-Agent"] = self._ext_ua
+            return headers
+        headers = dict(LIST_HEADERS_PLAIN)
+        # 导入的浏览器 UA 优先：cf_clearance 必须与通过 Turnstile 时的 UA 完全一致
+        if self._ext_ua:
+            headers["User-Agent"] = self._ext_ua
+        # cf_clearance 与 UA 绑定；挑战成功后用同一 UA 走原生 OkHttp，
+        # 避免首页之后每个分类都重新创建 WebView、固定等待并回传大 JSON。
+        elif "cf_clearance=" in _to_text(self.cookie) and self._webview_ua:
             headers["User-Agent"] = self._webview_ua
         return headers
 
     @staticmethod
     def _pow_solve_v2(salt, spec, bits, max_nonce=200000, deadline=None):
         """POW v2 memory-hard 求解（对齐 pow.worker）；成功回 nonce，失败回 None。
-        deadline：Unix 时间戳，超过则中止返回 None（防解题超过挑战 exp）。
-        有 node 时优先 JS 快路径（bits=14 实测 ~2371/s，纯 Python ~62/s
-        撑不过挑战 TTL~120s）；node 缺失/失败/超时回退纯 Python。"""
-        if deadline is not None and time.time() >= deadline - 0.05:
-            return None
-        try:
-            import subprocess
-            import shutil as _shutil
-            _node_bin = _shutil.which("node")
-            if _node_bin:
-                _jsp = "/tmp/msda_pow_v2.js"
-                _js = """const msgs=[];
-global.self={postMessage:m=>msgs.push(m),onmessage:null};
-global.performance={now:()=>Date.now()};
-(function(){let e=new Uint32Array([1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]),t=/* @__PURE__ */ new Uint32Array(64),n=/* @__PURE__ */ new Uint8Array(256),r=new DataView(n.buffer),i=/* @__PURE__ */ new Uint32Array(8);function a(a,o){let s=a.length+o.length,c=Math.ceil((s+9)/64);n.fill(0,0,c*64),n.set(a,0);for(let e=0;e<o.length;e++)n[a.length+e]=o.charCodeAt(e);n[s]=128;let l=s*8;r.setUint32(c*64-4,l>>>0,!1),r.setUint32(c*64-8,Math.floor(l/4294967296)>>>0,!1);let u=1779033703,d=3144134277,f=1013904242,p=2773480762,m=1359893119,h=2600822924,g=528734635,_=1541459225;for(let n=0;n<c;n++){let i=n*64;for(let e=0;e<16;e++)t[e]=r.getUint32(i+e*4,!1);for(let e=16;e<64;e++){let n=(t[e-15]>>>7|t[e-15]<<25)^(t[e-15]>>>18|t[e-15]<<14)^t[e-15]>>>3,r=(t[e-2]>>>17|t[e-2]<<15)^(t[e-2]>>>19|t[e-2]<<13)^t[e-2]>>>10;t[e]=t[e-16]+n+t[e-7]+r|0}let a=u,o=d,s=f,c=p,l=m,v=h,y=g,b=_;for(let n=0;n<64;n++){let r=(l>>>6|l<<26)^(l>>>11|l<<21)^(l>>>25|l<<7),i=l&v^~l&y,u=b+r+i+e[n]+t[n]|0,d=((a>>>2|a<<30)^(a>>>13|a<<19)^(a>>>22|a<<10))+(a&o^a&s^o&s)|0;b=y,y=v,v=l,l=c+u|0,c=s,s=o,o=a,a=u+d|0}u=u+a|0,d=d+o|0,f=f+s|0,p=p+c|0,m=m+l|0,h=h+v|0,g=g+y|0,_=_+b|0}return i[0]=u>>>0,i[1]=d>>>0,i[2]=f>>>0,i[3]=p>>>0,i[4]=m>>>0,i[5]=h>>>0,i[6]=g>>>0,i[7]=_>>>0,i}function o(e,t){if(t<=0)return!0;if(t>=32)return e[0]===0;let n=-1<<32-t>>>0;return(e[0]&n)===0}function s(e,t){return(e<<t|e>>>32-t)>>>0}function c(e){return((e&255)<<24|(e&65280)<<8|e>>>8&65280|e>>>24&255)>>>0}function l(e){return(e>>>0).toString(16).padStart(8,`0`)}function u(e){let t=e.split(`.`);if(t.length!==4||t[0]!==`v2`)throw Error(`invalid pow v2 spec`);let n=Number(t[1]),r=Number(t[2]),i=t[3];if(!Number.isInteger(n)||n<1024||n&n-1||!Number.isInteger(r)||r<256||i.length!==8)throw Error(`invalid pow v2 parameters`);let a=/* @__PURE__ */ new Uint8Array(8);for(let e=0;e<4;e++){let t=parseInt(i.slice(e*2,e*2+2),16);a[e*2]=t>>4&3,a[e*2+1]=t&3}return{memWords:n,rounds:r,prog:a}}function d(e,t,n){let{memWords:r,rounds:i,prog:d}=u(t),f=new TextEncoder,p=`${e}:${t}:`,m=f.encode(p),h=a(f.encode(`${e}:${t}`),``),g=/* @__PURE__ */ new Uint32Array(8),_=/* @__PURE__ */ new Uint32Array(8);for(let e=0;e<8;e++){let t=c(h[e]);g[e]=t,_[e]=t}let v=new Uint32Array(r);for(let e=0;e<r;e++){let t=_[e&7],n=_[e+3&7];t=(s(t+n+e>>>0,7)^2654435769)>>>0,t=Math.imul(t,2246822507)>>>0,t=(t^t>>>13)>>>0,_[e&7]=t,v[e]=t}let y=r-1,b=performance.now(),x=0;for(;;){let e=(g[0]^x>>>0)>>>0,t=(g[1]^Math.floor(x/4294967296)>>>0^2654435769)>>>0,r=(g[2]^i)>>>0,c=(g[3]^g[7])>>>0;for(let n=0;n<i;n++){let i=v[(e^r)&y],a=d[n&7];a===0?(e=(s(e+i>>>0,5)^t)>>>0,t=s((t^i)>>>0,11)+r>>>0):a===1?(t=Math.imul((t^i)>>>0,2246822507)+c>>>0,r=s(r+t>>>0,13)):a===2?(r=s((r^i+n>>>0)>>>0,9)+e>>>0,c=s((c^r)>>>0,7)):(c=(Math.imul(c+i>>>0,3266489909)^e)>>>0,e=s(e+c>>>0,17));let o=e;e=t,t=r,r=c,c=(o^i)>>>0}if(o(a(m,`${x}:${l(e)}:${l(t)}:${l(r)}:${l(c)}`),n)){self.postMessage({type:`done`,nonce:x,hashes:x+1,elapsedMs:Math.round(performance.now()-b)});return}x++,x%256==0&&self.postMessage({type:`progress`,hashes:x})}}self.onmessage=e=>{let{alg:t,salt:n,spec:r,bits:i}=e.data;if(t===`v2`&&r){d(n,r,i);return}let s=new TextEncoder().encode(n+`:`),c=performance.now(),l=0;for(;;){if(o(a(s,String(l)),i)){self.postMessage({type:`done`,nonce:l,hashes:l+1,elapsedMs:Math.round(performance.now()-c)});return}l++,l%25e3==0&&self.postMessage({type:`progress`,hashes:l})}}})();
-const [salt,spec,bitsStr]=process.argv.slice(2);
-if(!salt||!spec||!bitsStr)process.exit(2);
-self.onmessage({data:{alg:"v2",salt,spec,bits:+bitsStr}});
-const d=msgs.find(m=>m&&m.type==="done");
-if(!d)process.exit(1);
-process.stdout.write(String(d.nonce));
-"""
-                try:
-                    with open(_jsp, "r", encoding="utf-8") as _f:
-                        _old = _f.read()
-                except Exception:
-                    _old = ""
-                if _old != _js:
-                    with open(_jsp, "w", encoding="utf-8") as _f:
-                        _f.write(_js)
-                _to = 25.0
-                if deadline is not None:
-                    _to = max(0.2, min(_to, deadline - time.time()))
-                _r = subprocess.run(
-                    [_node_bin, _jsp, str(salt), str(spec), str(int(bits))],
-                    capture_output=True, text=True, timeout=_to)
-                if _r.returncode == 0:
-                    _ns = (_r.stdout or "").strip()
-                    if _ns.isdigit():
-                        _ni = int(_ns)
-                        if 0 <= _ni <= 500000 and (
-                                deadline is None
-                                or time.time() < deadline + 2.0):
-                            return _ni
-        except Exception:
-            pass
-
+        deadline：Unix 时间戳，超过则中止返回 None（防解题超过挑战 exp）。"""
         def _rotl(x, n):
             x &= 0xFFFFFFFF
             return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
@@ -2216,278 +2211,166 @@ process.stdout.write(String(d.nonce));
             nonce += 1
         return None
 
-    def _pow_refresh(self, deadline=None):
+    def _pow_refresh(self):
         """428 POW_REQUIRED：GET /v1/ui/tick/a → 解题 → POST /v1/ui/tick/b。
         alg=v2 走 memory-hard v2（对齐 pow.worker），否则 SHA256(salt:nonce)。
         解题带 exp 截止；失败重取挑战一次。成功把 fc_pow 写入
-        self._pow_cookie_full 并返回 True，失败写 self._pow_last_err。
-        v1.9.16 deadline：调用方绝对时间预算（缺省读 self._budget_deadline）。
-        解题截止取 min(exp-5, budget)；tick HTTP 按剩余收口；预算耗尽
-        快速返回 pow_budget——原实现只受挑战 exp(~120s) 约束，POW 过期后
-        单次解题 5–50s×2 挑战×重试/failover 可把详情 16s 预算穿到 60s+。"""
-        if deadline is None:
-            deadline = getattr(self, "_budget_deadline", None) or None
-        try:
-            deadline = float(deadline) if deadline else None
-        except Exception:
-            deadline = None
-        if deadline is not None and time.time() >= deadline - 0.2:
-            self._pow_last_err = "pow_budget"
-            return False
+        self._pow_cookie_full 并返回 True，失败写 self._pow_last_err。"""
         lock = getattr(self, "_pow_lock", None)
         if lock is None:
             lock = threading.Lock()
             self._pow_lock = lock
-        if deadline is not None:
-            rem_lock = deadline - time.time()
-            if rem_lock <= 0.2:
-                self._pow_last_err = "pow_budget"
-                return False
-            if not lock.acquire(timeout=rem_lock):
-                self._pow_last_err = "pow_busy"
-                return False
-        else:
-            lock.acquire()
-        try:
-            return self._pow_refresh_locked(deadline)
-        finally:
-            lock.release()
+        with lock:
+            api = (self.api or API_BASE).rstrip("/")
+            host = (self.host or HOST).rstrip("/")
+            hdrs = self._api_headers()
+            hdrs["Origin"] = host
+            hdrs["Referer"] = host + "/"
+            hdrs["Accept"] = "application/json, text/plain, */*"
+            if _to_text(self.cookie):
+                hdrs["Cookie"] = self.cookie
 
-    def _pow_refresh_locked(self, deadline):
-        """持 _pow_lock 后的解题主体；deadline 见 _pow_refresh。"""
-        api = (self.api or API_BASE).rstrip("/")
-        host = (self.host or HOST).rstrip("/")
-        hdrs = self._api_headers()
-        hdrs["Origin"] = host
-        hdrs["Referer"] = host + "/"
-        hdrs["Accept"] = "application/json, text/plain, */*"
-        if _to_text(self.cookie):
-            hdrs["Cookie"] = self.cookie
+            def _req(method, url, **kw):
+                if self._android_okhttp is not None:
+                    return self._android_request(
+                        method, url, headers=hdrs, timeout=15,
+                        json_body=kw.get("json"))
+                if creq is not None and getattr(
+                        self.s, "impersonate", None) is not None:
+                    fn = self.s.get if method == "GET" else self.s.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                if self.s is not None:
+                    fn = self.s.get if method == "GET" else self.s.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                if creq is not None:
+                    fn = creq.get if method == "GET" else creq.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, impersonate="chrome", **kw)
+                if requests:
+                    fn = requests.get if method == "GET" else requests.post
+                    return fn(url, headers=hdrs, timeout=15,
+                              verify=self.verify, **kw)
+                return None
 
-        def _budget_left():
-            if deadline is None:
-                return 999.0
-            return deadline - time.time()
-
-        def _tick_to():
-            left = _budget_left()
-            if left <= 0.5:
-                return 1
-            return max(1, min(15, int(left)))
-
-        def _req(method, url, **kw):
-            to = _tick_to()
-            if self._android_okhttp is not None:
-                return self._android_request(
-                    method, url, headers=hdrs, timeout=to,
-                    json_body=kw.get("json"))
-            if creq is not None and getattr(
-                    self.s, "impersonate", None) is not None:
-                fn = self.s.get if method == "GET" else self.s.post
-                return fn(url, headers=hdrs, timeout=to,
-                          verify=self.verify, **kw)
-            if self.s is not None:
-                fn = self.s.get if method == "GET" else self.s.post
-                return fn(url, headers=hdrs, timeout=to,
-                          verify=self.verify, **kw)
-            if creq is not None:
-                fn = creq.get if method == "GET" else creq.post
-                return fn(url, headers=hdrs, timeout=to,
-                          verify=self.verify, impersonate="chrome", **kw)
-            if requests:
-                fn = requests.get if method == "GET" else requests.post
-                return fn(url, headers=hdrs, timeout=to,
-                          verify=self.verify, **kw)
-            return None
-
-        self._pow_last_err = ""
-        last_err = ""
-        try:
-            # 失败重取挑战一次：解题撞 exp / tick 暂态 400 时换新 challenge 再试
-            for _attempt in range(2):
-                if _budget_left() <= 0.3:
-                    last_err = "pow_budget"
-                    break
-                to = _tick_to()
-                r = _req("GET", api + "/v1/ui/tick/a")
-                r = self._webview_if_challenge(
-                    "GET", api + "/v1/ui/tick/a", r,
-                    headers=hdrs, timeout=to)
-                if r is None or getattr(r, "status_code", 0) != 200:
-                    last_err = "tick_a_%s" % getattr(r, "status_code", 0)
-                    continue
-                ch = r.json()
-                if not isinstance(ch, dict) or "bits" not in ch:
-                    last_err = "tick_a_bad_json"
-                    continue
-                bits = int(ch["bits"])
-                salt = str(ch.get("salt") or "")
-                alg = _to_text(ch.get("alg") or "")
-                spec = _to_text(ch.get("spec") or "")
-                # 解题截止：exp 前 5s 停，防解完即过期（TTL 实测 120s）；
-                # v1.9.16 再与调用方预算取 min，不吃满整个挑战 TTL。
-                solve_dl = deadline
-                try:
-                    exp_i = int(ch.get("exp") or 0)
-                    if exp_i > 0:
-                        exp_dl = exp_i - 5
-                        if time.time() >= exp_dl:
-                            last_err = "exp_expired"
-                            continue
-                        solve_dl = (min(solve_dl, exp_dl)
-                                    if solve_dl is not None else exp_dl)
-                except Exception:
-                    pass
-                if solve_dl is not None and time.time() >= solve_dl - 0.1:
-                    last_err = "pow_budget"
-                    break
-                nonce = None
-                if alg == "v2" and spec:
-                    nonce = self._pow_solve_v2(
-                        salt, spec, bits, deadline=solve_dl)
-                    if nonce is None:
-                        if deadline is not None \
-                                and time.time() >= deadline - 0.1:
-                            last_err = "pow_budget"
-                            break
-                        last_err = "solve_v2_fail"
+            self._pow_last_err = ""
+            last_err = ""
+            try:
+                # 失败重取挑战一次：解题撞 exp / tick 暂态 400 时换新 challenge 再试
+                for _attempt in range(2):
+                    r = _req("GET", api + "/v1/ui/tick/a")
+                    r = self._webview_if_challenge(
+                        "GET", api + "/v1/ui/tick/a", r,
+                        headers=hdrs, timeout=15)
+                    if r is None or getattr(r, "status_code", 0) != 200:
+                        last_err = "tick_a_%s" % getattr(r, "status_code", 0)
                         continue
-                else:
-                    prefix = (salt + ":").encode("utf-8")
-                    for cand in range(30000000):
-                        if solve_dl is not None \
-                                and time.time() >= solve_dl:
-                            break
-                        h = hashlib.sha256(
-                            prefix + str(cand).encode("utf-8")).digest()
-                        full, rem = divmod(bits, 8)
-                        if ((not full or h[:full] == b"\x00" * full)
-                                and (not rem
-                                     or (h[full] >> (8 - rem)) == 0)):
-                            nonce = cand
-                            break
-                    if nonce is None:
-                        if deadline is not None \
-                                and time.time() >= deadline - 0.1:
-                            last_err = "pow_budget"
-                            break
-                        last_err = "solve_sha_fail"
+                    ch = r.json()
+                    if not isinstance(ch, dict) or "bits" not in ch:
+                        last_err = "tick_a_bad_json"
                         continue
-                if _budget_left() <= 0.3:
-                    last_err = "pow_budget"
-                    break
-                payload = {
-                    "challenge": ch.get("challenge"),
-                    "salt": salt,
-                    "bits": bits,
-                    "exp": ch.get("exp"),
-                    "sig": ch.get("sig"),
-                    "nonce": nonce,
-                }
-                if ch.get("alg") is not None:
-                    payload["alg"] = ch.get("alg")
-                if ch.get("spec") is not None:
-                    payload["spec"] = ch.get("spec")
-                to = _tick_to()
-                r2 = _req("POST", api + "/v1/ui/tick/b", json=payload)
-                r2 = self._webview_if_challenge(
-                    "POST", api + "/v1/ui/tick/b", r2,
-                    headers=hdrs, timeout=to, json_body=payload)
-                if r2 is None or getattr(r2, "status_code", 0) \
-                        not in (200, 204):
-                    last_err = "tick_b_%s" % getattr(r2, "status_code", 0)
-                    continue
-                token = None
-                try:
-                    token = r2.cookies.get("fc_pow")
-                except Exception:
-                    token = None
-                if not token:
-                    sc = _to_text(
-                        (getattr(r2, "headers", None) or {}).get(
-                            "Set-Cookie") or "")
-                    m = re.search(r"fc_pow=([^;,\s]+)", sc)
-                    if m:
-                        token = m.group(1)
-                if not token:
+                    bits = int(ch["bits"])
+                    salt = str(ch.get("salt") or "")
+                    alg = _to_text(ch.get("alg") or "")
+                    spec = _to_text(ch.get("spec") or "")
+                    # 解题截止：exp 前 5s 停，防解完即过期（TTL 实测 120s）
+                    deadline = None
                     try:
-                        if self.s is not None:
-                            token = self.s.cookies.get("fc_pow")
+                        exp_i = int(ch.get("exp") or 0)
+                        if exp_i > 0:
+                            deadline = exp_i - 5
+                            if time.time() >= deadline:
+                                last_err = "exp_expired"
+                                continue
+                    except Exception:
+                        pass
+                    nonce = None
+                    if alg == "v2" and spec:
+                        nonce = self._pow_solve_v2(
+                            salt, spec, bits, deadline=deadline)
+                        if nonce is None:
+                            last_err = "solve_v2_fail"
+                            continue
+                    else:
+                        prefix = (salt + ":").encode("utf-8")
+                        for cand in range(30000000):
+                            if deadline is not None \
+                                    and time.time() >= deadline:
+                                break
+                            h = hashlib.sha256(
+                                prefix + str(cand).encode("utf-8")).digest()
+                            full, rem = divmod(bits, 8)
+                            if ((not full or h[:full] == b"\x00" * full)
+                                    and (not rem
+                                         or (h[full] >> (8 - rem)) == 0)):
+                                nonce = cand
+                                break
+                        if nonce is None:
+                            last_err = "solve_sha_fail"
+                            continue
+                    payload = {
+                        "challenge": ch.get("challenge"),
+                        "salt": salt,
+                        "bits": bits,
+                        "exp": ch.get("exp"),
+                        "sig": ch.get("sig"),
+                        "nonce": nonce,
+                    }
+                    if ch.get("alg") is not None:
+                        payload["alg"] = ch.get("alg")
+                    if ch.get("spec") is not None:
+                        payload["spec"] = ch.get("spec")
+                    r2 = _req("POST", api + "/v1/ui/tick/b", json=payload)
+                    r2 = self._webview_if_challenge(
+                        "POST", api + "/v1/ui/tick/b", r2,
+                        headers=hdrs, timeout=15, json_body=payload)
+                    if r2 is None or getattr(r2, "status_code", 0) \
+                            not in (200, 204):
+                        last_err = "tick_b_%s" % getattr(r2, "status_code", 0)
+                        continue
+                    token = None
+                    try:
+                        token = r2.cookies.get("fc_pow")
                     except Exception:
                         token = None
-                if not token:
-                    last_err = "no_fc_pow"
-                    continue
-                self._pow_cookie_full = "fc_pow=" + token
-                self._pow_last_err = ""
-                # 落盘 ttl = min(body ttl, Set-Cookie Max-Age, 默认1500)：
-                # body 实测 {"ttl":300}，Max-Age 可能 1800——取 min 防
-                # false-fresh（本地 exp 长于服务端实际有效期，下次 428 再解）。
-                ttl = 1500
-                try:
-                    sc = _to_text(
-                        (getattr(r2, "headers", None) or {}).get(
-                            "Set-Cookie") or "")
-                    m = re.search(r"Max-Age=(\d+)", sc, re.I)
-                    if m:
-                        ttl = int(m.group(1))
-                except Exception:
-                    pass
-                try:
-                    jd2 = r2.json()
-                    if isinstance(jd2, dict):
-                        bt = _safe_int(jd2.get("ttl"), 0)
-                        if bt > 0:
-                            ttl = min(ttl, bt)
-                except Exception:
-                    pass
-                self._save_pow_session(self._pow_cookie_full, ttl)
-                return True
-            self._pow_last_err = last_err or "unknown"
-            return False
-        except Exception as e:
-            self._pow_last_err = "exc_%s" % type(e).__name__
-            return False
-
-    def _load_pow_session(self):
-        """跨实例/跨重启恢复 fc_pow：单次解题实测 5–50s，盒子更慢。"""
-        now = time.time()
-        with _MOD_PROBE_LOCK:
-            cookie = _to_text(_MOD_POW.get("cookie") or "")
-            exp = float(_MOD_POW.get("exp") or 0)
-        if cookie and exp > now + 5:
-            self._pow_cookie_full = cookie
-            return
-        try:
-            with open(POW_SESSION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            cookie = _to_text((data or {}).get("cookie") or "")
-            exp = float((data or {}).get("exp") or 0)
-            if cookie and exp > now + 5:
-                self._pow_cookie_full = cookie
-                with _MOD_PROBE_LOCK:
-                    _MOD_POW["cookie"] = cookie
-                    _MOD_POW["exp"] = exp
-        except Exception:
-            pass
-
-    def _save_pow_session(self, cookie, ttl=1500):
-        """落盘 fc_pow（带服务端 Max-Age）：30 分钟内免重复解题。"""
-        cookie = _to_text(cookie or "")
-        if not cookie:
-            return
-        exp = time.time() + max(60, _safe_int(ttl, 1500))
-        with _MOD_PROBE_LOCK:
-            _MOD_POW["cookie"] = cookie
-            _MOD_POW["exp"] = exp
-        try:
-            tmp = POW_SESSION_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"cookie": cookie, "exp": exp}, f,
-                          ensure_ascii=False)
-            os.replace(tmp, POW_SESSION_FILE)
-        except Exception:
-            pass
+                    if not token:
+                        sc = _to_text(
+                            (getattr(r2, "headers", None) or {}).get(
+                                "Set-Cookie") or "")
+                        m = re.search(r"fc_pow=([^;,\s]+)", sc)
+                        if m:
+                            token = m.group(1)
+                    if not token:
+                        try:
+                            if self.s is not None:
+                                token = self.s.cookies.get("fc_pow")
+                        except Exception:
+                            token = None
+                    if not token:
+                        last_err = "no_fc_pow"
+                        continue
+                    self._pow_cookie_full = "fc_pow=" + token
+                    self._pow_last_err = ""
+                    # 按服务端 Max-Age 落盘（实测 1800s）：本次解题 5–50s，
+                    # 盒子重建实例/重启后不再重复解题
+                    ttl = 1500
+                    try:
+                        sc = _to_text(
+                            (getattr(r2, "headers", None) or {}).get(
+                                "Set-Cookie") or "")
+                        m = re.search(r"Max-Age=(\d+)", sc, re.I)
+                        if m:
+                            ttl = int(m.group(1))
+                    except Exception:
+                        pass
+                    self._save_pow_session(self._pow_cookie_full, ttl)
+                    return True
+                self._pow_last_err = last_err or "unknown"
+                return False
+            except Exception as e:
+                self._pow_last_err = "exc_%s" % type(e).__name__
+                return False
 
     def _merge_pow_cookie(self, hdrs):
         """把已求解的 fc_pow 并入请求 Cookie 头（显式 Cookie 会盖掉会话 jar）。"""
@@ -2800,6 +2683,46 @@ process.stdout.write(String(d.nonce));
         except Exception:
             pass
 
+    def _load_pow_session(self):
+        """跨实例/跨重启恢复 fc_pow：单次解题实测 5–50s，盒子更慢。"""
+        now = time.time()
+        with _MOD_PROBE_LOCK:
+            cookie = _to_text(_MOD_POW.get("cookie") or "")
+            exp = float(_MOD_POW.get("exp") or 0)
+        if cookie and exp > now + 5:
+            self._pow_cookie_full = cookie
+            return
+        try:
+            with open(POW_SESSION_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            cookie = _to_text((data or {}).get("cookie") or "")
+            exp = float((data or {}).get("exp") or 0)
+            if cookie and exp > now + 5:
+                self._pow_cookie_full = cookie
+                with _MOD_PROBE_LOCK:
+                    _MOD_POW["cookie"] = cookie
+                    _MOD_POW["exp"] = exp
+        except Exception:
+            pass
+
+    def _save_pow_session(self, cookie, ttl=1500):
+        """落盘 fc_pow（带服务端 Max-Age）：30 分钟内免重复解题。"""
+        cookie = _to_text(cookie or "")
+        if not cookie:
+            return
+        exp = time.time() + max(60, _safe_int(ttl, 1500))
+        with _MOD_PROBE_LOCK:
+            _MOD_POW["cookie"] = cookie
+            _MOD_POW["exp"] = exp
+        try:
+            tmp = POW_SESSION_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"cookie": cookie, "exp": exp}, f,
+                          ensure_ascii=False)
+            os.replace(tmp, POW_SESSION_FILE)
+        except Exception:
+            pass
+
     def _auth_refresh(self):
         """401 登录要求：POST /v1/auth/login，会话 Cookie 写入 Session 与显式 Cookie。"""
         if not self.auth_username or not self.auth_password:
@@ -2925,25 +2848,8 @@ process.stdout.write(String(d.nonce));
         无指纹用 okhttp 头，403/HTML 再换头重试一次。
         428 CAPTCHA_REQUIRED：自动 cap/a+图解+cap/b 换 fc_hpass 后重试一次。
         428 POW_REQUIRED：自动 tick/a+tick/b 换 fc_pow 后重试一次。
-        401 LOGIN_REQUIRED：有账号配置时自动登录并携带新会话重试一次。
-        v1.9.16 _budget_deadline：详情硬预算（_detail_work 设 t0+16）。
-        入口预算尽快速失败；t 按剩余收口；428 解题把 deadline 传给
-        _pow_refresh——原 POW 只受挑战 exp(~120s) 约束，会话过期后单次
-        解题 5–50s 可把 16s 预算穿到 60s+（首点转圈根因之一）。"""
+        401 LOGIN_REQUIRED：有账号配置时自动登录并携带新会话重试一次。"""
         t = timeout or self.timeout
-        deadline = getattr(self, "_budget_deadline", None)
-        try:
-            deadline = float(deadline) if deadline else None
-        except Exception:
-            deadline = None
-        if deadline is not None:
-            left = deadline - time.time()
-            if left <= 0.3:
-                self._diag_local.error = "budget_exceeded"
-                self._diag_local.webview_error = ""
-                self._diag_local.url = url
-                return {} if as_json else []
-            t = max(1.0, min(float(t), left))
         self._diag_local.error = ""
         self._diag_local.webview_error = ""
         self._diag_local.url = url
@@ -2958,9 +2864,6 @@ process.stdout.write(String(d.nonce));
             alt = dict(LIST_HEADERS_PLAIN)
         else:
             alt = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
-        # clearance 绑 UA：备用头也必须用会话 UA，否则第二跳必 403
-        if "cf_clearance=" in _to_text(self.cookie) and self._webview_ua:
-            alt["User-Agent"] = self._webview_ua
         if _to_text(self.cookie):
             alt["Cookie"] = self.cookie
         if headers:
@@ -3036,15 +2939,7 @@ process.stdout.write(String(d.nonce));
                                 "captcha_required:" + last_err
                                 if last_err else "captcha_required")
                         if code == "POW_REQUIRED":
-                            # 服务端拒了本地 fc_pow（false-fresh：本地 exp
-                            # 尚未到但服务端已不认）→ 先失效本地会话，避免
-                            # _pow_refresh 失败后 _pow_fresh 仍报新鲜。
-                            with _MOD_PROBE_LOCK:
-                                _MOD_POW["cookie"] = ""
-                                _MOD_POW["exp"] = 0.0
-                                _MOD_POW.pop("fail_until", None)
-                            if not pow_done and self._pow_refresh(
-                                    deadline=deadline):
+                            if not pow_done and self._pow_refresh():
                                 pow_done = True
                                 hdrs = self._merge_pow_cookie(hdrs)
                                 continue
@@ -3114,14 +3009,10 @@ process.stdout.write(String(d.nonce));
                     # JSON null/标量不是合法载荷
                     return None, "empty_json"
                 except Exception as e:
-                    msg = _to_text(e) or type(e).__name__
-                    # 连接类错误（代理不通/超时/DNS）：重试与换头无意义，立即失败
-                    if _is_conn_err(msg):
-                        return None, msg
                     if i < HTTP_RETRY:
                         time.sleep(HTTP_RETRY_DELAY)
                         continue
-                    return None, msg
+                    return None, _to_text(e) or type(e).__name__
             return None, "retries_exhausted"
 
         errors = []
@@ -3134,9 +3025,6 @@ process.stdout.write(String(d.nonce));
                 errors.append(_err)
             # 429 为 IP 级限流，换请求头无意义：停止后续 attempts，限流期请求量减半
             if _err == "rate_limited_429":
-                break
-            # 连接类错误换头同样无意义：快速失败，诊断卡在 OK 超时前返回
-            if _is_conn_err(_err):
                 break
         web_error = _to_text(getattr(self._diag_local, "webview_error", ""))
         if web_error:
@@ -3270,23 +3158,13 @@ process.stdout.write(String(d.nonce));
         return ""
 
     def _api_get(self, path, params=None, timeout=None):
-        """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）。
-        v1.9.16 failover 前查 _budget_deadline：预算尽不再切域重打。"""
+        """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）。"""
         data = self._http_get(self._api_base() + path, params=params,
                               timeout=timeout)
         if not data:
             # 429 为 IP 级限流：换域名不会改变客户端 IP，不再叠加请求
             if "rate_limited_429" in _to_text(
                     getattr(self._diag_local, "error", "")):
-                return {}
-            dl = getattr(self, "_budget_deadline", None)
-            try:
-                dl = float(dl) if dl else None
-            except Exception:
-                dl = None
-            if dl is not None and time.time() >= dl - 0.3:
-                if not _to_text(getattr(self._diag_local, "error", "")):
-                    self._diag_local.error = "budget_exceeded"
                 return {}
             alt = self._base_failover("api")
             if alt:
@@ -3723,8 +3601,7 @@ process.stdout.write(String(d.nonce));
                 ) else None
             if mod_lg:
                 self._diag_local.error = ""
-                return self._home_diagnostic({"list": mod_lg},
-                                             "首页推荐")
+                return self._home_diagnostic({"list": mod_lg}, "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
         except Exception as e:
             self._diag_local.error = ("homeVideo %s: %s" % (
@@ -3742,8 +3619,7 @@ process.stdout.write(String(d.nonce));
                 ) else None
             if mod_lg:
                 self._diag_local.error = ""
-                return self._home_diagnostic({"list": mod_lg},
-                                             "首页推荐")
+                return self._home_diagnostic({"list": mod_lg}, "首页推荐")
             return self._home_diagnostic({"list": []}, "首页推荐")
 
     def _list_params(self, fs, page, limit=None):
@@ -4346,11 +4222,10 @@ process.stdout.write(String(d.nonce));
                 "limit": len(out), "total": total or len(out)}
 
     # ---------- 磁力 / 预览 / 在线解析 ----------
-    def _work_links(self, code, number="", res_token="", timeout=None):
+    def _work_links(self, code, number="", res_token=""):
         """GET /v1/ui/res?code=&rt= → [{kind, uri, size_bytes, seeders, ...}]，120s 缓存。
         FANZA 磁力挂在 code（番号）上，不是 work id。
-        rt = work.res_token（网页 links(code, rt) 同源），缺则 403 RES_TOKEN_REQUIRED。
-        v1.9.15 timeout：详情硬预算内按剩余时间收口，缺省走 self.timeout。"""
+        rt = work.res_token（网页 links(code, rt) 同源），缺则 403 RES_TOKEN_REQUIRED。"""
         code = _to_text(code or number).strip()
         if not code:
             return []
@@ -4362,7 +4237,7 @@ process.stdout.write(String(d.nonce));
         rt = _to_text(res_token or "").strip()
         if rt:
             params["rt"] = rt
-        data = self._api_get("/v1/ui/res", params, timeout=timeout)
+        data = self._api_get("/v1/ui/res", params)
         return self._links_from_payload(code, data)
 
     def _links_from_payload(self, code, data):
@@ -4371,16 +4246,8 @@ process.stdout.write(String(d.nonce));
         code = _to_text(code or "").strip()
         if not code:
             return []
-        # 接口失败 / {"error":...} / 非法响应：写 meta status=error 供详情
-        # 渲染「磁力获取失败」，不再误报「暂无磁力」；仍不写 120s 缓存
-        #（避免抖动后空窗两分钟）。
+        # 接口失败 / {"error":...} / 非法响应：不写 120s 缓存，避免抖动后空窗两分钟
         if not isinstance(data, dict) or "error" in data or "links" not in data:
-            meta = getattr(self, "_links_meta", None)
-            if meta is None:
-                self._links_meta = {}
-                meta = self._links_meta
-            meta[code] = {"status": "error", "other_works": 0,
-                          "refreshing": False}
             return []
         now = time.time()
         # 网页端磁力是异步抓取队列：status ∈ hit/cooldown/disabled/queued/pending/
@@ -4421,9 +4288,8 @@ process.stdout.write(String(d.nonce));
             self._lru_put(self._magnets_cache, code, (now, out))
         return out
 
-    def _get_work(self, vid, force=False, timeout=None):
-        """GET /v1/ui/c/{id}，300s 缓存；失败返回 {}。
-        v1.9.15 timeout：详情硬预算内按剩余时间收口，缺省走 self.timeout。"""
+    def _get_work(self, vid, force=False):
+        """GET /v1/ui/c/{id}，300s 缓存；失败返回 {}。"""
         vid = _to_text(vid)
         if not vid:
             return {}
@@ -4431,30 +4297,16 @@ process.stdout.write(String(d.nonce));
         hit = self._work_cache.get(vid)
         if hit and not force and now - hit[0] < 300:
             return hit[1]
-        data = self._api_get("/v1/ui/c/" + quote(vid, safe=""),
-                             timeout=timeout)
+        data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
         work = data if isinstance(data, dict) else {}
-        # 首点失败单次重试（429 不重试）：error 载荷不入成功缓存。
-        # v1.9.16 重试前查 _budget_deadline：预算尽不再叠 0.4s+第二跳。
+        # 首点失败单次重试（429 不重试）：error 载荷不入成功缓存
         if (not work or work.get("error")) \
                 and "rate_limited_429" not in _to_text(
                     getattr(self._diag_local, "error", "")):
-            dl = getattr(self, "_budget_deadline", None)
-            try:
-                dl = float(dl) if dl else None
-            except Exception:
-                dl = None
-            if dl is not None and time.time() >= dl - 1.0:
-                if work and work.get("error"):
-                    pass
-                elif not _to_text(getattr(self._diag_local, "error", "")):
-                    self._diag_local.error = "budget_exceeded"
-            else:
-                time.sleep(0.4)
-                self._diag_local.error = ""
-                data = self._api_get("/v1/ui/c/" + quote(vid, safe=""),
-                                     timeout=timeout)
-                work = data if isinstance(data, dict) else {}
+            time.sleep(0.4)
+            self._diag_local.error = ""
+            data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
+            work = data if isinstance(data, dict) else {}
         if work:
             self._cache_work(vid, work)
         return work
@@ -4505,22 +4357,15 @@ process.stdout.write(String(d.nonce));
             return {}, None
         payload = getattr(resp, "payload", None)
         if not isinstance(payload, dict):
-            # v1.9.15 静默失败补落点：原先直接 return，_bundle_err 不写，
-            # 详情正文只剩「已用列表缓存」，无从判断是 payload 坏还是没数据。
-            self._bundle_err = "bundle_payload_invalid"
             return {}, None
         first = payload.get("first")
         if not isinstance(first, dict):
-            self._bundle_err = "bundle_first_missing"
             return {}, None
         try:
             work = json.loads(_to_text(first.get("text")) or "{}")
         except Exception:
             work = {}
         if not isinstance(work, dict) or "error" in work:
-            self._bundle_err = ("bundle_work_error: %s" % _to_text(
-                (work or {}).get("error") if isinstance(work, dict)
-                else work))[:200]
             return {}, None
         code = _to_text(work.get("code") or "")
         if work:
@@ -5069,53 +4914,6 @@ process.stdout.write(String(d.nonce));
         return result
 
     # ---------- 详情 ----------
-    def _pow_fresh(self, margin=10):
-        """fc_pow 会话是否仍有效（exp > now+margin）；顺带把有效会话装入实例。"""
-        now = time.time()
-        with _MOD_PROBE_LOCK:
-            exp = float(_MOD_POW.get("exp") or 0)
-            cookie = _to_text(_MOD_POW.get("cookie") or "")
-        if cookie and exp > now + margin:
-            if not self._pow_cookie_full:
-                self._pow_cookie_full = cookie
-            return True
-        try:
-            with open(POW_SESSION_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            cookie = _to_text((data or {}).get("cookie") or "")
-            exp = float((data or {}).get("exp") or 0)
-            if cookie and exp > now + margin:
-                self._pow_cookie_full = cookie
-                with _MOD_PROBE_LOCK:
-                    _MOD_POW["cookie"] = cookie
-                    _MOD_POW["exp"] = exp
-                return True
-        except Exception:
-            pass
-        return False
-
-    def _ensure_pow_fresh(self, timeout=90):
-        """详情入口预热 fc_pow：过期则先解题（独立于 16s 详情预算），
-        保证磁力 /v1/ui/res 可取。v1.9.18 预算 40→90s——bits=14 的 v2
-        实测 >40s 必 pow_budget（bits=10 ~4–12s）；失败后 20s 负缓存，
-        同进程重复 detail 不再连烧多段预算（自检 4 次 detail × 40s 超
-        180s 根因）。失败不阻断详情（降级无磁力仍出预览/在线）。"""
-        try:
-            if self._pow_fresh():
-                return True
-            with _MOD_PROBE_LOCK:
-                fail_until = float(_MOD_POW.get("fail_until") or 0.0)
-            if time.time() < fail_until:
-                return False
-            # 显式 deadline：此时尚未挂 _budget_deadline，不读实例预算
-            ok = bool(self._pow_refresh(deadline=time.time() + float(timeout)))
-            if not ok:
-                with _MOD_PROBE_LOCK:
-                    _MOD_POW["fail_until"] = time.time() + 20.0
-            return ok
-        except Exception:
-            return False
-
     def detailContent(self, ids):
         # Python 异常不得穿 Chaquopy/Java 边界（对齐 categoryContent v1.7.3）
         # 入口清 stale error：同线程上一请求残留的 error 不得污染本次诊断
@@ -5124,8 +4922,6 @@ process.stdout.write(String(d.nonce));
             vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids else str(ids or "")
             if not vid:
                 return {"list": []}
-            # v1.9.17 POW 预热：过期先解题（独立预算），再进 _detail_work 16s 预算
-            self._ensure_pow_fresh()
             # 女优/厂商实体（ent:kind:id）→ 作品选集详情
             if vid.startswith("ent:"):
                 return self._home_diagnostic(self._entity_detail(vid), "实体详情")
@@ -5138,9 +4934,6 @@ process.stdout.write(String(d.nonce));
             self._diag_local.error = ("detail %s: %s" % (
                 type(e).__name__, _to_text(e)))[:500]
             return self._home_diagnostic({"list": []}, "详情")
-        finally:
-            # v1.9.16 详情出口清预算：防 stale deadline 泄漏到首页/分类请求
-            self._budget_deadline = None
 
     def _detail_work(self, vid):
         # 设备端（无 TLS 指纹）先走「一次 WebView 取齐 work+磁力」：AV 详情两跳
@@ -5150,58 +4943,33 @@ process.stdout.write(String(d.nonce));
         work, bundle_links = {}, None
         used_bundle = False
         t0 = time.time()
-        # v1.9.15 全程 16s 硬预算：原 8s/14s 门只挡「何时开始」不挡「跑多久」，
-        # HTTP 回退链（每 header 变体 webview 挑战≈timeout+8 ×2 ×failover ×重试）
-        # 可轻松堆到 60s+。各步按剩余时间传 timeout，预算耗尽即收口出 meta。
-        deadline = t0 + 16.0
-        # v1.9.16 把绝对预算挂到实例：_http_get/_pow_refresh/_api_get/_get_work
-        # 统一读 self._budget_deadline，POW 解题不再只受挑战 exp(~120s) 约束。
-        self._budget_deadline = deadline
-
-        def _rem():
-            return deadline - time.time()
-
         self._bundle_err = ""
+        # 已导入浏览器 cf_clearance + 对应 UA 时，直连就能过 CF，不必再开 WebView
+        has_clearance = ("cf_clearance=" in _to_text(self.cookie)
+                         and bool(self._ext_ua))
         device_mode = (jclass is not None and dynamic_proxy is not None
-                       and not self._has_impersonate())
+                       and not self._has_impersonate()
+                       and not has_clearance)
         if device_mode:
             # 300s 内重复进同一个详情直接读缓存，不再开 WebView（电视上返回再点很常见）
             hit = self._work_cache.get(_to_text(vid))
             if hit and time.time() - hit[0] < 300:
-                # v1.9.15 work 缓存单独命中即用：磁力 miss 不再整段重跑 bundle
-                #（原 1.9.11 要求 work+磁力双命中，磁力仅稳定态写 120s，
-                #  二次点击常被迫重跑完整 WebView——「点 2 次也不一定出来」根因）。
-                work = hit[1] or {}
-                code_hit = _to_text((work.get("code") or ""))
+                code_hit = _to_text((hit[1] or {}).get("code") or "")
                 mh = self._magnets_cache.get(code_hit) if code_hit else None
                 if mh and time.time() - mh[0] < 120:
-                    bundle_links, used_bundle = mh[1], True
-                # work 有、磁力 miss：used_bundle 保持 False → 下方按预算走 _work_links
+                    work, bundle_links, used_bundle = hit[1], mh[1], True
             if not work:
-                rem = _rem()
-                # bundle 预算：timeout+8+2(轮询宽限) ≤ rem → timeout ≤ rem-10
-                if rem >= 11.0:
-                    wv_to = max(4, min(12, int(rem - 10)))
-                    work, bundle_links = self._webview_detail_bundle(
-                        vid, timeout=wv_to)
-                    used_bundle = bool(work)
-                else:
-                    self._bundle_err = "budget"
+                work, bundle_links = self._webview_detail_bundle(vid)
+                used_bundle = bool(work)
         if not work:
             # 回退原逐请求路径，但要留时间余量：合并已花掉十几秒时再走两跳
             # WebView，只会把总时长推到客户端硬超时，等于白干。
-            rem = _rem()
-            if rem >= 5.0:
-                work = self._get_work(
-                    vid, timeout=max(3, min(10, int(rem - 4))))
+            if time.time() - t0 < 8.0:
+                work = self._get_work(vid)
             bundle_links = None
         cache = self._vid_meta.get(vid) or {}
         if not work and not cache:
-            # v1.9.15：work 空且无列表 meta 时必须落一个可读 error，
-            # 否则 _home_diagnostic 因 error 为空直接回空 list（白页无落点）。
-            if not _to_text(getattr(self._diag_local, "error", "")):
-                self._diag_local.error = _to_text(
-                    getattr(self, "_bundle_err", "")) or "detail_empty_no_meta"
+            # API 失败时 _http_get 已写 _diag_local.error；空详情出诊断卡而非白页
             return self._home_diagnostic({"list": []}, "详情")
 
         number = _to_text(work.get("code") or cache.get("number") or "")
@@ -5275,25 +5043,12 @@ process.stdout.write(String(d.nonce));
             # 合并抓取已经跑过：磁力要么已带回，要么那跳失败（None）。
             # 不再补发 /v1/ui/res——否则又建一个 WebView，等于把省下的往返花回去。
             links = bundle_links or []
-        elif number and _rem() >= 3.0:
-            # v1.9.15 按剩余预算取磁力（原 14s 只挡开始不挡时长）；
-            # work 缓存命中但磁力 miss 时走这里，单发 HTTP 不再重跑 bundle。
+        elif number and (not device_mode or time.time() - t0 < 14.0):
             links = self._work_links(
-                number, res_token=_to_text(work.get("res_token") or ""),
-                timeout=max(2, min(8, int(_rem() - 1))))
+                number, res_token=_to_text(work.get("res_token") or ""))
         else:
-            # 预算耗尽：不再开新请求，按剩余出 meta 详情。
+            # 已经耗掉大半预算：再开 WebView 只会把总时长推过客户端超时
             links = []
-            if number and not used_bundle:
-                # 有番号但没取磁力：标 timeout 状态，正文显示「稍后重试」，
-                # 不误报「暂无磁力（源站未提供）」。
-                meta = getattr(self, "_links_meta", None)
-                if meta is None:
-                    self._links_meta = {}
-                    meta = self._links_meta
-                if number not in meta:
-                    meta[number] = {"status": "timeout", "other_works": 0,
-                                    "refreshing": False}
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
@@ -5349,8 +5104,6 @@ process.stdout.write(String(d.nonce));
                 info_lines.append("磁力服务未开放")
             elif st == "wv_error":
                 info_lines.append("磁力获取失败（详情已加载，磁链请求未通过）")
-            elif st == "error":
-                info_lines.append("磁力获取失败（接口异常，稍后重试）")
             else:
                 msg = "暂无磁力（源站未提供磁链）"
                 if _safe_int(lm.get("other_works"), 0) > 0:
