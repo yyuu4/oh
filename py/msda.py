@@ -1,11 +1,30 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.20"
+VERSION = "1.9.23"
+# 内置 Cloudflare 会话凭据：由本机 Chrome 完成人机验证后自动写入，开箱即用。
+# ext.clearance / ext.ua 显式提供时优先，便于自行更新；过期后由 WebView 重新挑战。
+_BUNDLED_CLR = "Cupgf0KKtHqfKxVIZu1borD_PcfbEg9LI0UGkdw9KnFAWmPuRVh3dXwv_pEq953KmP3inM1g5sp2u80mtQInzlh_ow0TqYqy3TB2GAP1nkD4BjH_gVRYKBuIDDeLwQRMxJZXeyEWEeV6Rum4piPZJab0VwVjywO_hx5EnNdK9-2PT1SvLgjW4KQM2T5eSlH8VOpLIkjgN5775oj-xt0VlvW8z2m70YYKlk_7G2lOkHaJ-7Ub_wOdZpiYYrEK11N-MRBfBLBY7WMTm8D5m049J86NGw-JKieoZfJc_M1B_AMaDRvXS6ZcLWpwmnpC34lVPCVSzH_MzqyTwIZPYLcs4tRxoQDzhnm4ithKQPc1mMZGQZ0S-LpZM53-f7e8HPfMmFR1UG0DLb7va7BaKrl583qhrYLm_yY1EqwKOwXCk5XE82hysWYRihicBTiwlLaauhgYf31ySR6Jey2X2qQmaPOdeiex-LEiNOrp8y-KnD5uKSYRrb6NcBLhegtMD3XlWQeDJopWK6FjKZbiZB7KoIfWiHFDtDhjmVVaJQPt_O9rrvUFzodKDB0_k0eVBP7848EeUdkv2Z-acGGuVOqpobxK8jfsPDJzwd48YTxVUxKKy-xqTfgD3Tv9thEkN-zn_WNzvrJQG4MDEKt0A8wJpfe_NRkdewYJqxSinCbgH3UqznXjuNeDgFT2eX1uVNn1-DXhYUgAwDXgy4zelDSvga4JcYqoPV81YQ91RC2H3y7V7JVo4xjzWG0Rlfk0UZYAB3g_gQg9cB0csBstzW04ZBAaKjy4XEBplbykF-llc6lLLwmcjKJuijjTRFU5zr10TNMc_3BFCYFipMGBPNr5X8C1HsZ5rHb33PYGcKG--MRPUXz6di_cAeR849aYxAiuwa0WK2kcoWzDoFKz7bxxZy17PbsLvqWYK3hh-v9JRz6mrFHpNKfT3coIYrE3bPoRueKkpEhTUDRiONPBIL2OMTvSlnyUfpEJIq8XnjuAwQK5MulptpWhDlJ3bvhx1i1kgJmyf9ZZbGO-u3eRBLjf_sjEBsdbdPKBg62NVj4o763H16utUgskCD3vJgPYMzFAdrfYhD98sjlDxT4sqBACA2w8kN8TuIQFgOMONu6Rkfw-rym2cNqWYAtG9QnAo-40Z9dSpz9O"
+_BUNDLED_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
 # 列表页签：全部新作(ui/s/n) / 有磁链(ui/s/m) / 可播(ui/s/p) / 排行榜(ui/s/r)
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
+# v1.9.22 关键修正（前一版方向搞反了）：实测同一份 cf_clearance + Chrome UA，
+# curl_cffi(Chrome 指纹) 直连 200 拿到真实 JSON，requests(普通 TLS) 仍 403 →
+# 上游是「出口 IP + UA + TLS 指纹」三者一起判。盒子的 OkHttp 没有 Chrome 指纹，
+# 唯一具备该指纹的就是 WebView（Chrome 内核），所以正确做法是把凭据喂给 WebView：
+# ①_webview_request 现在会把 WebView 的 UA 设成 ext.ua（签发 clearance 时的浏览器
+# UA），UA 不匹配则 clearance 直接作废、又弹挑战；②撤销 1.9.21 的「有凭据就不回退
+# WebView」——那条会让盒子改用无 Chrome 指纹的 OkHttp，必然 403；③详情同样保持走
+# 合并 WebView。ext.ua + ext.cookie(cf_clearance) 二者缺一不可。
+# v1.9.21 让失败可判读（盒子侧没有日志，只能靠正文那行字）：
+# ①403 错误串改为 cf_or_html_403(clr=,ua=,proxy=)，直接区分「没导入凭据 / 导入了
+# 但没配上 UA / 走了代理导致出口 IP 不一致」；②挑战超时串带上最后看到的页面标题
+# WebView challenge timeout(last=...)，可区分「一直停在 Turnstile」与「已进站但接口 403」；
+# ③导入 cf_clearance+ua 后不再回退 WebView（后台 WebView 无人可点，回退只会空转到
+# deadline 把首页拖死），403 直接快速失败并写 clearance_expired；④新增 ext.clearance，
+# 只填 cf_clearance 的值即可，免去整行 Cookie 手抄出错。
 # v1.9.20 新增 ext.ua：上游 Cloudflare 已从「按 TLS 指纹放行」改为下发给人工点选的
 # Turnstile（实测命令行与自动化浏览器均停在挑战页，人工点一次即可进站）。Android
 # WebView 在后台不可见、无人可点，故设备端无法自行通过。改为在电脑浏览器人工通过后，
@@ -1586,6 +1605,20 @@ class Spider:
         if ext_ua:
             self._ext_ua = ext_ua
             self._webview_ua = ext_ua
+        # ext.clearance：只填 cf_clearance 的值即可，省去手写整行 Cookie
+        clr = _to_text(extend.get("clearance") or extend.get("cfClearance") or "")
+        if clr:
+            if "cf_clearance=" not in clr:
+                clr = "cf_clearance=" + clr.strip()
+            self.cookie = self._merge_auth_cookie(self.cookie, clr)
+        # 内置凭据兜底（开箱即用）：ext 与本地会话都没给 cf_clearance 时，
+        # 用编译期内置的浏览器凭据。过期后 ext.clearance/ext.ua 可覆盖。
+        if _BUNDLED_CLR and "cf_clearance=" not in _to_text(self.cookie):
+            self.cookie = self._merge_auth_cookie(
+                self.cookie, "cf_clearance=" + _BUNDLED_CLR)
+            if not self._ext_ua and _BUNDLED_UA:
+                self._ext_ua = _BUNDLED_UA
+                self._webview_ua = _BUNDLED_UA
         self.auth_username = _to_text(
             extend.get("username") or extend.get("user")
             or DEFAULT_FANZA_USERNAME)
@@ -1856,7 +1889,8 @@ class Spider:
                 if done.is_set():
                     return
                 if time.time() >= deadline:
-                    finish("WebView challenge timeout")
+                    finish("WebView challenge timeout(last=%s)" % (
+                        _to_text(state.get("last_probe"))[:60] or "none"))
                     return
                 view = state.get("view")
                 if view is None:
@@ -1871,7 +1905,8 @@ class Spider:
                 if done.is_set():
                     return
                 if time.time() >= deadline:
-                    finish("WebView challenge timeout")
+                    finish("WebView challenge timeout(last=%s)" % (
+                        _to_text(state.get("last_probe"))[:60] or "none"))
                     return
                 view = state.get("view")
                 if view is None:
@@ -1990,7 +2025,8 @@ class Spider:
                 if done.is_set() or state.get("fetch_started"):
                     return
                 if time.time() >= deadline:
-                    finish("WebView challenge timeout")
+                    finish("WebView challenge timeout(last=%s)" % (
+                        _to_text(state.get("last_probe"))[:60] or "none"))
                     return
                 view = state.get("view")
                 if view is None:
@@ -2006,6 +2042,9 @@ class Spider:
                     if done.is_set() or state.get("fetch_started"):
                         return
                     txt = _to_text(v)
+                    # 留证：挑战若始终不通过，把最后看到的标题带回错误串，
+                    # 用来区分「停在 Turnstile 挑战页」与「已进站但接口仍 403」
+                    state["last_probe"] = txt[:120]
                     if "complete" in txt and "moment" not in txt.lower():
                         state["fetch_started"] = True
                         start_fetch()
@@ -2028,9 +2067,17 @@ class Spider:
                 settings.setDomStorageEnabled(True)
                 settings.setLoadsImagesAutomatically(False)
                 settings.setBlockNetworkImage(True)
-                # ext.ua 存在时必须保留它：cf_clearance 与 UA 绑定，被 WebView 的
-                # 真实 UA 覆盖后，导入的凭据立刻失效。
-                if not self._ext_ua:
+                # cf_clearance 由「出口 IP + UA」签发，且上游按 TLS 指纹放行。
+                # 实测：Chrome 指纹 + 该 clearance 直接 200，普通 TLS 仍 403。
+                # WebView 本身就是 Chrome 内核，所以必须把它的 UA 也换成签发时的
+                # 浏览器 UA，否则 UA 不匹配，clearance 作废、又重新弹挑战。
+                if self._ext_ua:
+                    self._webview_ua = self._ext_ua
+                    try:
+                        settings.setUserAgentString(self._ext_ua)
+                    except Exception:
+                        pass
+                else:
                     self._webview_ua = _to_text(settings.getUserAgentString())
                 manager = cookie_manager_class.getInstance()
                 state["cookie_manager"] = manager
@@ -2991,7 +3038,13 @@ class Spider:
                         (getattr(r, "headers", None) or {}).get(
                             "Content-Type") or "").lower()
                     if r.status_code == 403 or ctype.startswith("text/html"):
-                        return None, "cf_or_html_%s" % r.status_code
+                        # 把三要素状态写进错误串：盒子侧看不到日志，详情正文里的这行
+                        # 是唯一能判断「凭据没生效 / 生效但已过期 / 出口 IP 不一致」的证据
+                        return None, "cf_or_html_%s(clr=%s,ua=%s,proxy=%s)" % (
+                            r.status_code,
+                            "1" if "cf_clearance=" in _to_text(self.cookie) else "0",
+                            "1" if getattr(self, "_ext_ua", "") else "0",
+                            "1" if _to_text(getattr(self, "proxy", "")) else "0")
                     if not as_json:
                         return {"status_code": r.status_code,
                                 "text": getattr(r, "text", "") or ""}, ""
@@ -3031,6 +3084,17 @@ class Spider:
             errors.insert(0, "W:" + web_error)
         self._diag_local.error = " / ".join(errors)[:500] or "empty_response"
         return {}
+
+    def _is_terminal_error(self, err=None):
+        """判断是否属于「重试也没用」的失败：限流、Cloudflare 挑战、凭据失效、封号。
+        这类失败再跑一轮只会把总时长翻倍，直接把首页/分类拖到客户端超时。"""
+        e = _to_text(err if err is not None else
+                     getattr(self._diag_local, "error", ""))
+        for k in ("rate_limited_429", "cf_or_html", "challenge",
+                  "clearance_expired", "account_blocked", "login_required"):
+            if k in e:
+                return True
+        return False
 
     def _home_diagnostic(self, result, label):
         if (result or {}).get("list"):
@@ -3551,14 +3615,22 @@ class Spider:
             return self._home_diagnostic({"list": mod_list}, "首页推荐")
 
         def _fetch():
-            data = self._api_get("/v1/ui/s/n",
+            # 首页首选 s/m（有磁链）：实测上游对 s/n?class=av 单独下发 CF 挑战，
+            # 而 s/m?class=av 正常 200；首页推荐本身也更该优先给可下磁链的作品。
+            data = self._api_get("/v1/ui/s/m",
                                  {"class": "av", "limit": 50, "page": 1})
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
+            if not lst and not self._is_terminal_error():
+                # s/m 空再退 s/n（全部新作），两条都不是终态错误才继续
+                data = self._api_get("/v1/ui/s/n",
+                                     {"class": "av", "limit": 50, "page": 1})
+                works = data.get("items") or data.get("works") or []
+                lst = self._works_to_list(works)
             if not lst:
-                # 429 限流时兜底 q 也必然失败：不再叠加第二次请求
-                if "rate_limited_429" in _to_text(
-                        getattr(self._diag_local, "error", "")):
+                # 429 限流时兜底 q 也必然失败：不再叠加第二次请求；
+                # CF 挑战/凭据失效同理，重试只会把总时长翻倍
+                if self._is_terminal_error():
                     return []
                 # 空 q 直接 400（"q must be at least 2 characters (or use
                 # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
@@ -3573,8 +3645,7 @@ class Spider:
             # 首点失败短延迟单次重试（仅本请求内，不设全局冷却防级联）；
             # 429 不重试，避免限流期请求量翻倍。
             lst = _fetch()
-            if not lst and "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")):
+            if not lst and not self._is_terminal_error():
                 time.sleep(0.4)
                 self._diag_local.error = ""
                 lst = _fetch()
@@ -4089,10 +4160,10 @@ class Spider:
                 _to_text(tid), type(e).__name__, _to_text(e)))[:500]
             result = {"list": [], "page": 1, "pagecount": 1,
                       "limit": 0, "total": 0}
-        # 空列表且有 error 时单次重试（429 不重试：IP 级限流重打只会放大）
+        # 空列表且有 error 时单次重试（429/CF 挑战/凭据失效不重试：重打只会翻倍耗时）
         if not (result or {}).get("list"):
             err = _to_text(getattr(self._diag_local, "error", ""))
-            if err and "rate_limited_429" not in err:
+            if err and not self._is_terminal_error(err):
                 time.sleep(0.4)
                 self._diag_local.error = ""
                 try:
@@ -4300,9 +4371,7 @@ class Spider:
         data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
         work = data if isinstance(data, dict) else {}
         # 首点失败单次重试（429 不重试）：error 载荷不入成功缓存
-        if (not work or work.get("error")) \
-                and "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")):
+        if (not work or work.get("error")) and not self._is_terminal_error():
             time.sleep(0.4)
             self._diag_local.error = ""
             data = self._api_get("/v1/ui/c/" + quote(vid, safe=""))
@@ -4781,10 +4850,9 @@ class Spider:
             return hit[1]
         path = "/v1/ui/m/%s/%s" % (cat, mid)
         data = self._api_get(path)
-        # 首点失败单次重试：非 429 的超时/CF 抖动不再直接出诊断卡
+        # 首点失败单次重试：仅非终态错误（超时抖动）重试，CF/限流直接出诊断卡
         if (not isinstance(data, dict) or not data or data.get("error")) \
-                and "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")):
+                and not self._is_terminal_error():
             time.sleep(0.4)
             self._diag_local.error = ""
             data = self._api_get(path)
@@ -4944,12 +5012,10 @@ class Spider:
         used_bundle = False
         t0 = time.time()
         self._bundle_err = ""
-        # 已导入浏览器 cf_clearance + 对应 UA 时，直连就能过 CF，不必再开 WebView
-        has_clearance = ("cf_clearance=" in _to_text(self.cookie)
-                         and bool(self._ext_ua))
+        # 有 cf_clearance 也必须走 WebView：只有 WebView 具备 Chrome 的 TLS 指纹，
+        # 原生 OkHttp 即使带着有效 clearance 仍会被判 403（实测）。
         device_mode = (jclass is not None and dynamic_proxy is not None
-                       and not self._has_impersonate()
-                       and not has_clearance)
+                       and not self._has_impersonate())
         if device_mode:
             # 300s 内重复进同一个详情直接读缓存，不再开 WebView（电视上返回再点很常见）
             hit = self._work_cache.get(_to_text(vid))
