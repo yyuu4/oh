@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.12"
+VERSION = "1.9.14"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
@@ -7,6 +7,8 @@ VERSION = "1.9.12"
 # 数据 API：fanza-api.fastcdn.dpdns.org/v1/ui/*；播放解析：站点 /api/rv/v1/resolve
 # 说明：Cloudflare 对普通 requests 直接 403；OK/Chaquopy 优先宿主原生 OkHttp，PC 优先 curl_cffi 指纹。
 # v1.9.12 主页/详情修复：①PROXY/PIC_PROXY 默认改直连（对齐 1.9.22，代理出口被 CF 整 IP 封）；②_load_wv_session 按 ts>1800s 不加载过期会话（过期 cf_clearance 必 403）；③_pow_solve_v2 接官方 pow.worker node 快路径，详情 428 秒解，一次出预览/在线/磁力/115离线。
+# v1.9.13 预览图与主页诊断：①国产/欧美列表+详情 preview_images 兼容 list[str]/str/裸 dict 并兜底 cover_url/image_url（旧仅认 list[0]，上游改形态整栏白图）；②homeVideoContent 两次取空且无 error 时补写 empty_home_items，200+空 items 不再静默空列表；③连接类错误强制 IPv4 重试一次（盒子 IPv6 出口坏时主页必挂）。
+# v1.9.14 诊断卡可见性（电视上网格单行裁切、旧截 240 全文不可见）：①正文组装 label+error+url+W:webview_error（url 旧从未入卡），content/desc/blurb 放全文上限 2000 不再 240；②按 ~48 字分片出多张卡（上限 12），网格逐卡可见，remarks 带 i/N；③点开任一张看同一全文，便于诊断。
 # v1.9.11 移植 1.9.17 高价值修复：①详情 bundle——设备端一次 WebView 两跳（/v1/ui/c 拿 work+res_token 再 /v1/ui/res 拿磁力），_links_from_payload 抽出复用，时间预算（work 回退 <8s、磁力 <14s），work 空但列表 meta 在出「详情接口未取到数据」，磁力跳失败标 wv_error 显示「磁力获取失败」；②首页 120s 成功缓存 + 600s last-good（实例+模块级）、分类/详情/mb 首点单次重试（429 不重试）、mb 详情 120s 缓存；③域名探测 4s + 120s 进程复用、429 不切域；④WebView 根页 robots.txt、轮询 150ms、403 最多恢复 2 次；⑤destroy 不清海报实例、homeContent 重注册；⑥POW fc_pow 按 Max-Age 落盘 ~/.msda_pow + 进程内 _MOD_POW 复用（单次解题 5–50s，30 分钟免重解）；⑦CAPTCHA 拼图解码加 Android BitmapFactory 兜底（OK/Chaquopy 无 Pillow 时 428 仍可自动过）。
 # v1.9.10 连接类错误快速失败（盒子偶发「找不到数据」）：_http_get 命中 timeout/connection refused/DNS 等连接类异常时不重试、不换头，立即写诊断返回——慢盒子最坏 12×20s≈240s 超时链会先被 OK 客户端掐成空列表；换头对代理/网络不通无意义（对齐 429 不换头）。
 # v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
@@ -177,6 +179,37 @@ _CONN_ERR_MARKERS = (
 def _is_conn_err(msg):
     m = _to_text(msg or "").lower()
     return any(k in m for k in _CONN_ERR_MARKERS)
+
+
+# v1.9.13 连接类错误强制 IPv4：盒子/沙箱 IPv6 出口坏时 getaddrinfo 仍回
+# AF_INET6 → 连接必挂且换头无意义；置 preferIPv4Stack + 限 AF_INET 后重试一次。
+_IPV4_FORCED = False
+
+
+def _force_ipv4():
+    """把后续 DNS 解析限到 IPv4（Python getaddrinfo + JVM preferIPv4Stack）。"""
+    global _IPV4_FORCED
+    if _IPV4_FORCED:
+        return
+    _IPV4_FORCED = True
+    try:
+        import socket as _sock
+        _orig = _sock.getaddrinfo
+
+        def _v4(host, port, family=0, type=0, proto=0, flags=0):
+            res = _orig(host, port, family, type, proto, flags)
+            only = [x for x in res if x[0] == _sock.AF_INET]
+            return only or res
+
+        _sock.getaddrinfo = _v4
+    except Exception:
+        pass
+    try:
+        if jclass is not None:
+            jclass("java.lang.System").setProperty(
+                "java.net.preferIPv4Stack", "true")
+    except Exception:
+        pass
 
 WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -2979,8 +3012,12 @@ class Spider:
                     return None, "empty_json"
                 except Exception as e:
                     msg = _to_text(e) or type(e).__name__
-                    # 连接类错误（代理不通/超时/DNS）：重试与换头无意义，立即失败
+                    # 连接类错误：先强制 IPv4 重试一次（IPv6 出口坏的盒子），
+                    # 已强制过仍失败才快速失败，避免换头空转吃穿客户端超时。
                     if _is_conn_err(msg):
+                        if not _IPV4_FORCED:
+                            _force_ipv4()
+                            continue
                         return None, msg
                     if i < HTTP_RETRY:
                         time.sleep(HTTP_RETRY_DELAY)
@@ -3015,27 +3052,64 @@ class Spider:
         if not error:
             return result
         out = dict(result or {})
-        # v1.9.1 诊断卡补全 vod 字段：客户端详情渲染需要 vod_play_from/
-        # vod_play_url 等键，缺键会白屏；空播放串表示无源，错误在 remarks。
-        msg = ("MSDA " + error)[:240]
-        out.update({
-            "list": [{
-                "vod_id": "diag:http",
-                "vod_name": msg,
+        # v1.9.14 诊断卡可见性（电视网格 vod_name 单行易被裁、旧截 240 看不到全文）：
+        # ①组装完整正文（label + error + url + W:webview_error），content/desc/blurb
+        #   放全文（上限 2000，不再 240）；②按 ~48 字分片出多张卡，网格逐卡可见；
+        # ③每张卡 remarks 带 i/N 与 label，点开任一张看全文。
+        url = _to_text(getattr(self._diag_local, "url", ""))
+        werr = _to_text(getattr(self._diag_local, "webview_error", ""))
+        body_parts = ["[%s]" % (label or "诊断"), error]
+        if werr:
+            body_parts.append("W:" + werr)
+        if url:
+            body_parts.append("url: " + url)
+        body = "\n".join(body_parts)
+        if len(body) > 2000:
+            body = body[:2000] + "…"
+        # 分片：优先按换行/空格断，中文无空格硬切 48
+        raw_lines = []
+        for para in body.split("\n"):
+            para = para.rstrip()
+            if not para:
+                continue
+            while len(para) > 48:
+                cut = para.rfind(" ", 1, 48)
+                if cut < 8:
+                    cut = 48
+                raw_lines.append(para[:cut])
+                para = para[cut:].lstrip()
+            if para:
+                raw_lines.append(para)
+        if not raw_lines:
+            raw_lines = [body or error]
+        # 上限 12 张防网格刷屏；截断时末卡标注
+        max_cards = 12
+        shown = raw_lines[:max_cards]
+        if len(raw_lines) > max_cards:
+            shown[-1] = (shown[-1] + " …共%d行" % len(raw_lines))[:80]
+        cards = []
+        total = len(shown)
+        for i, line in enumerate(shown):
+            cards.append({
+                "vod_id": "diag:http:%d" % i,
+                "vod_name": line,
                 "vod_pic": "",
-                "vod_remarks": ("%s · %s" % (label, error))[:160],
-                "vod_content": msg,
-                "vod_desc": msg,
-                "vod_blurb": msg,
+                "vod_remarks": ("%s %d/%d" % (label or "诊断", i + 1,
+                                              total))[:80],
+                "vod_content": body,
+                "vod_desc": body,
+                "vod_blurb": body,
                 "vod_actor": "",
                 "vod_director": "",
-                "vod_genre": "",
+                "vod_genre": "诊断",
                 "vod_year": "",
                 "vod_tag": "",
                 "vod_play_from": "",
                 "vod_play_url": "",
-            }],
-            "page": 1, "pagecount": 1, "limit": 1, "total": 1,
+            })
+        out.update({
+            "list": cards,
+            "page": 1, "pagecount": 1, "limit": total, "total": total,
         })
         return out
 
@@ -3579,6 +3653,10 @@ class Spider:
                 self._diag_local.error = ""
                 return self._home_diagnostic({"list": mod_lg},
                                              "首页推荐")
+            # v1.9.13 上游 200+空 items 时 error 为空 → 旧路径静默回 []，
+            # OK 客户端只见空白主页；补写 empty_home_items 让 _home_diagnostic 出卡。
+            if not _to_text(getattr(self._diag_local, "error", "")):
+                self._diag_local.error = "empty_home_items"
             return self._home_diagnostic({"list": []}, "首页推荐")
         except Exception as e:
             self._diag_local.error = ("homeVideo %s: %s" % (
@@ -4029,10 +4107,23 @@ class Spider:
             source = _to_text(m.get("source") or "")
             if source:
                 remarks.append(source)
+            # v1.9.13 预览图兼容：preview_images 可能是 list[str]/str/裸 dict，
+            # 旧代码仅认 list[0]，str/dict 形态整栏白图；再兜底 cover_url/image_url。
             pics = m.get("preview_images")
-            pic = self._proxy_pic(
-                _to_text(pics[0]) if isinstance(pics, (list, tuple))
-                and pics else "")
+            pic_url = ""
+            if isinstance(pics, dict):
+                pic_url = _to_text(pics.get("url") or pics.get("src") or "")
+            elif isinstance(pics, (list, tuple)) and pics:
+                p0 = pics[0]
+                if isinstance(p0, dict):
+                    pic_url = _to_text(p0.get("url") or p0.get("src") or "")
+                else:
+                    pic_url = _to_text(p0)
+            elif isinstance(pics, str):
+                pic_url = _to_text(pics)
+            if not pic_url:
+                pic_url = _to_text(m.get("cover_url") or m.get("image_url") or "")
+            pic = self._proxy_pic(pic_url)
             out.append({
                 "vod_id": "mb:%s:%s" % (cat, mid),
                 "vod_name": title,
@@ -4858,10 +4949,22 @@ class Spider:
                         g, 0, size_text=size_plain)),
                     OFF_PREFIX_115, b64, int(time.time())))
 
+        # v1.9.13 与列表同款：preview_images 兼容 list/str/裸 dict + cover_url 兜底
         pics = data.get("preview_images")
-        dpic = self._proxy_pic(
-            _to_text(pics[0]) if isinstance(pics, (list, tuple))
-            and pics else "")
+        pic_url = ""
+        if isinstance(pics, dict):
+            pic_url = _to_text(pics.get("url") or pics.get("src") or "")
+        elif isinstance(pics, (list, tuple)) and pics:
+            p0 = pics[0]
+            if isinstance(p0, dict):
+                pic_url = _to_text(p0.get("url") or p0.get("src") or "")
+            else:
+                pic_url = _to_text(p0)
+        elif isinstance(pics, str):
+            pic_url = _to_text(pics)
+        if not pic_url:
+            pic_url = _to_text(data.get("cover_url") or data.get("image_url") or "")
+        dpic = self._proxy_pic(pic_url)
 
         vod = {
             "vod_id": vid,
