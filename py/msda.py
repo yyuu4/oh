@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.16"
+VERSION = "1.9.17"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
@@ -11,6 +11,7 @@ VERSION = "1.9.16"
 # v1.9.14 诊断卡可见性（电视上网格单行裁切、旧截 240 全文不可见）：①正文组装 label+error+url+W:webview_error（url 旧从未入卡），content/desc/blurb 放全文上限 2000 不再 240；②按 ~48 字分片出多张卡（上限 12），网格逐卡可见，remarks 带 i/N；③点开任一张看同一全文，便于诊断。
 # v1.9.15 电视主页与详情磁力/115：①_api_base/_host_base 首用不再 _base_alive 阻塞探测（4s×N 吃穿首页预算，失败改由 _base_failover 真实请求换域）；②homeVideoContent timeout 收到 12、首点 >7s 不再 0.4s+二次全链（慢盒子二次 _fetch 拖过 OK 超时表现为打不开主页）；③Android 构造期即设 java.net.preferIPv4Stack（OkHttp DNS 首连前读该属性，连接错误后再设已晚）；④详情 used_bundle 且磁力跳失败（bundle_links=None）改走原生 OkHttp _work_links 补发（旧注释误判为再开 WebView 而放弃，手机端偶发无磁力/115 的根因）；⑤详情预算耗尽改读 120s 磁力缓存兜底，不再直接 links=[]。
 # v1.9.16 回退 1.9.15 回归 + 电视主页 IPv4 Dns：①__init__ 不再无条件 preferIPv4Stack（手机双栈/IPv6 优先网络被拖垮，实测主页更难进）；②homeVideoContent 恢复默认 timeout 与非 429 总重试（>7s 跳过二次 _fetch 砍掉带会话的第二次）；③_base_failover 换域成功写 _MOD_PROBE（首用不探测后 failover 是唯一发现备用域的路径，不落盘则 destroy→重建每次从死域名起步）；④连接错误后 OkHttp 走 _android_ipv4_client 挂 IPv4-only Dns（preferIPv4Stack 对已运行 JVM 太晚，坏 IPv6 出口的盒子主页才通）；⑤详情 used_bundle 补发与磁力缓存兜底保留。
+# v1.9.17 电视点详情崩溃修复：IPv4Dns.lookup 永不向 Java 抛异常、永不返回 Python list——1.9.16 在 OkHttp 线程回调里 raise UnknownHostException/裸 list 跨 Chaquopy 边界，实测电视主页偶开成功后点海报进详情 OK 影视进程崩溃；改为只返回 java.util.ArrayList（无 IPv4/解析失败给空表，由 OkHttp 自抛 UnknownHostException），Python 侧全 catch。
 # v1.9.11 移植 1.9.17 高价值修复：①详情 bundle——设备端一次 WebView 两跳（/v1/ui/c 拿 work+res_token 再 /v1/ui/res 拿磁力），_links_from_payload 抽出复用，时间预算（work 回退 <8s、磁力 <14s），work 空但列表 meta 在出「详情接口未取到数据」，磁力跳失败标 wv_error 显示「磁力获取失败」；②首页 120s 成功缓存 + 600s last-good（实例+模块级）、分类/详情/mb 首点单次重试（429 不重试）、mb 详情 120s 缓存；③域名探测 4s + 120s 进程复用、429 不切域；④WebView 根页 robots.txt、轮询 150ms、403 最多恢复 2 次；⑤destroy 不清海报实例、homeContent 重注册；⑥POW fc_pow 按 Max-Age 落盘 ~/.msda_pow + 进程内 _MOD_POW 复用（单次解题 5–50s，30 分钟免重解）；⑦CAPTCHA 拼图解码加 Android BitmapFactory 兜底（OK/Chaquopy 无 Pillow 时 428 仍可自动过）。
 # v1.9.10 连接类错误快速失败（盒子偶发「找不到数据」）：_http_get 命中 timeout/connection refused/DNS 等连接类异常时不重试、不换头，立即写诊断返回——慢盒子最坏 12×20s≈240s 超时链会先被 OK 客户端掐成空列表；换头对代理/网络不通无意义（对齐 429 不换头）。
 # v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
@@ -1685,7 +1686,12 @@ class Spider:
         """v1.9.16：连接错误后 OkHttp 挂 IPv4-only Dns。
         preferIPv4Stack 对已运行 JVM 太晚（OK 进程先跑过网络才设属性）；
         自定义 Dns 只回 Inet4Address，坏 IPv6 出口的盒子主页才通。
-        结果按 _IPV4_FORCED 进程内缓存，未强制时原样返回默认 client。"""
+        结果按 _IPV4_FORCED 进程内缓存，未强制时原样返回默认 client。
+        v1.9.17：lookup 永不向 Java 抛异常、永不返回 Python list
+        ——OkHttp 在其线程回调 dynamic_proxy 时跨 Chaquopy 边界抛
+        UnknownHostException/裸 list 曾把电视端点详情打成进程崩溃；
+        无 IPv4/解析失败返回空 ArrayList，由 OkHttp 自抛
+        UnknownHostException（Java 侧），Python 只做过滤。"""
         if self._android_okhttp is None:
             return None
         if not _IPV4_FORCED:
@@ -1698,20 +1704,26 @@ class Spider:
         try:
             dns_cls = jclass("okhttp3.Dns")
             inet_addr = jclass("java.net.InetAddress")
-            uhe = jclass("java.net.UnknownHostException")
+            array_list = jclass("java.util.ArrayList")
 
             class IPv4Dns(dynamic_proxy(dns_cls)):
+                def __init__(self):
+                    super().__init__()
+
                 def lookup(self, hostname):
-                    host = str(hostname)
-                    addrs = inet_addr.getAllByName(host)
-                    out = []
-                    for addr in addrs:
-                        if str(addr.getClass().getName()) == \
-                                "java.net.Inet4Address":
-                            out.append(addr)
-                    if not out:
-                        # 仅 AAAA / 解析失败：快速失败，不回落坏 IPv6
-                        raise uhe(host)
+                    # 契约：只返回 java.util.List，不 raise（含 Java 异常）。
+                    out = array_list()
+                    try:
+                        host = str(hostname) if hostname is not None else ""
+                        if not host:
+                            return out
+                        addrs = inet_addr.getAllByName(host)
+                        for addr in addrs:
+                            if str(addr.getClass().getName()) == \
+                                    "java.net.Inet4Address":
+                                out.add(addr)
+                    except Exception:
+                        pass
                     return out
 
             client = self._android_okhttp.newBuilder().dns(
