@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.18"
+VERSION = "1.9.17"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
@@ -12,7 +12,6 @@ VERSION = "1.9.18"
 # v1.9.15 电视主页与详情磁力/115：①_api_base/_host_base 首用不再 _base_alive 阻塞探测（4s×N 吃穿首页预算，失败改由 _base_failover 真实请求换域）；②homeVideoContent timeout 收到 12、首点 >7s 不再 0.4s+二次全链（慢盒子二次 _fetch 拖过 OK 超时表现为打不开主页）；③Android 构造期即设 java.net.preferIPv4Stack（OkHttp DNS 首连前读该属性，连接错误后再设已晚）；④详情 used_bundle 且磁力跳失败（bundle_links=None）改走原生 OkHttp _work_links 补发（旧注释误判为再开 WebView 而放弃，手机端偶发无磁力/115 的根因）；⑤详情预算耗尽改读 120s 磁力缓存兜底，不再直接 links=[]。
 # v1.9.16 回退 1.9.15 回归 + 电视主页 IPv4 Dns：①__init__ 不再无条件 preferIPv4Stack（手机双栈/IPv6 优先网络被拖垮，实测主页更难进）；②homeVideoContent 恢复默认 timeout 与非 429 总重试（>7s 跳过二次 _fetch 砍掉带会话的第二次）；③_base_failover 换域成功写 _MOD_PROBE（首用不探测后 failover 是唯一发现备用域的路径，不落盘则 destroy→重建每次从死域名起步）；④连接错误后 OkHttp 走 _android_ipv4_client 挂 IPv4-only Dns（preferIPv4Stack 对已运行 JVM 太晚，坏 IPv6 出口的盒子主页才通）；⑤详情 used_bundle 补发与磁力缓存兜底保留。
 # v1.9.17 电视点详情崩溃修复：IPv4Dns.lookup 永不向 Java 抛异常、永不返回 Python list——1.9.16 在 OkHttp 线程回调里 raise UnknownHostException/裸 list 跨 Chaquopy 边界，实测电视主页偶开成功后点海报进详情 OK 影视进程崩溃；改为只返回 java.util.ArrayList（无 IPv4/解析失败给空表，由 OkHttp 自抛 UnknownHostException），Python 侧全 catch。
-# v1.9.18 电视主页失败必出诊断卡 + 首页总预算：①homeVideoContent 加 9s 墙钟总预算（OK 首页约 10s 掐断，旧链 timeout=20×主/备域×q兜底×二次 _fetch 最坏 >60s，诊断卡根本没返回就被客户端丢弃，表现为 20 次全挂且无卡）；②_api_get/_base_failover 增加可选 deadline，过期不换域、不发二次请求；③预算耗尽/两跳皆空且无 last-good 时强制写 error 再走 _home_diagnostic，失败必回诊断卡列表。
 # v1.9.11 移植 1.9.17 高价值修复：①详情 bundle——设备端一次 WebView 两跳（/v1/ui/c 拿 work+res_token 再 /v1/ui/res 拿磁力），_links_from_payload 抽出复用，时间预算（work 回退 <8s、磁力 <14s），work 空但列表 meta 在出「详情接口未取到数据」，磁力跳失败标 wv_error 显示「磁力获取失败」；②首页 120s 成功缓存 + 600s last-good（实例+模块级）、分类/详情/mb 首点单次重试（429 不重试）、mb 详情 120s 缓存；③域名探测 4s + 120s 进程复用、429 不切域；④WebView 根页 robots.txt、轮询 150ms、403 最多恢复 2 次；⑤destroy 不清海报实例、homeContent 重注册；⑥POW fc_pow 按 Max-Age 落盘 ~/.msda_pow + 进程内 _MOD_POW 复用（单次解题 5–50s，30 分钟免重解）；⑦CAPTCHA 拼图解码加 Android BitmapFactory 兜底（OK/Chaquopy 无 Pillow 时 428 仍可自动过）。
 # v1.9.10 连接类错误快速失败（盒子偶发「找不到数据」）：_http_get 命中 timeout/connection refused/DNS 等连接类异常时不重试、不换头，立即写诊断返回——慢盒子最坏 12×20s≈240s 超时链会先被 OK 客户端掐成空列表；换头对代理/网络不通无意义（对齐 429 不换头）。
 # v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
@@ -3227,14 +3226,10 @@ class Spider:
                         self.host = self.hosts[idx]
         return self.host
 
-    def _base_failover(self, kind, deadline=None):
+    def _base_failover(self, kind):
         """当前域名请求失败：切到另一个可连域名；显式 ext 锁定或全失败返回 ""。
         v1.9.16：换域成功写入 _MOD_PROBE——首用不再预扫后，failover 是唯一
-        能发现备用域存活的路径；不落盘则 destroy→重建每次又从死域名起步。
-        v1.9.18：deadline（time.time 绝对时刻）已过则不再 _base_alive/换域，
-        吃穿首页预算的换域探测交还给调用方快败。"""
-        if deadline is not None and time.time() >= float(deadline):
-            return ""
+        能发现备用域存活的路径；不落盘则 destroy→重建每次又从死域名起步。"""
         if kind == "api":
             if self._api_locked:
                 return ""
@@ -3268,9 +3263,8 @@ class Spider:
                 return base
         return ""
 
-    def _api_get(self, path, params=None, timeout=None, deadline=None):
-        """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）。
-        v1.9.18：deadline 已过则失败不换域（首页总预算内快败回诊断卡）。"""
+    def _api_get(self, path, params=None, timeout=None):
+        """GET API_BASE + path → data dict（FANZA 直接返回 JSON 本体）。"""
         data = self._http_get(self._api_base() + path, params=params,
                               timeout=timeout)
         if not data:
@@ -3278,9 +3272,7 @@ class Spider:
             if "rate_limited_429" in _to_text(
                     getattr(self._diag_local, "error", "")):
                 return {}
-            if deadline is not None and time.time() >= float(deadline):
-                return {}
-            alt = self._base_failover("api", deadline=deadline)
+            alt = self._base_failover("api")
             if alt:
                 data = self._http_get(alt + path, params=params,
                                       timeout=timeout)
@@ -3651,17 +3643,6 @@ class Spider:
         self._diag_local.error = ""
         # 成功缓存 120s：返回首页/连点不再打上游（冷启动还含域名探测）
         now = time.time()
-        # v1.9.18 首页墙钟总预算：OK 首页约 10s 掐断。旧链 self.timeout=20
-        # ×主/备域 failover × q 兜底 × 0.4s+二次 _fetch 最坏 >60s，
-        # 诊断卡根本没返回就被客户端丢弃（电视 20 次全挂且无卡）。
-        home_deadline = now + 9.0
-
-        def _home_to():
-            rem = home_deadline - time.time()
-            if rem < 2.0:
-                return 0.0
-            return max(2.0, min(float(self.timeout), rem))
-
         with self._cache_lock:
             hit = self._home_video_cache
         if hit and now - hit[0] < 120:
@@ -3676,14 +3657,11 @@ class Spider:
             return self._home_diagnostic({"list": mod_list}, "首页推荐")
 
         def _fetch():
-            to = _home_to()
-            if not to:
-                if not _to_text(getattr(self._diag_local, "error", "")):
-                    self._diag_local.error = "home_budget_exhausted"
-                return []
+            # v1.9.16：回退 1.9.15 的 timeout=12——手机 CF 挑战/慢网下 12s
+            # 不够，主页反而更难进；恢复默认 self.timeout，预算由 failover
+            # 快速失败与 429 熔断控制。
             data = self._api_get("/v1/ui/s/n",
-                                 {"class": "av", "limit": 50, "page": 1},
-                                 timeout=to, deadline=home_deadline)
+                                 {"class": "av", "limit": 50, "page": 1})
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
             if not lst:
@@ -3691,18 +3669,11 @@ class Spider:
                 if "rate_limited_429" in _to_text(
                         getattr(self._diag_local, "error", "")):
                     return []
-                # 预算不够再打一跳：不叠 q，快败出诊断卡
-                to = _home_to()
-                if not to:
-                    if not _to_text(getattr(self._diag_local, "error", "")):
-                        self._diag_local.error = "home_budget_exhausted"
-                    return []
                 # 空 q 直接 400（"q must be at least 2 characters (or use
                 # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
                 data = self._api_get("/v1/ui/q",
                                      {"q": "", "class": "av", "limit": 50,
-                                      "playable": 1},
-                                     timeout=to, deadline=home_deadline)
+                                      "playable": 1})
                 works = data.get("items") or data.get("works") or []
                 lst = self._works_to_list(works)
             return lst
@@ -3711,11 +3682,9 @@ class Spider:
             # 首点失败短延迟单次重试（仅本请求内，不设全局冷却防级联）；
             # 429 不重试。v1.9.16 回退「>7s 跳过重试」——手机挑战成功后的
             # 空响应常 >7s，跳过重试导致主页更难进（1.9.15 实测回归）。
-            # v1.9.18：二次 _fetch 仅在总预算仍够（≥4.5s）时执行。
             lst = _fetch()
             if not lst and "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")) \
-                    and home_deadline - time.time() >= 4.5:
+                    getattr(self._diag_local, "error", "")):
                 time.sleep(0.4)
                 self._diag_local.error = ""
                 lst = _fetch()
@@ -3746,7 +3715,6 @@ class Spider:
                                              "首页推荐")
             # v1.9.13 上游 200+空 items 时 error 为空 → 旧路径静默回 []，
             # OK 客户端只见空白主页；补写 empty_home_items 让 _home_diagnostic 出卡。
-            # v1.9.18：预算耗尽/换头快败后 error 可能为空，同样补写。
             if not _to_text(getattr(self._diag_local, "error", "")):
                 self._diag_local.error = "empty_home_items"
             return self._home_diagnostic({"list": []}, "首页推荐")
@@ -3768,8 +3736,6 @@ class Spider:
                 self._diag_local.error = ""
                 return self._home_diagnostic({"list": mod_lg},
                                              "首页推荐")
-            if not _to_text(getattr(self._diag_local, "error", "")):
-                self._diag_local.error = "empty_home_items"
             return self._home_diagnostic({"list": []}, "首页推荐")
 
     def _list_params(self, fs, page, limit=None):
