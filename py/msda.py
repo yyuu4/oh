@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-VERSION = "1.9.14"
+VERSION = "1.9.15"
 # msda.py —— FANZA METADATA INDEX (fanza.fastcdn.dpdns.org) 爬虫
 # 参照 javdbui.py 结构：分类/筛选与网页端对齐；磁力 + 115 离线可播放。
 # 网页板块：AV档案(/) / FC2档案(/fc2) / 无码档案(/uncensored) / 国产(/cn) / 欧美(/western) / 女优(/actresses) / 厂商(/makers) / 发售日历(/calendar)
@@ -9,6 +9,7 @@ VERSION = "1.9.14"
 # v1.9.12 主页/详情修复：①PROXY/PIC_PROXY 默认改直连（对齐 1.9.22，代理出口被 CF 整 IP 封）；②_load_wv_session 按 ts>1800s 不加载过期会话（过期 cf_clearance 必 403）；③_pow_solve_v2 接官方 pow.worker node 快路径，详情 428 秒解，一次出预览/在线/磁力/115离线。
 # v1.9.13 预览图与主页诊断：①国产/欧美列表+详情 preview_images 兼容 list[str]/str/裸 dict 并兜底 cover_url/image_url（旧仅认 list[0]，上游改形态整栏白图）；②homeVideoContent 两次取空且无 error 时补写 empty_home_items，200+空 items 不再静默空列表；③连接类错误强制 IPv4 重试一次（盒子 IPv6 出口坏时主页必挂）。
 # v1.9.14 诊断卡可见性（电视上网格单行裁切、旧截 240 全文不可见）：①正文组装 label+error+url+W:webview_error（url 旧从未入卡），content/desc/blurb 放全文上限 2000 不再 240；②按 ~48 字分片出多张卡（上限 12），网格逐卡可见，remarks 带 i/N；③点开任一张看同一全文，便于诊断。
+# v1.9.15 电视主页与详情磁力/115：①_api_base/_host_base 首用不再 _base_alive 阻塞探测（4s×N 吃穿首页预算，失败改由 _base_failover 真实请求换域）；②homeVideoContent timeout 收到 12、首点 >7s 不再 0.4s+二次全链（慢盒子二次 _fetch 拖过 OK 超时表现为打不开主页）；③Android 构造期即设 java.net.preferIPv4Stack（OkHttp DNS 首连前读该属性，连接错误后再设已晚）；④详情 used_bundle 且磁力跳失败（bundle_links=None）改走原生 OkHttp _work_links 补发（旧注释误判为再开 WebView 而放弃，手机端偶发无磁力/115 的根因）；⑤详情预算耗尽改读 120s 磁力缓存兜底，不再直接 links=[]。
 # v1.9.11 移植 1.9.17 高价值修复：①详情 bundle——设备端一次 WebView 两跳（/v1/ui/c 拿 work+res_token 再 /v1/ui/res 拿磁力），_links_from_payload 抽出复用，时间预算（work 回退 <8s、磁力 <14s），work 空但列表 meta 在出「详情接口未取到数据」，磁力跳失败标 wv_error 显示「磁力获取失败」；②首页 120s 成功缓存 + 600s last-good（实例+模块级）、分类/详情/mb 首点单次重试（429 不重试）、mb 详情 120s 缓存；③域名探测 4s + 120s 进程复用、429 不切域；④WebView 根页 robots.txt、轮询 150ms、403 最多恢复 2 次；⑤destroy 不清海报实例、homeContent 重注册；⑥POW fc_pow 按 Max-Age 落盘 ~/.msda_pow + 进程内 _MOD_POW 复用（单次解题 5–50s，30 分钟免重解）；⑦CAPTCHA 拼图解码加 Android BitmapFactory 兜底（OK/Chaquopy 无 Pillow 时 428 仍可自动过）。
 # v1.9.10 连接类错误快速失败（盒子偶发「找不到数据」）：_http_get 命中 timeout/connection refused/DNS 等连接类异常时不重试、不换头，立即写诊断返回——慢盒子最坏 12×20s≈240s 超时链会先被 OK 客户端掐成空列表；换头对代理/网络不通无意义（对齐 429 不换头）。
 # v1.9.9 磁力 res_token 回归修复：①_work_links 恢复 rt=work.res_token（网页 links(code,rt) 同源），缺则 403 RES_TOKEN_REQUIRED；②detailContent/_detail_work 与 playerContent ms115 分支调用点补传 res_token——1.9.7/1.9.8 丢参后 /v1/ui/res 必 403，磁力/115 源全空。
@@ -1414,6 +1415,14 @@ class Spider:
         self.s115 = None       # 115 接口会话
         self._android_okhttp = None
         if jclass is not None:
+            # v1.9.15：构造期即设 preferIPv4Stack——OkHttp DNS 在首次
+            # getaddrinfo 前读该属性；等到连接错误再 _force_ipv4 已晚
+            #（Java 路径不走 Python socket patch，电视 IPv6 坏出口必挂）。
+            try:
+                jclass("java.lang.System").setProperty(
+                    "java.net.preferIPv4Stack", "true")
+            except Exception:
+                pass
             try:
                 self._android_okhttp = jclass(
                     "com.github.catvod.utils.okhttp.OkHttpUtil").defaultClient()
@@ -3133,7 +3142,10 @@ class Spider:
             return False
 
     def _api_base(self):
-        """数据 API 域名：首次使用探测；进程内 120s 复用探测结果。"""
+        """数据 API 域名。v1.9.15：首用不再阻塞探测——_base_alive 单次 4s×N
+        域名会吃穿电视端首页预算（探测完再发真请求，OK 客户端已掐超时）。
+        进程内有新鲜探测结果则复用；否则直接回当前域名，失败由 _api_get →
+        _base_failover 换域（真实请求即探测，不再预扫）。"""
         if not self._api_locked and not self._api_probed:
             self._api_probed = True
             now = time.time()
@@ -3145,20 +3157,10 @@ class Spider:
                     if 0 <= idx < len(self.apis):
                         self._api_idx = idx
                         self.api = self.apis[idx]
-                    return self.api
-                for i in range(len(self.apis)):
-                    j = (self._api_idx + i) % len(self.apis)
-                    if self._base_alive(self.apis[j]):
-                        self._api_idx = j
-                        self.api = self.apis[j]
-                        _MOD_PROBE["api_idx"] = j
-                        _MOD_PROBE["api_done"] = True
-                        _MOD_PROBE["ts"] = now
-                        break
         return self.api
 
     def _host_base(self):
-        """站点前端域名：首次使用探测；进程内 120s 复用探测结果。"""
+        """站点前端域名。v1.9.15 同 _api_base：首用不预扫，复用新鲜探测结果。"""
         if not self._host_locked and not self._host_probed:
             self._host_probed = True
             now = time.time()
@@ -3170,16 +3172,6 @@ class Spider:
                     if 0 <= idx < len(self.hosts):
                         self._host_idx = idx
                         self.host = self.hosts[idx]
-                    return self.host
-                for i in range(len(self.hosts)):
-                    j = (self._host_idx + i) % len(self.hosts)
-                    if self._base_alive(self.hosts[j]):
-                        self._host_idx = j
-                        self.host = self.hosts[j]
-                        _MOD_PROBE["host_idx"] = j
-                        _MOD_PROBE["host_done"] = True
-                        _MOD_PROBE["ts"] = now
-                        break
         return self.host
 
     def _base_failover(self, kind):
@@ -3601,8 +3593,10 @@ class Spider:
             return self._home_diagnostic({"list": mod_list}, "首页推荐")
 
         def _fetch():
+            # v1.9.15：首页预算收紧——timeout 12（默认 20×failover 会拖过 OK 超时）
             data = self._api_get("/v1/ui/s/n",
-                                 {"class": "av", "limit": 50, "page": 1})
+                                 {"class": "av", "limit": 50, "page": 1},
+                                 timeout=12)
             works = data.get("items") or data.get("works") or []
             lst = self._works_to_list(works)
             if not lst:
@@ -3614,17 +3608,22 @@ class Spider:
                 # playable=1 to browse playable works)"）→ 兜底走 playable 浏览
                 data = self._api_get("/v1/ui/q",
                                      {"q": "", "class": "av", "limit": 50,
-                                      "playable": 1})
+                                      "playable": 1},
+                                     timeout=12)
                 works = data.get("items") or data.get("works") or []
                 lst = self._works_to_list(works)
             return lst
 
         try:
             # 首点失败短延迟单次重试（仅本请求内，不设全局冷却防级联）；
-            # 429 不重试，避免限流期请求量翻倍。
+            # 429 不重试；v1.9.15：首点已耗 >7s 则不再 0.4s+二次全链
+            #（慢盒子上二次 _fetch 会把总时长推过客户端超时，首页表现为打不开）。
+            t_fetch = time.time()
             lst = _fetch()
-            if not lst and "rate_limited_429" not in _to_text(
-                    getattr(self._diag_local, "error", "")):
+            if (not lst
+                    and time.time() - t_fetch < 7.0
+                    and "rate_limited_429" not in _to_text(
+                        getattr(self._diag_local, "error", ""))):
                 time.sleep(0.4)
                 self._diag_local.error = ""
                 lst = _fetch()
@@ -5117,15 +5116,24 @@ class Spider:
         makers = _enames("maker")
 
         if used_bundle:
-            # 合并抓取已经跑过：磁力要么已带回，要么那跳失败（None）。
-            # 不再补发 /v1/ui/res——否则又建一个 WebView，等于把省下的往返花回去。
-            links = bundle_links or []
+            # 合并抓取已跑：bundle_links=None 表示磁力那跳失败（非「确实无磁链」）。
+            # _work_links 走原生 OkHttp /v1/ui/res，不建 WebView——旧注释误判
+            # 成本导致手机端偶发详情无磁力/115（v1.9.15 补发）。
+            if bundle_links is None and number:
+                links = self._work_links(
+                    number, res_token=_to_text(work.get("res_token") or ""))
+            else:
+                links = bundle_links or []
         elif number and (not device_mode or time.time() - t0 < 14.0):
             links = self._work_links(
                 number, res_token=_to_text(work.get("res_token") or ""))
         else:
-            # 已经耗掉大半预算：再开 WebView 只会把总时长推过客户端超时
+            # 预算耗尽不再发请求；120s 磁力缓存可能仍有上次成功结果
             links = []
+            if number:
+                mh = self._magnets_cache.get(number)
+                if mh and time.time() - mh[0] < 120:
+                    links = list(mh[1])
         magnets = [g for g in links if _to_text(g.get("uri") or "").startswith("magnet:")]
         if not magnets:
             magnets = [g for g in links if _to_text(g.get("hash") or "")]
